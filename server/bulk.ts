@@ -193,6 +193,7 @@ class BulkCrawler {
       ARENA_CHANNELS.map((c) => ({ key: c.slug, title: c.slug.replace(/-/g, ' '), depth: 0, weight: 1_000_000 })),
     );
     const gap = process.env.ARENA_TOKEN ? 1500 : 5000;
+    let failing = { key: '', n: 0 };
     while (!this.stopRequested && !this.full) {
       await this.sleep(Math.max(gap, lane.backoffUntil - Date.now()));
       if (this.stopRequested) break;
@@ -241,8 +242,9 @@ class BulkCrawler {
         const msg = err instanceof Error ? err.message : 'error';
         lane.errors++;
         lane.lastError = msg;
-        if (/HTTP (401|403|404|410)/.test(msg)) {
-          // gone or private: skip it
+        failing = failing.key === ch.key ? { key: ch.key, n: failing.n + 1 } : { key: ch.key, n: 1 };
+        // gone or private, or a page that keeps failing on Are.na's side: skip the channel
+        if (/HTTP (401|403|404|410)/.test(msg) || failing.n >= 3) {
           indexStore.queueUpdate('arena', ch.key, 0, true);
           lane.qi++;
         } else {
