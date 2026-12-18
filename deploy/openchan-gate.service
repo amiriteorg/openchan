@@ -1,0 +1,21 @@
+[Unit]
+Description=openchan-gate (Rust front door for jschan: static, proxy, upload hash gate, pseudonymous IPs)
+After=network.target jschan.service
+
+[Service]
+Type=simple
+User=openchan
+EnvironmentFile=/opt/openchan/data/gate.env
+ExecStart=/opt/openchan/gate/target/release/openchan-gate
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/openchan/data
+# listens on 127.0.0.1:4180 (GATE_LISTEN in gate.env); anubis-openchan.service fronts it on :4173
+# no access log by design: stdout carries only warnings/errors without client data
+
+[Install]
+WantedBy=multi-user.target

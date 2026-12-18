@@ -1,0 +1,684 @@
+//! openchan-gate — the Rust front door for OpenChan.
+//!
+//! Sits where nginx sits in a stock jschan install:
+//!   * serves jschan's pre-rendered HTML/JSON, CSS/JS and uploaded files
+//!     straight from `static/` (nginx `try_files` semantics, ported);
+//!   * proxies everything else to the jschan backend (HTTP/1.1, websocket
+//!     upgrades for socket.io live threads);
+//!   * buffers multipart posts to `/forms/*` and checks every file against a
+//!     SHA-256 + perceptual-hash blocklist before jschan sees it;
+//!   * replaces client identity with a keyed pseudonymous IPv6 (see ident.rs),
+//!     so no real address reaches the engine, and writes no access log.
+
+mod auth;
+mod ident;
+mod scan;
+
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use regex::Regex;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+
+type HttpClient = Client<HttpConnector, Body>;
+
+struct App {
+    upstream: String,
+    static_root: PathBuf,
+    /// The /feed/ studio (React + Node API), if deployed.
+    studio: Option<String>,
+    /// The openchan web app (built `web/dist`), served at "/" and "/_/…".
+    web_root: Option<PathBuf>,
+    ident_secret: Vec<u8>,
+    max_upload: usize,
+    scanner: Arc<scan::Scanner>,
+    client: HttpClient,
+    started: Instant,
+    auth: Arc<auth::Auth>,
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("GATE_LOG").unwrap_or_else(|_| "info".into()))
+        .with_target(false)
+        .init();
+
+    let listen: SocketAddr = env_or("GATE_LISTEN", "0.0.0.0:4173").parse().expect("GATE_LISTEN");
+    let secret = std::env::var("GATE_IDENT_SECRET").unwrap_or_default();
+    if secret.len() < 16 {
+        tracing::warn!("GATE_IDENT_SECRET is short or unset; pseudonymous IPs are weaker");
+    }
+    let blocklist = std::env::var("GATE_BLOCKLIST").ok().map(PathBuf::from);
+    let quarantine = std::env::var("GATE_QUARANTINE_LOG").ok().map(PathBuf::from);
+    let scanner = Arc::new(scan::Scanner::new(
+        blocklist,
+        env_or("GATE_DHASH_MAX_DISTANCE", "4").parse().unwrap_or(4),
+        quarantine,
+    ));
+    scanner.spawn_reloader();
+
+    let mut connector = HttpConnector::new();
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    let client: HttpClient = Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(64)
+        .build(connector);
+
+    let app = Arc::new(App {
+        upstream: env_or("JSCHAN_UPSTREAM", "127.0.0.1:7000"),
+        static_root: PathBuf::from(env_or("JSCHAN_STATIC", "/work/jschan/static")),
+        studio: std::env::var("STUDIO_UPSTREAM").ok().filter(|s| !s.is_empty()),
+        web_root: std::env::var("WEB_ROOT").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
+        ident_secret: secret.into_bytes(),
+        max_upload: env_or("GATE_MAX_UPLOAD_MB", "64").parse::<usize>().unwrap_or(64) * 1024 * 1024,
+        scanner,
+        client,
+        started: Instant::now(),
+        auth: auth::Auth::open(
+            Path::new(&env_or("GATE_DB", "/work/openchan-data/accounts.sqlite")),
+            &["openchan.app", "ochan.app"],
+        )
+        .expect("accounts db"),
+    });
+
+    tracing::info!(%listen, upstream = %app.upstream, static_root = %app.static_root.display(),
+        blocklist_entries = app.scanner.entries(), "openchan-gate up");
+
+    let router = Router::new().fallback(handle).with_state(app);
+    let listener = tokio::net::TcpListener::bind(listen).await.expect("bind");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .expect("serve");
+}
+
+// ---------------------------------------------------------------------------
+// routing (port of jschan's configs/nginx/snippets/jschan_common_routes.conf)
+// ---------------------------------------------------------------------------
+
+static RE_NO_REDIRECT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/(captcha|randombanner|forms|logout|socket\.io)").unwrap());
+static RE_PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/((\w+/manage/.*|globalmanage/(reports|bans|recent|boards|filters|globallogs|custompages|news|editnews/.*|accounts|editaccount/.*|roles|editrole/.*|settings))|sessions|mypermissions|account|create|twofactor|csrf)\.(html|json)$").unwrap()
+});
+static RE_CUSTOMPAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/(\w+)/custompage/(.*\.html)$").unwrap());
+static RE_FILES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.(png|jpg|jpeg|webmanifest|xml|ico|apng|bmp|webp|pjpeg|jfif|gif|mp4|webm|mov|mkv|svg|flac|mp3|m4a|ogg|oga|wav|opus|ttf|woff2)$").unwrap()
+});
+static RE_ATTACH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(txt|pdf|tgkr)$").unwrap());
+static RE_CAPTCHA_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}$").unwrap());
+
+#[derive(Clone, Copy)]
+enum Cache {
+    Revalidate,
+    Short,
+    Week,
+    Forever,
+    Private,
+    Passthrough,
+}
+
+const ROBOTS: &str = "\
+# OpenChan: classic search engines welcome; AI training crawlers are not.
+# Bulk readers: use /<board>/catalog.json and /<board>/thread/<id>.json instead of scraping HTML.
+User-agent: GPTBot
+User-agent: ChatGPT-User
+User-agent: OAI-SearchBot
+User-agent: ClaudeBot
+User-agent: anthropic-ai
+User-agent: Claude-Web
+User-agent: Google-Extended
+User-agent: CCBot
+User-agent: Bytespider
+User-agent: PerplexityBot
+User-agent: Amazonbot
+User-agent: Applebot-Extended
+User-agent: meta-externalagent
+User-agent: Diffbot
+User-agent: cohere-ai
+Disallow: /
+
+User-agent: *
+Disallow: /forms/
+Disallow: /globalmanage/
+Disallow: /captcha
+Disallow: /*/manage/
+";
+
+async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
+    let raw_path = req.uri().path().to_string();
+    let decoded = percent_encoding::percent_decode_str(&raw_path).decode_utf8_lossy().to_string();
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return plain(StatusCode::BAD_REQUEST, "bad path");
+    }
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+
+    // internal endpoints
+    if decoded == "/.gate/health" {
+        return health(&app).await;
+    }
+    if decoded == "/.gate/whoami" {
+        // Shows the requester their own pseudonym (never a real address).
+        let h = req.headers();
+        let id = ident::from_headers(
+            &app.ident_secret,
+            h.get("x-client-cell").and_then(|v| v.to_str().ok()),
+            h.get("x-client-id").and_then(|v| v.to_str().ok()),
+            h.get("x-client-tor").is_some(),
+        );
+        let body = serde_json::json!({
+            "edge_cell": h.contains_key("x-client-cell"),
+            "edge_id": h.contains_key("x-client-id"),
+            "tor": h.contains_key("x-client-tor"),
+            "pseudonym": id.ip.map(|i| i.to_string()),
+            "anonymizer": id.ip.is_none(),
+        });
+        let mut r = (StatusCode::OK, body.to_string()).into_response();
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return finish(r, Cache::Private);
+    }
+    // The old studio registered a service worker at "/" — replace it with one
+    // that unregisters itself so it can't shadow jschan pages.
+    if decoded == "/sw.js" {
+        let mut r = (StatusCode::OK, SW_KILLSWITCH).into_response();
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript"));
+        return finish(r, Cache::Private);
+    }
+    if decoded.starts_with("/auth/") {
+        let host = req
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("openchan.app")
+            .split(':')
+            .next()
+            .unwrap_or("openchan.app")
+            .to_string();
+        let cell = req.headers().get("x-client-cell").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+        let r = auth::handle(&app.auth, req, &decoded, &host, &cell).await;
+        return finish_web(r, Cache::Private);
+    }
+    if let Some(web) = app.web_root.clone() {
+        // "/account" is a real path (not a hash route) so Anubis can challenge it
+        if decoded == "/account" {
+            return serve_file(&web.join("index.html"), req, Cache::Private, &app).await;
+        }
+        if decoded == "/" {
+            return serve_file(&web.join("index.html"), req, Cache::Revalidate, &app).await;
+        }
+        if let Some(rest) = decoded.strip_prefix("/_/") {
+            let Some(rel) = safe_rel(rest) else { return plain(StatusCode::BAD_REQUEST, "bad path") };
+            return serve_file(&web.join(rel), req, Cache::Forever, &app).await;
+        }
+    }
+    if let Some(studio) = app.studio.clone() {
+        if decoded == "/feed" {
+            return redirect(&format!("/feed/{query}"));
+        }
+        if decoded.starts_with("/feed/") || decoded.starts_with("/api/") {
+            let cache = if decoded.starts_with("/feed/assets/") { Cache::Forever } else { Cache::Passthrough };
+            let r = proxy_to(&app, req, &studio, true).await;
+            return finish_studio(r, cache);
+        }
+    }
+    if decoded == "/robots.txt" {
+        let mut r = (StatusCode::OK, ROBOTS).into_response();
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        return finish(r, Cache::Week);
+    }
+
+    // server-level rewrites
+    if !RE_NO_REDIRECT.is_match(&decoded) {
+        if !decoded.contains('.') && !decoded.ends_with('/') {
+            return redirect(&format!("{raw_path}/{query}"));
+        }
+        if decoded.len() > 1 && decoded.ends_with('/') {
+            return redirect(&format!("{raw_path}index.html{query}"));
+        }
+    }
+    if decoded == "/" {
+        return redirect(if app.studio.is_some() { "/feed/" } else { "/index.html" }); // only without WEB_ROOT
+    }
+    if decoded == "/favicon.ico" {
+        return static_or(&app, req, &["file", "favicon.ico"], Cache::Forever, false).await;
+    }
+
+    if RE_PRIVATE.is_match(&decoded) {
+        return finish(proxy(&app, req).await, Cache::Private);
+    }
+    if let Some(c) = RE_CUSTOMPAGE.captures(&decoded) {
+        return redirect(&format!("/{}/page/{}", &c[1], &c[2]));
+    }
+    let lower = decoded.to_ascii_lowercase();
+    let Some(rel) = safe_rel(&decoded) else {
+        return plain(StatusCode::BAD_REQUEST, "bad path");
+    };
+    if lower.ends_with(".html") {
+        return static_or(&app, req, &["html", &rel], Cache::Revalidate, true).await;
+    }
+    if lower.ends_with(".json") {
+        return static_or(&app, req, &["json", &rel], Cache::Revalidate, true).await;
+    }
+    if lower.ends_with(".css") || lower.ends_with(".js") {
+        // jschan versions its main bundles (?v=<commit>); themes and other
+        // unversioned assets get a short cache so restyles show up quickly
+        let versioned = query.contains("v=");
+        return static_or(&app, req, &[&rel], if versioned { Cache::Week } else { Cache::Short }, false).await;
+    }
+    if RE_FILES.is_match(&decoded) {
+        return static_or(&app, req, &[&rel], Cache::Forever, false).await;
+    }
+    if RE_ATTACH.is_match(&decoded) {
+        let mut r = static_or(&app, req, &[&rel], Cache::Forever, false).await;
+        r.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        return r;
+    }
+    if decoded.starts_with("/captcha") {
+        if let Some(id) = cookie(req.headers(), "captchaid").filter(|id| RE_CAPTCHA_ID.is_match(id)) {
+            return redirect(&format!("/captcha/{id}.jpg"));
+        }
+    }
+
+    // default: backend (uploads are scanned on the way)
+    let is_upload = req.method() == Method::POST
+        && decoded.starts_with("/forms/")
+        && req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"));
+    let resp = if is_upload { scanned_upload(&app, req, &decoded).await } else { proxy(&app, req).await };
+    finish(resp, Cache::Passthrough)
+}
+
+/// Turn a decoded URL path into a safe relative path (no `..`, no root escape).
+fn safe_rel(decoded: &str) -> Option<String> {
+    let p = Path::new(decoded.trim_start_matches('/'));
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|c| {
+        c.split(';').find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == name).then(|| v.to_string())
+        })
+    })
+}
+
+fn redirect(location: &str) -> Response {
+    let mut r = StatusCode::FOUND.into_response();
+    if let Ok(v) = HeaderValue::from_str(location) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    r
+}
+
+fn plain(status: StatusCode, msg: &'static str) -> Response {
+    (status, msg).into_response()
+}
+
+async fn static_or(app: &App, req: Request, parts: &[&str], cache: Cache, fallback: bool) -> Response {
+    let mut path = app.static_root.clone();
+    for p in parts {
+        path.push(p);
+    }
+    let is_file = tokio::fs::metadata(&path).await.map(|m| m.is_file()).unwrap_or(false);
+    if is_file && (req.method() == Method::GET || req.method() == Method::HEAD) {
+        let mut file_req = Request::builder().method(req.method().clone()).uri(req.uri().clone());
+        for h in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::RANGE, header::IF_RANGE, header::ACCEPT_ENCODING] {
+            if let Some(v) = req.headers().get(&h) {
+                file_req = file_req.header(h, v);
+            }
+        }
+        let file_req = file_req.body(Body::empty()).unwrap();
+        return match ServeFile::new(&path).oneshot(file_req).await {
+            Ok(r) => finish(r.map(Body::new), cache),
+            Err(_) => error_page(app, StatusCode::INTERNAL_SERVER_ERROR).await,
+        };
+    }
+    if fallback {
+        let r = proxy(app, req).await;
+        return finish(r, Cache::Passthrough);
+    }
+    error_page(app, StatusCode::NOT_FOUND).await
+}
+
+async fn serve_file(path: &Path, req: Request, cache: Cache, app: &App) -> Response {
+    let is_file = tokio::fs::metadata(path).await.map(|m| m.is_file()).unwrap_or(false);
+    if !is_file {
+        return error_page(app, StatusCode::NOT_FOUND).await;
+    }
+    let mut file_req = Request::builder().method(req.method().clone()).uri(req.uri().clone());
+    for h in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::RANGE, header::IF_RANGE, header::ACCEPT_ENCODING] {
+        if let Some(v) = req.headers().get(&h) {
+            file_req = file_req.header(h, v);
+        }
+    }
+    match ServeFile::new(path).oneshot(file_req.body(Body::empty()).unwrap()).await {
+        Ok(r) => finish_web(r.map(Body::new), cache),
+        Err(_) => error_page(app, StatusCode::INTERNAL_SERVER_ERROR).await,
+    }
+}
+
+/// The web app shows images from /api/img (same origin) plus chan files; it
+/// needs nothing external, so it gets the tightest policy.
+fn finish_web(r: Response, cache: Cache) -> Response {
+    let mut r = finish(r, cache);
+    r.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"),
+    );
+    r
+}
+
+async fn error_page(app: &App, status: StatusCode) -> Response {
+    let path = app.static_root.join("html").join(format!("{}.html", status.as_u16()));
+    let body = tokio::fs::read(&path).await.unwrap_or_else(|_| status.to_string().into_bytes());
+    let mut r = (status, body).into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    finish(r, Cache::Private)
+}
+
+const SW_KILLSWITCH: &str = "self.addEventListener('install',()=>self.skipWaiting());\nself.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())await caches.delete(k);await self.registration.unregister();for(const c of await self.clients.matchAll({type:'window'}))c.navigate(c.url);})()));\n";
+
+/// Studio pages load remote images/previews, so they get their own (looser) CSP.
+fn finish_studio(r: Response, cache: Cache) -> Response {
+    let mut r = finish(r, cache);
+    r.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; connect-src 'self' https: http:; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"),
+    );
+    r
+}
+
+fn finish(mut r: Response, cache: Cache) -> Response {
+    let h = r.headers_mut();
+    let cc = match cache {
+        Cache::Revalidate => Some("public, max-age=0, must-revalidate"),
+        Cache::Short => Some("public, max-age=300, stale-while-revalidate=86400"),
+        Cache::Week => Some("public, max-age=604800"),
+        Cache::Forever => Some("public, max-age=31536000, immutable"),
+        Cache::Private => Some("private, no-store, max-age=0"),
+        Cache::Passthrough => None,
+    };
+    if let Some(cc) = cc {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+    }
+    h.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'self'; media-src 'self' blob:; img-src 'self' blob: data:; object-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self' https://www.youtube-nocookie.com/embed/; connect-src 'self' wss: ; font-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"),
+    );
+    h.insert(HeaderName::from_static("referrer-policy"), HeaderValue::from_static("same-origin"));
+    h.insert(HeaderName::from_static("x-frame-options"), HeaderValue::from_static("SAMEORIGIN"));
+    h.insert(HeaderName::from_static("x-content-type-options"), HeaderValue::from_static("nosniff"));
+    h.insert(HeaderName::from_static("permissions-policy"), HeaderValue::from_static("camera=(), microphone=(), geolocation=(), interest-cohort=()"));
+    h.insert(HeaderName::from_static("x-served-by"), HeaderValue::from_static("openchan-gate"));
+    h.remove("x-powered-by");
+    r
+}
+
+async fn health(app: &App) -> Response {
+    let backend = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(app.upstream.as_str()),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+    let body = serde_json::json!({
+        "ok": backend,
+        "engine": "jschan",
+        "gate": env!("CARGO_PKG_VERSION"),
+        "uptime_s": app.started.elapsed().as_secs(),
+        "backend_up": backend,
+        "static_root": app.static_root.join("html").join("index.html").exists(),
+        "blocklist_entries": app.scanner.entries(),
+        "files_scanned": app.scanner.files_scanned.load(Ordering::Relaxed),
+        "files_blocked": app.scanner.files_blocked.load(Ordering::Relaxed),
+    });
+    let mut r = (if backend { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, body.to_string()).into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+// ---------------------------------------------------------------------------
+// upload scanning
+// ---------------------------------------------------------------------------
+
+async fn scanned_upload(app: &App, req: Request, decoded: &str) -> Response {
+    let wants_json = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    let boundary = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| multer::parse_boundary(v).ok());
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, app.max_upload).await else {
+        return deny(wants_json, StatusCode::PAYLOAD_TOO_LARGE, "Upload too large", "That post is larger than this server accepts.");
+    };
+    if let Some(boundary) = boundary {
+        match scan::multipart_files(bytes.clone(), boundary).await {
+            Ok(files) => {
+                let scanner = app.scanner.clone();
+                let target = decoded.to_string();
+                let blocked = tokio::task::spawn_blocking(move || {
+                    files.iter().any(|(_, data)| {
+                        let v = scanner.check(data);
+                        if v.blocked_by.is_some() {
+                            scanner.record_block(&target, &v);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+                .await
+                .unwrap_or(true);
+                if blocked {
+                    return deny(
+                        wants_json,
+                        StatusCode::FORBIDDEN,
+                        "Upload rejected",
+                        "A file in this post matches a blocked-content hash list. The post was not accepted.",
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "multipart parse failed; letting backend decide");
+            }
+        }
+    }
+    proxy(app, Request::from_parts(parts, Body::from(bytes))).await
+}
+
+fn deny(json: bool, status: StatusCode, title: &str, message: &str) -> Response {
+    if json {
+        let mut r = (status, serde_json::json!({ "title": title, "message": message }).to_string()).into_response();
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        r
+    } else {
+        let html = format!(
+            "<!doctype html><meta charset=utf-8><title>{title}</title><link rel=stylesheet href=/css/style.css><div style=\"max-width:40em;margin:4em auto;font-family:sans-serif\"><h1>{title}</h1><p>{message}</p><p><a href=\"javascript:history.back()\">Back</a></p></div>"
+        );
+        let mut r = (status, html).into_response();
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// reverse proxy
+// ---------------------------------------------------------------------------
+
+const HOP: &[&str] = &["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade"];
+const STRIP_IN: &[&str] = &[
+    "x-real-ip", "x-forwarded-for", "forwarded", "x-country-code", "x-client-cell", "x-client-id", "x-client-tor",
+    "cf-connecting-ip", "cf-ipcountry", "cf-ray", "cf-visitor", "true-client-ip",
+];
+
+async fn proxy(app: &App, req: Request) -> Response {
+    let upstream = app.upstream.clone();
+    proxy_to(app, req, &upstream, false).await
+}
+
+async fn proxy_to(app: &App, mut req: Request, upstream: &str, studio: bool) -> Response {
+    let headers = req.headers();
+    let is_upgrade = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade"))
+        && headers.contains_key(header::UPGRADE);
+
+    let ident = ident::from_headers(
+        &app.ident_secret,
+        headers.get("x-client-cell").and_then(|v| v.to_str().ok()),
+        headers.get("x-client-id").and_then(|v| v.to_str().ok()),
+        headers.get("x-client-tor").is_some(),
+    );
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("openchan.app"));
+
+    let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+    let uri: hyper::Uri = match format!("http://{}{}", upstream, pq).parse() {
+        Ok(u) => u,
+        Err(_) => return plain(StatusCode::BAD_REQUEST, "bad uri"),
+    };
+
+    let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
+    let upgrade_proto = req.headers().get(header::UPGRADE).cloned();
+    let (parts, body) = req.into_parts();
+    let mut out = Request::builder().method(parts.method).uri(uri).version(hyper::Version::HTTP_11);
+    {
+        let h = out.headers_mut().unwrap();
+        for (k, v) in parts.headers.iter() {
+            let name = k.as_str();
+            if HOP.contains(&name) || STRIP_IN.contains(&name) || name == "host" || name.starts_with("cf-") {
+                continue;
+            }
+            if name == "cookie" {
+                // our account session never leaves the gate
+                if let Some(c) = v.to_str().ok().and_then(auth::strip_session) {
+                    if let Ok(v) = HeaderValue::from_str(&c) {
+                        h.append(k.clone(), v);
+                    }
+                }
+                continue;
+            }
+            h.append(k.clone(), v.clone());
+        }
+        h.insert(header::HOST, host);
+        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        h.insert("x-country-code", HeaderValue::from_static(ident.country));
+        if studio {
+            // the studio's rate buckets key on a coarse cell: the pseudonym's /64
+            if let Some(ip) = ident.ip {
+                let s = ip.segments();
+                let cell = format!("{:04x}{:04x}{:04x}{:04x}", s[0], s[1], s[2], s[3]);
+                h.insert("x-client-cell", HeaderValue::from_str(&cell).unwrap());
+            }
+        }
+        if let Some(ip) = ident.ip {
+            let v = HeaderValue::from_str(&ip.to_string()).unwrap();
+            h.insert("x-real-ip", v.clone());
+            h.insert("x-forwarded-for", v);
+        }
+        if let Some(proto) = upgrade_proto.filter(|_| is_upgrade) {
+            h.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+            h.insert(header::UPGRADE, proto);
+        }
+    }
+    let out = out.body(body).unwrap();
+
+    let mut resp = match app.client.request(out).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "backend unavailable");
+            return error_page(app, StatusCode::BAD_GATEWAY).await;
+        }
+    };
+
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(client_upgrade) = client_upgrade {
+            let backend_upgrade = hyper::upgrade::on(&mut resp);
+            tokio::spawn(async move {
+                if let (Ok(c), Ok(b)) = (client_upgrade.await, backend_upgrade.await) {
+                    let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(c), &mut TokioIo::new(b)).await;
+                }
+            });
+        }
+        let mut r = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+        for (k, v) in resp.headers() {
+            r = r.header(k, v);
+        }
+        return r.body(Body::empty()).unwrap();
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    for h in HOP {
+        parts.headers.remove(*h);
+    }
+    Response::from_parts(parts, Body::new(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_paths() {
+        assert_eq!(safe_rel("/b/thread/1.html").as_deref(), Some("b/thread/1.html"));
+        assert!(safe_rel("/../etc/passwd").is_none());
+        assert!(safe_rel("/b/../../x").is_none());
+    }
+
+    #[test]
+    fn private_regex() {
+        assert!(RE_PRIVATE.is_match("/b/manage/reports.html"));
+        assert!(RE_PRIVATE.is_match("/globalmanage/settings.html"));
+        assert!(RE_PRIVATE.is_match("/account.html"));
+        assert!(!RE_PRIVATE.is_match("/b/index.html"));
+    }
+
+    #[test]
+    fn cookie_parse() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_static("a=1; captchaid=0123456789abcdef01234567; z=2"));
+        assert_eq!(cookie(&h, "captchaid").as_deref(), Some("0123456789abcdef01234567"));
+    }
+}

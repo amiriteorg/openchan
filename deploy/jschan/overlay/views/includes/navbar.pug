@@ -1,0 +1,13 @@
+unless minimal
+	nav.navbar
+		a.nav-brand(href='/') openchan
+		a.nav-item(href='/') #{__('Feed')}
+		a.nav-item(href='/#/boards') #{__('Boards')}
+		a.nav-item(href='/#/saved') #{__('Saved')}
+		span.nav-sep
+		a.nav-item(href='/boards.html') #{__('All boards')}
+		a.nav-item#overboardlink(href='/overboard.html') #{__('Overboard')}
+		a.nav-item(href='/account.html') #{__('Account')}
+		if !modview && board
+			a.nav-item(href=`/${board._id}/manage/${managePage || 'index.html'}`) #{__('Manage')}
+		a.jsonly.nav-item.right#settings(data-label=(__('Settings')))

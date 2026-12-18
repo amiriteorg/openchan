@@ -1,0 +1,15 @@
+unless minimal
+	small.footer#bottom
+		a(href='/') openchan
+		|  · 
+		a(href='/news.html') #{__('news')}
+		|  · 
+		a(href='/rules.html') #{__('rules')}
+		|  · 
+		a(href='/faq.html') #{__('faq')}
+		|  · powered by 
+		a(href='https://gitgud.io/fatchan/jschan/') jschan
+		|  #{version} (AGPL-3.0)
+
+//- "render" script - for scripted things that are blocking
+script(src=`/js/render.js?v=${commit}`)

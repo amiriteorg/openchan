@@ -1,0 +1,19 @@
+[Unit]
+Description=Cloudflare Tunnel for OpenChan (outbound only, zero inbound ports)
+After=network-online.target openchan-gate.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openchan
+# Token lives in /etc/openchan.env as CLOUDFLARE_TUNNEL_TOKEN=...
+EnvironmentFile=/etc/openchan.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

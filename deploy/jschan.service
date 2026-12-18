@@ -1,0 +1,19 @@
+[Unit]
+Description=jschan (pm2-runtime: chan, build-worker, schedules, nightly backup)
+After=network.target mongod.service redis-server.service
+Requires=mongod.service redis-server.service
+
+[Service]
+Type=simple
+User=openchan
+WorkingDirectory=/opt/openchan/jschan
+Environment=NODE_ENV=production
+Environment=PM2_HOME=/opt/openchan/data/pm2
+ExecStart=/opt/openchan/jschan/node_modules/.bin/pm2-runtime start ecosystem.openchan.config.js --env production
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

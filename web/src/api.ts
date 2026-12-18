@@ -1,0 +1,274 @@
+/* Data layer: one Pin shape for everything the grid shows, whether it comes
+   from the open-web search API or from a jschan board. */
+
+export interface Pin {
+  id: string;
+  thumb: string;
+  srcset?: string;
+  full: string;
+  w?: number;
+  h?: number;
+  title: string;
+  source: string;
+  /** external page, or a thread route for board posts */
+  href?: string;
+  thread?: { board: string; id: number };
+  mature?: boolean;
+}
+
+export interface Board {
+  _id: string;
+  settings: { name: string; description?: string; sfw?: boolean };
+}
+
+export interface ChanFile {
+  filename: string;
+  hash: string;
+  thumbextension?: string;
+  hasThumb?: boolean;
+  spoiler?: boolean;
+  mimetype?: string;
+  originalFilename?: string;
+  sizeString?: string;
+  size?: number;
+  geometry?: { width?: number; height?: number; thumbwidth?: number; thumbheight?: number };
+}
+
+export interface ChanPost {
+  board: string;
+  postId: number;
+  thread?: number | null;
+  subject?: string | null;
+  name?: string;
+  tripcode?: string | null;
+  capcode?: string | null;
+  message?: string | null;
+  nomarkup?: string | null;
+  date: string;
+  bumped?: string;
+  files: ChanFile[];
+  replyposts?: number;
+  replyfiles?: number;
+  sticky?: number;
+  locked?: number;
+  replies?: ChanPost[];
+}
+
+interface WebImage {
+  id: string;
+  source: string;
+  sourceName: string;
+  title: string;
+  pageUrl: string;
+  thumbUrl: string;
+  fullUrl: string;
+  width?: number;
+  height?: number;
+  mature?: boolean;
+}
+
+async function json<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, { ...init, headers: { Accept: 'application/json', ...(init?.headers || {}) } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+const proxied = (url: string, w: number, any = false) =>
+  `/api/img?url=${encodeURIComponent(url)}${any ? '&any=1' : ''}&w=${w}`;
+
+function webPin(it: WebImage): Pin {
+  const local = it.thumbUrl.startsWith('/');
+  const chan = it.source === 'openchan' ? it.pageUrl.match(/^\/(\w+)\/thread\/(\d+)\.html/) : null;
+  const any = it.source === 'web';
+  return {
+    id: it.id,
+    thumb: local ? it.thumbUrl : proxied(it.thumbUrl || it.fullUrl, 480, any),
+    srcset: local
+      ? undefined
+      : [240, 360, 480, 720].map((w) => `${proxied(it.thumbUrl || it.fullUrl, w, any)} ${w}w`).join(', '),
+    full: it.fullUrl.startsWith('/') ? it.fullUrl : proxied(it.fullUrl || it.thumbUrl, 1600, any),
+    w: it.width,
+    h: it.height,
+    title: it.title,
+    source: it.sourceName,
+    href: chan ? undefined : it.pageUrl,
+    thread: chan ? { board: chan[1], id: Number(chan[2]) } : undefined,
+    mature: it.mature,
+  };
+}
+
+export const fileThumb = (f: ChanFile) =>
+  f.spoiler ? '/file/spoiler.png' : f.hasThumb && f.thumbextension ? `/file/thumb/${f.hash}${f.thumbextension}` : `/file/${f.filename}`;
+
+export const isImage = (f: ChanFile) => !f.mimetype || f.mimetype.startsWith('image/');
+
+export function postPins(post: ChanPost): Pin[] {
+  return post.files.map((f, i) => ({
+    id: `${post.board}:${post.postId}:${i}`,
+    thumb: fileThumb(f),
+    full: isImage(f) ? `/file/${f.filename}` : fileThumb(f),
+    w: f.geometry?.width,
+    h: f.geometry?.height,
+    title: post.subject || post.nomarkup?.split('\n')[0]?.slice(0, 90) || `/${post.board}/ No. ${post.postId}`,
+    source: `/${post.board}/`,
+    thread: { board: post.board, id: post.thread || post.postId },
+  }));
+}
+
+export async function search(q: string, page: number, mature: boolean): Promise<Pin[]> {
+  const p = new URLSearchParams({ q, page: String(page) });
+  if (mature) p.set('mature', '1');
+  const d = await json<{ results: WebImage[] }>(`/api/search?${p}`);
+  return d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin);
+}
+
+let boardsCache: Promise<Board[]> | null = null;
+export function boards(): Promise<Board[]> {
+  boardsCache ??= json<{ boards: Board[] }>('/boards.json').then((d) => d.boards ?? []);
+  return boardsCache;
+}
+
+export async function catalog(board: string): Promise<ChanPost[]> {
+  return json<ChanPost[]>(`/${board}/catalog.json`).catch(() => []);
+}
+
+export async function allCatalogs(): Promise<ChanPost[]> {
+  const bs = await boards();
+  const lists = await Promise.all(bs.map((b) => catalog(b._id)));
+  return lists.flat().sort((a, b) => Date.parse(b.bumped ?? b.date) - Date.parse(a.bumped ?? a.date));
+}
+
+export async function thread(board: string, id: number): Promise<ChanPost> {
+  return json<ChanPost>(`/${board}/thread/${id}.json?t=${Date.now()}`);
+}
+
+export interface PostResult {
+  ok: boolean;
+  postId?: number;
+  message?: string;
+  link?: string;
+}
+
+/** Post through jschan's own form endpoint (multipart, JSON reply). */
+export async function submitPost(board: string, form: FormData): Promise<PostResult> {
+  const res = await fetch(`/forms/board/${board}/post`, {
+    method: 'POST',
+    body: form,
+    headers: { Accept: 'application/json', 'X-Using-XHR': 'true' },
+  });
+  let body: Record<string, unknown> = {};
+  try {
+    body = await res.json();
+  } catch {
+    /* html error page */
+  }
+  if (res.ok && typeof body.postId === 'number') return { ok: true, postId: body.postId };
+  const message =
+    (typeof body.message === 'string' && body.message) ||
+    (Array.isArray(body.messages) && body.messages.join(' ')) ||
+    (typeof body.title === 'string' && body.title) ||
+    `Post failed (${res.status})`;
+  const link = (body.link as { href?: string } | undefined)?.href;
+  return { ok: false, message, link };
+}
+
+/* ================================ accounts ================================ */
+
+export interface Me {
+  username: string;
+  created: number;
+  hasPassword: boolean;
+  passkeys: { id: number; name: string; created: number; lastUsed: number | null }[];
+}
+
+/** Anubis answered instead of us: the page has to be (re)loaded to solve its check. */
+export class ChallengeNeeded extends Error {}
+
+async function authCall<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const type = res.headers.get('content-type') || '';
+  if (!type.includes('application/json')) throw new ChallengeNeeded('verification needed');
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+  return data as T;
+}
+
+export const auth = {
+  me: () => authCall<{ user: Me | null }>('/auth/me').then((d) => d.user),
+  register: (username: string, password: string) =>
+    authCall<{ user: Me }>('/auth/register', 'POST', { username, password }).then((d) => d.user),
+  login: (username: string, password: string) =>
+    authCall<{ user: Me }>('/auth/login', 'POST', { username, password }).then((d) => d.user),
+  logout: () => authCall('/auth/logout', 'POST', {}),
+  setPassword: (current: string, next: string) =>
+    authCall<{ user: Me }>('/auth/password', 'POST', { current, new: next }).then((d) => d.user),
+  removePasskey: (id: number) => authCall<{ user: Me }>(`/auth/passkey/${id}`, 'DELETE', {}).then((d) => d.user),
+  deleteAccount: (username: string) => authCall('/auth/delete', 'POST', { username }),
+  getSaved: () => authCall<{ saved: Pin[] }>('/auth/saved').then((d) => d.saved),
+  putSaved: (saved: Pin[]) => authCall('/auth/saved', 'PUT', { saved }),
+};
+
+/* ---- passkeys (WebAuthn JSON ⇄ ArrayBuffer) ---- */
+
+const b64uToBuf = (s: string) => {
+  const b = s.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b + '='.repeat((4 - (b.length % 4)) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
+};
+const bufToB64u = (b: ArrayBuffer | null | undefined) =>
+  b ? btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : null;
+
+type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+export const passkeysSupported = () => typeof window !== 'undefined' && !!window.PublicKeyCredential;
+
+export async function passkeyRegister(username: string, name: string): Promise<Me> {
+  const { state, options } = await authCall<{ state: string; options: Json }>('/auth/passkey/register/start', 'POST', { username });
+  const pk = { ...options.publicKey };
+  pk.challenge = b64uToBuf(pk.challenge);
+  pk.user = { ...pk.user, id: b64uToBuf(pk.user.id) };
+  pk.excludeCredentials = (pk.excludeCredentials || []).map((c: Json) => ({ ...c, id: b64uToBuf(c.id) }));
+  const cred = (await navigator.credentials.create({ publicKey: pk })) as PublicKeyCredential | null;
+  if (!cred) throw new Error('Passkey setup was cancelled.');
+  const r = cred.response as AuthenticatorAttestationResponse;
+  const credential = {
+    id: cred.id,
+    rawId: bufToB64u(cred.rawId),
+    type: cred.type,
+    response: {
+      clientDataJSON: bufToB64u(r.clientDataJSON),
+      attestationObject: bufToB64u(r.attestationObject),
+      transports: r.getTransports?.() ?? undefined,
+    },
+    extensions: cred.getClientExtensionResults(),
+  };
+  return authCall<{ user: Me }>('/auth/passkey/register/finish', 'POST', { state, credential, name }).then((d) => d.user);
+}
+
+export async function passkeyLogin(username: string): Promise<Me> {
+  const { state, options } = await authCall<{ state: string; options: Json }>('/auth/passkey/login/start', 'POST', { username });
+  const pk = { ...options.publicKey };
+  pk.challenge = b64uToBuf(pk.challenge);
+  pk.allowCredentials = (pk.allowCredentials || []).map((c: Json) => ({ ...c, id: b64uToBuf(c.id) }));
+  const cred = (await navigator.credentials.get({ publicKey: pk })) as PublicKeyCredential | null;
+  if (!cred) throw new Error('Sign-in was cancelled.');
+  const r = cred.response as AuthenticatorAssertionResponse;
+  const credential = {
+    id: cred.id,
+    rawId: bufToB64u(cred.rawId),
+    type: cred.type,
+    response: {
+      authenticatorData: bufToB64u(r.authenticatorData),
+      clientDataJSON: bufToB64u(r.clientDataJSON),
+      signature: bufToB64u(r.signature),
+      userHandle: bufToB64u(r.userHandle),
+    },
+    extensions: cred.getClientExtensionResults(),
+  };
+  return authCall<{ user: Me }>('/auth/passkey/login/finish', 'POST', { state, credential }).then((d) => d.user);
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=Anubis proof-of-work check in front of openchan-gate (challenges account pages only)
+After=network.target openchan-gate.service
+
+[Service]
+Type=simple
+User=openchan
+EnvironmentFile=/opt/openchan/data/secrets.env
+Environment=BIND=127.0.0.1:4173 TARGET=http://127.0.0.1:4180 METRICS_BIND=127.0.0.1:9091
+Environment=POLICY_FNAME=/opt/openchan/deploy/jschan/anubis-policy.yaml REDIRECT_DOMAINS=openchan.app
+Environment=COOKIE_SAME_SITE=Lax COOKIE_HTTP_ONLY=true SERVE_ROBOTS_TXT=false SLOG_LEVEL=WARN
+# key from secrets.env so passes survive restarts
+ExecStart=/bin/sh -c 'ED25519_PRIVATE_KEY_HEX="$ANUBIS_KEY" exec /opt/openchan/opt/anubis/bin/anubis'
+Restart=always
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

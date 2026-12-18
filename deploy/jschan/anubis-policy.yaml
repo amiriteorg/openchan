@@ -1,0 +1,27 @@
+# Anubis policy for openchan. Anubis (Techaro) sits in front of openchan-gate:
+#   cloudflared → anubis :4173 → openchan-gate :4180
+# Only the account flows are challenged (proof-of-work, the anime-girl page);
+# known AI scrapers are refused; everything else passes straight through.
+bots:
+  - import: (data)/meta/ai-block-aggressive.yaml
+
+  - name: account-pages
+    path_regex: ^/(account|auth/(register|login|password|passkey/(register|login)/(start|finish)))$
+    action: CHALLENGE
+    challenge:
+      algorithm: fast
+      difficulty: 4
+
+  - name: everything-else
+    path_regex: .*
+    action: ALLOW
+
+dnsbl: false
+
+status_codes:
+  CHALLENGE: 200
+  DENY: 403
+
+store:
+  backend: memory
+  parameters: {}

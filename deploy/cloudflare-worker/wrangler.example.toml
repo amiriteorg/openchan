@@ -1,0 +1,19 @@
+# Copy to wrangler.toml and fill in your tunnel ID.
+name = "openchan-edge"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+routes = [
+  { pattern = "ochan.app", custom_domain = true },
+  { pattern = "www.ochan.app", custom_domain = true },
+  { pattern = "openchan.app", custom_domain = true },
+  { pattern = "www.openchan.app", custom_domain = true }
+]
+
+# Cloudflare Tunnel running on the origin, reached through Workers VPC.
+# The Worker calls env.ORIGIN.fetch("http://127.0.0.1:4173/...") and the tunnel
+# forwards to the OpenChan Vite preview server / API inside the sandbox.
+[[vpc_networks]]
+binding = "ORIGIN"
+tunnel_id = "<your-tunnel-id>"
+remote = true

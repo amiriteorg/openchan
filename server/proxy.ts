@@ -1,0 +1,518 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import sharp from 'sharp';
+import { USER_AGENT } from './util';
+
+/**
+ * Same-origin image proxy with a two-tier cache and on-the-fly resizing.
+ *
+ * Every remote image is relayed through /api/img so the browser can draw it to a
+ * canvas (palette extraction + PNG export) without tainting, and so upstream
+ * hosts never see the user's IP or cookies.
+ *
+ * - Default mode: only hosts belonging to OpenChan's search sources are allowed.
+ * - `?any=1` mode: used for images found by the indiscriminate web crawler on
+ *   arbitrary sites (including adult sites). Any public http(s) image URL is
+ *   accepted; an optional `ref` page URL is sent as the Referer header so
+ *   hotlink-protected sites still serve their images.
+ * - `?w=480&q=78&f=webp` resizes/re-encodes with sharp. Grid thumbnails fetch
+ *   only what they need (WebP, ~4-10x smaller than the original), while the
+ *   lightbox asks for a larger width. GIF/SVG pass through untouched.
+ *
+ * Cache layers:
+ *   1. In-memory LRU for resized variants (190 MB) + raw upstream buffers (96 MB).
+ *   2. On-disk cache under data/image-cache (survives restarts, capped at 600 MB).
+ *   3. Browser / Service Worker cache via immutable Cache-Control + ETag.
+ * Concurrent requests for the same URL/variant are coalesced into one fetch.
+ */
+
+const ALLOWED_HOSTS = new Set([
+  'upload.wikimedia.org',
+  'thumb.wikimedia.org',
+  'commons.wikimedia.org',
+  'live.staticflickr.com',
+  'openaccess-cdn.clevelandart.org',
+  'images.metmuseum.org',
+  'images-assets.nasa.gov',
+  'covers.openlibrary.org',
+  'th.wallhaven.cc',
+  'w.wallhaven.cc',
+  'api.openverse.org',
+  'api.europeana.eu',
+  'static.tvmaze.com',
+  'images.pexels.com',
+  'images.unsplash.com',
+  'image.tmdb.org',
+  'www.artic.edu',
+  'framemark.vam.ac.uk',
+  'cdn.donmai.us',
+  'danbooru.donmai.us',
+  'archive.org',
+]);
+
+const ALLOWED_SUFFIXES = [
+  '.wikimedia.org',
+  '.staticflickr.com',
+  '.mzstatic.com',
+  '.dzcdn.net',
+  '.pixabay.com',
+  '.giphy.com',
+  '.artic.edu',
+  '.vam.ac.uk',
+  '.donmai.us',
+  '.archive.org',
+  '.si.edu',
+];
+
+export function isAllowedImageUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (ALLOWED_HOSTS.has(host)) return true;
+  if (host === 'pixabay.com') return true;
+  return ALLOWED_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+/** Any plain http(s) URL without credentials — used by the web crawler proxy mode. */
+export function isAnyImageUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  return true;
+}
+
+function cleanReferer(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
+    if (u.username || u.password) return undefined;
+    return u.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ImageTransform {
+  /** Target width in pixels (height follows the source aspect ratio). */
+  width?: number;
+  /** Encoder quality, 35-95. */
+  quality?: number;
+  /** Output format. Defaults to WebP whenever a width is requested. */
+  format?: 'webp' | 'jpeg' | 'png' | 'original';
+}
+
+interface CacheEntry {
+  body: Buffer;
+  type: string;
+  bytes: number;
+  etag: string;
+}
+
+interface RawImage {
+  body: Buffer;
+  type: string;
+}
+
+const MAX_BYTES = 190 * 1024 * 1024;
+const MAX_RAW_BYTES = 96 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_DISK_BYTES = 600 * 1024 * 1024;
+const DISK_DIR = path.join(process.cwd(), 'data', 'image-cache');
+
+const cache = new Map<string, CacheEntry>();
+let cachedBytes = 0;
+
+const rawCache = new Map<string, RawImage>();
+let rawCachedBytes = 0;
+
+const stats = { memoryHits: 0, diskHits: 0, misses: 0, upstreamFailures: 0, diskBytes: 0, diskWrites: 0 };
+
+function getCached(url: string): CacheEntry | undefined {
+  const hit = cache.get(url);
+  if (!hit) return undefined;
+  // Refresh recency for LRU eviction.
+  cache.delete(url);
+  cache.set(url, hit);
+  return hit;
+}
+
+function putCached(url: string, entry: CacheEntry) {
+  if (cache.has(url)) return;
+  cache.set(url, entry);
+  cachedBytes += entry.bytes;
+  while (cachedBytes > MAX_BYTES && cache.size > 0) {
+    const oldestKey = cache.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    const old = cache.get(oldestKey);
+    cache.delete(oldestKey);
+    if (old) cachedBytes -= old.bytes;
+  }
+}
+
+function getRaw(key: string): RawImage | undefined {
+  const hit = rawCache.get(key);
+  if (!hit) return undefined;
+  rawCache.delete(key);
+  rawCache.set(key, hit);
+  return hit;
+}
+
+function putRaw(key: string, image: RawImage) {
+  if (rawCache.has(key)) return;
+  rawCache.set(key, image);
+  rawCachedBytes += image.body.byteLength;
+  while (rawCachedBytes > MAX_RAW_BYTES && rawCache.size > 0) {
+    const oldestKey = rawCache.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    const old = rawCache.get(oldestKey);
+    rawCache.delete(oldestKey);
+    if (old) rawCachedBytes -= old.body.byteLength;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Disk cache                                                          */
+/* ------------------------------------------------------------------ */
+
+const diskKey = (key: string) => crypto.createHash('sha256').update(key).digest('hex');
+const diskFile = (key: string) => path.join(DISK_DIR, `${diskKey(key)}.bin`);
+const diskMetaFile = (key: string) => path.join(DISK_DIR, `${diskKey(key)}.json`);
+
+async function readDisk(key: string): Promise<CacheEntry | null> {
+  try {
+    const [buf, metaRaw] = await Promise.all([
+      fs.readFile(diskFile(key)),
+      fs.readFile(diskMetaFile(key), 'utf8').catch(() => ''),
+    ]);
+    if (!buf.byteLength) return null;
+    let type = 'image/jpeg';
+    let etag = '';
+    try {
+      const meta = JSON.parse(metaRaw) as { type?: string; etag?: string };
+      if (meta.type) type = meta.type;
+      if (meta.etag) etag = meta.etag;
+    } catch {
+      // meta is optional
+    }
+    return { body: buf, type, bytes: buf.byteLength, etag: etag || makeEtag(key) };
+  } catch {
+    return null;
+  }
+}
+
+let diskWritesSincePrune = 0;
+async function writeDisk(key: string, entry: CacheEntry): Promise<void> {
+  try {
+    await fs.mkdir(DISK_DIR, { recursive: true });
+    const base = diskKey(key);
+    const tmp = path.join(DISK_DIR, `.${base}.tmp`);
+    await fs.writeFile(tmp, entry.body);
+    await fs.rename(tmp, diskFile(key));
+    await fs.writeFile(
+      diskMetaFile(key),
+      JSON.stringify({ type: entry.type, etag: entry.etag, at: Date.now(), bytes: entry.bytes }),
+    );
+    stats.diskBytes += entry.bytes;
+    stats.diskWrites++;
+    diskWritesSincePrune++;
+    if (diskWritesSincePrune >= 40 || stats.diskBytes > MAX_DISK_BYTES) {
+      diskWritesSincePrune = 0;
+      void pruneDisk();
+    }
+  } catch {
+    // Disk is best-effort — memory cache still works.
+  }
+}
+
+async function pruneDisk(): Promise<void> {
+  try {
+    const names = await fs.readdir(DISK_DIR);
+    const files = names.filter((n) => n.endsWith('.bin'));
+    if (!files.length) return;
+    const entries = await Promise.all(
+      files.map(async (name) => {
+        try {
+          const st = await fs.stat(path.join(DISK_DIR, name));
+          return { name, size: st.size, mtime: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const live = entries.filter((e): e is NonNullable<typeof e> => !!e);
+    let total = live.reduce((sum, e) => sum + e.size, 0);
+    if (total <= MAX_DISK_BYTES) {
+      stats.diskBytes = total;
+      return;
+    }
+    live.sort((a, b) => a.mtime - b.mtime);
+    for (const file of live) {
+      if (total <= MAX_DISK_BYTES * 0.85) break;
+      const base = file.name.replace(/\.bin$/, '');
+      await fs.rm(path.join(DISK_DIR, file.name), { force: true }).catch(() => {});
+      await fs.rm(path.join(DISK_DIR, `${base}.json`), { force: true }).catch(() => {});
+      total -= file.size;
+    }
+    stats.diskBytes = total;
+  } catch {
+    // ignore
+  }
+}
+
+export function getProxyCacheStats() {
+  return {
+    memoryEntries: cache.size,
+    memoryBytes: cachedBytes,
+    rawEntries: rawCache.size,
+    rawBytes: rawCachedBytes,
+    ...stats,
+  };
+}
+
+/** Warm the disk size counter in the background at module load. */
+void pruneDisk();
+
+/* ------------------------------------------------------------------ */
+/* Relay + resize                                                      */
+/* ------------------------------------------------------------------ */
+
+function makeEtag(key: string): string {
+  return `"oc-${crypto.createHash('sha1').update(key).digest('hex').slice(0, 20)}"`;
+}
+
+export type ProxyResult =
+  | { ok: true; body: Buffer; type: string; etag: string; cache: 'memory' | 'disk' | 'miss' }
+  | { ok: false; status: number; message: string };
+
+type RawResult =
+  | { ok: true; body: Buffer; type: string }
+  | { ok: false; status: number; message: string };
+
+const inflight = new Map<string, Promise<ProxyResult>>();
+const rawInflight = new Map<string, Promise<RawResult>>();
+
+async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawResult> {
+  const rawKey = opts.referer ? `raw::${opts.referer}::${raw}` : `raw::${raw}`;
+  const cached = getRaw(rawKey);
+  if (cached) return { ok: true, ...cached };
+  const pending = rawInflight.get(rawKey);
+  if (pending) return pending;
+
+  const work = (async (): Promise<RawResult> => {
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': USER_AGENT,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.8',
+      };
+      let referer = cleanReferer(opts.referer);
+      if (!referer) {
+        try {
+          referer = `${new URL(raw).origin}/`;
+        } catch {
+          referer = undefined;
+        }
+      }
+      // Some museum CDNs (Art Institute of Chicago) reject non-browser UAs.
+      if (/artic\.edu$/i.test(new URL(raw).hostname)) {
+        headers['User-Agent'] =
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36';
+      }
+      if (referer) headers.Referer = referer;
+
+      const res = await fetch(raw, {
+        redirect: 'follow',
+        headers,
+        signal: AbortSignal.timeout(18_000),
+      });
+      if (!res.ok) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        stats.upstreamFailures++;
+        return { ok: false, status: res.status === 404 ? 404 : 502, message: `Upstream ${res.status}` };
+      }
+      const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!type.startsWith('image/')) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        stats.upstreamFailures++;
+        return { ok: false, status: 502, message: 'Upstream did not return an image' };
+      }
+      const len = parseInt(res.headers.get('content-length') || '0', 10);
+      if (len > MAX_IMAGE_BYTES) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        return { ok: false, status: 413, message: 'Image too large to relay' };
+      }
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength > MAX_IMAGE_BYTES) {
+        return { ok: false, status: 413, message: 'Image too large to relay' };
+      }
+      const body = Buffer.from(ab);
+      putRaw(rawKey, { body, type });
+      return { ok: true, body, type };
+    } catch (err) {
+      stats.upstreamFailures++;
+      const msg =
+        err instanceof Error && /timeout|aborted/i.test(err.message)
+          ? 'Upstream timed out'
+          : 'Upstream unreachable';
+      return { ok: false, status: 504, message: msg };
+    }
+  })();
+
+  rawInflight.set(rawKey, work);
+  try {
+    return await work;
+  } finally {
+    rawInflight.delete(rawKey);
+  }
+}
+
+async function shapeImage(
+  body: Buffer,
+  type: string,
+  transform: ImageTransform | undefined,
+): Promise<{ body: Buffer; type: string }> {
+  if (!transform) return { body, type };
+  const width = transform.width ? Math.max(32, Math.min(4096, Math.round(transform.width))) : undefined;
+  const format =
+    transform.format && transform.format !== 'original'
+      ? transform.format
+      : width
+        ? 'webp'
+        : 'original';
+  if (!width && format === 'original') return { body, type };
+  if (type === 'image/gif' || type === 'image/svg+xml') return { body, type };
+
+  const quality = Math.max(35, Math.min(95, Math.round(transform.quality ?? 78)));
+  try {
+    let pipeline = sharp(body, { failOn: 'none', animated: false }).rotate();
+    if (width) {
+      pipeline = pipeline.resize({
+        width,
+        withoutEnlargement: true,
+        fit: 'inside',
+        fastShrinkOnLoad: true,
+      });
+    }
+    if (format === 'webp') {
+      pipeline = pipeline.webp({ quality, effort: 2, smartSubsample: true });
+    } else if (format === 'jpeg') {
+      pipeline = pipeline.jpeg({ quality, mozjpeg: true });
+    } else if (format === 'png') {
+      pipeline = pipeline.png({ compressionLevel: 8 });
+    } else {
+      return { body, type };
+    }
+    const out = await pipeline.toBuffer();
+    if (!out.byteLength) return { body, type };
+    return { body: out, type: `image/${format}` };
+  } catch {
+    // Corrupt or unsupported file (e.g. some AVIF/HEIC variants): pass through.
+    return { body, type };
+  }
+}
+
+function variantKey(base: string, transform: ImageTransform | undefined): string {
+  if (!transform) return base;
+  const parts: string[] = [];
+  if (transform.width) parts.push(`w${Math.round(transform.width)}`);
+  if (transform.quality) parts.push(`q${Math.round(transform.quality)}`);
+  if (transform.format && transform.format !== 'original') parts.push(transform.format);
+  return parts.length ? `${base}::${parts.join('::')}` : base;
+}
+
+async function relay(
+  raw: string,
+  opts: { referer?: string; cacheKey: string; transform?: ImageTransform },
+): Promise<ProxyResult> {
+  const key = opts.cacheKey;
+  const mem = getCached(key);
+  if (mem) {
+    stats.memoryHits++;
+    return { ok: true, body: mem.body, type: mem.type, etag: mem.etag, cache: 'memory' };
+  }
+  const pending = inflight.get(key);
+  if (pending) return pending;
+
+  const work = (async (): Promise<ProxyResult> => {
+    const disk = await readDisk(key);
+    if (disk) {
+      putCached(key, disk);
+      stats.diskHits++;
+      return { ok: true, body: disk.body, type: disk.type, etag: disk.etag, cache: 'disk' };
+    }
+    const rawRes = await fetchRaw(raw, { referer: opts.referer });
+    if (!rawRes.ok) return rawRes;
+    const shaped = await shapeImage(rawRes.body, rawRes.type, opts.transform);
+    const entry: CacheEntry = {
+      body: shaped.body,
+      type: shaped.type,
+      bytes: shaped.body.byteLength,
+      etag: makeEtag(key),
+    };
+    putCached(key, entry);
+    void writeDisk(key, entry);
+    stats.misses++;
+    return { ok: true, body: entry.body, type: entry.type, etag: entry.etag, cache: 'miss' };
+  })();
+
+  inflight.set(key, work);
+  try {
+    return await work;
+  } finally {
+    inflight.delete(key);
+  }
+}
+
+/** Relay an image from an allowlisted search-source host. */
+export async function fetchProxiedImage(
+  raw: string,
+  transform?: ImageTransform,
+): Promise<ProxyResult> {
+  if (!isAllowedImageUrl(raw)) {
+    return { ok: false, status: 403, message: 'Image host not allowed' };
+  }
+  return relay(raw, { cacheKey: variantKey(raw, transform), transform });
+}
+
+/** Relay an image from any http(s) host (web-crawler images; optional Referer). */
+export async function fetchAnyImage(
+  raw: string,
+  referer?: string,
+  transform?: ImageTransform,
+): Promise<ProxyResult> {
+  if (!isAnyImageUrl(raw)) {
+    return { ok: false, status: 400, message: 'Image URL must be http(s)' };
+  }
+  const ref = cleanReferer(referer);
+  const base = ref ? `any::${raw}::${ref}` : `any::${raw}`;
+  return relay(raw, {
+    referer: ref,
+    cacheKey: variantKey(base, transform),
+    transform,
+  });
+}

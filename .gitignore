@@ -1,0 +1,20 @@
+node_modules
+dist
+data/
+.DS_Store
+*.local
+.env
+
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+
+gate/target/
+web/dist/
+
+# local-only
+openchan-plan.md
+deploy/LOCAL.md
+deploy/cloudflare-worker/wrangler.toml
+deploy/cloudflare-worker/.wrangler/

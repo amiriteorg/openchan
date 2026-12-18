@@ -1,0 +1,270 @@
+/* openchan — jschan theme on the same tokens as the web app (web/src/styles.css).
+   Neutral, follows the system theme, system fonts, one accent. Loaded after
+   style.css; most colours flow through jschan's own variables. */
+:root {
+	--oc-bg: #fafafa;
+	--oc-surface: #ffffff;
+	--oc-raised: #f1f1f2;
+	--oc-line: rgba(0, 0, 0, 0.08);
+	--oc-text: #0f0f10;
+	--oc-muted: #6e6e73;
+	--oc-accent: #3b6bff;
+	--oc-primary: #0f0f10;
+	--oc-on-primary: #ffffff;
+	--oc-scrim: rgba(250, 250, 250, 0.8);
+	--oc-shadow: 0 8px 30px -12px rgba(0, 0, 0, 0.25);
+	--oc-font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+	--oc-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+	--icon-color: none;
+	--alt-label-color: var(--oc-raised);
+	--alt-font-color: var(--oc-text);
+	--background-top: var(--oc-bg);
+	--background-rest: var(--oc-bg);
+	--navbar-color: var(--oc-scrim);
+	--post-color: var(--oc-surface);
+	--post-outline-color: var(--oc-line);
+	--label-color: var(--oc-raised);
+	--box-border-color: var(--oc-line);
+	--darken: rgba(0, 0, 0, 0.05);
+	--highlighted-post-color: color-mix(in srgb, var(--oc-accent) 9%, var(--oc-surface));
+	--highlighted-post-outline-color: color-mix(in srgb, var(--oc-accent) 40%, transparent);
+	--board-title: var(--oc-text);
+	--hr: var(--oc-line);
+	--font-color: var(--oc-text);
+	--name-color: var(--oc-text);
+	--capcode-color: var(--oc-accent);
+	--subject-color: var(--oc-text);
+	--link-color: var(--oc-text);
+	--post-link-color: var(--oc-accent);
+	--link-hover: var(--oc-accent);
+	--input-borders: var(--oc-line);
+	--input-color: var(--oc-text);
+	--input-background: var(--oc-surface);
+	--dice-color: #d97706;
+	--title-color: var(--oc-text);
+	--greentext-color: #3f9c45;
+	--pinktext-color: #d6578a;
+	color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--oc-bg: #0b0b0c;
+		--oc-surface: #141415;
+		--oc-raised: #1c1c1e;
+		--oc-line: rgba(255, 255, 255, 0.08);
+		--oc-text: #ededee;
+		--oc-muted: #8e8e93;
+		--oc-accent: #6d8bff;
+		--oc-primary: #ededee;
+		--oc-on-primary: #0b0b0c;
+		--oc-scrim: rgba(11, 11, 12, 0.75);
+		--oc-shadow: 0 10px 40px -12px rgba(0, 0, 0, 0.8);
+		--darken: rgba(255, 255, 255, 0.05);
+		--greentext-color: #6cc070;
+		--pinktext-color: #ee7aa6;
+	}
+}
+
+/* ---------- base ---------- */
+body {
+	font: 14px/1.5 var(--oc-font);
+	color: var(--oc-text);
+	background: var(--oc-bg);
+	-webkit-font-smoothing: antialiased;
+}
+main { margin: 60px 0 0; padding: 0 clamp(8px, 2.5vw, 24px); }
+a { color: var(--link-color); text-underline-offset: 2px; }
+a:hover { color: var(--oc-accent); }
+hr { border: 0; border-top: 1px solid var(--oc-line); margin: 16px 0; }
+pre, .post-message { font-family: var(--oc-font); }
+.code, .mono, code { font-family: var(--oc-mono); border-radius: 8px; }
+
+/* ---------- navbar ---------- */
+.navbar {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	height: 56px;
+	padding: 0 12px;
+	box-sizing: border-box;
+	background: var(--oc-scrim);
+	backdrop-filter: saturate(1.8) blur(18px);
+	-webkit-backdrop-filter: saturate(1.8) blur(18px);
+	border-bottom: 1px solid var(--oc-line);
+	box-shadow: none;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+.navbar::-webkit-scrollbar { display: none; }
+.nav-brand { font-weight: 800; font-size: 18px; letter-spacing: -0.04em; color: var(--oc-text); text-decoration: none; padding: 0 12px 0 6px; flex: none; }
+.nav-item {
+	float: none;
+	flex: none;
+	line-height: 1;
+	padding: 9px 13px;
+	border-radius: 999px;
+	font-weight: 600;
+	color: var(--oc-muted);
+	text-decoration: none;
+}
+.nav-item:hover { color: var(--oc-text); background: var(--oc-raised); }
+.nav-item.right, #settings { margin-left: auto; float: none; }
+.nav-sep { width: 1px; height: 20px; background: var(--oc-line); margin: 0 6px; flex: none; }
+
+/* ---------- headers ---------- */
+.board-header { text-align: left; max-width: 1100px; margin: 18px auto 8px; }
+.board-title, h1.board-title { font-size: clamp(22px, 3vw, 30px); font-weight: 750; letter-spacing: -0.03em; color: var(--oc-text); margin: 4px 0 2px; }
+.board-title a { color: inherit; text-decoration: none; }
+.board-description { color: var(--oc-muted); font-weight: 400; margin: 0 0 6px; }
+.board-banner { border-radius: 12px; max-width: min(300px, 90vw); }
+
+/* ---------- posts ---------- */
+.post-container, #float .post-container {
+	background: var(--oc-surface);
+	border: 1px solid var(--oc-line);
+	border-radius: 14px;
+	box-shadow: none;
+	padding: 12px 14px;
+	margin: 6px 0;
+	max-width: min(100%, 860px);
+	box-sizing: border-box;
+}
+.post-container.op { background: transparent; border: 0; padding: 4px 0 10px; max-width: 100%; }
+.post-info { color: var(--oc-muted); font-size: 12.5px; }
+.post-subject { font-weight: 700; color: var(--oc-text); }
+.post-name { font-weight: 700; color: var(--oc-text); }
+.post-message { font-size: 14.5px; line-height: 1.55; margin: 6px 2px 2px; }
+.post-file-info { font-size: 11.5px; color: var(--oc-muted); }
+.file-thumb, .post-file-src img, .post-file-src video { border-radius: 10px; box-shadow: none; }
+.quote, .post-message a.quote { color: var(--post-link-color); font-weight: 600; text-decoration: none; }
+
+/* ---------- boxes, tables, pills ---------- */
+.pages, .stickynav, #livetext, #threadstats, .bottom-reply, .collapse, #action-menu {
+	background: var(--oc-surface);
+	border: 1px solid var(--oc-line);
+	border-radius: 999px;
+	box-shadow: none;
+}
+.pages, .stickynav { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px 6px; margin: 6px 0; }
+.pages a, .stickynav a { padding: 5px 10px; border-radius: 999px; text-decoration: none; font-weight: 600; color: var(--oc-muted); }
+.pages a:hover, .stickynav a:hover { background: var(--oc-raised); color: var(--oc-text); }
+.wrapbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+#action-menu, .collapse { border-radius: 14px; }
+.table-container table, table.boardtable, .newstable, #hotposts {
+	background: var(--oc-surface);
+	border: 1px solid var(--oc-line);
+	border-radius: 14px;
+	border-collapse: separate;
+	border-spacing: 0;
+	overflow: hidden;
+}
+th, .alt { background: var(--oc-raised); color: var(--oc-text); font-weight: 650; font-size: 12.5px; padding: 9px 12px; }
+td { padding: 9px 12px; border-top: 1px solid var(--oc-line); }
+
+/* ---------- catalog: masonry ---------- */
+.catalog { display: block; columns: 220px auto; column-gap: 10px; padding: 4px 0 24px; }
+.catalog > .anchor { display: block; height: 0; margin: 0; }
+.catalog-tile {
+	display: inline-block;
+	width: 100%;
+	height: auto;
+	max-height: none;
+	margin: 0 0 10px;
+	padding: 0 0 10px;
+	text-align: left;
+	break-inside: avoid;
+	overflow: hidden;
+	background: var(--oc-surface);
+	border: 1px solid var(--oc-line);
+	border-radius: 12px;
+	box-shadow: none;
+}
+.catalog-tile .col, .catalog-tile .row.ct-r1 { display: block; }
+.catalog-tile .catalog-thumb, .catalog-thumb {
+	display: block;
+	width: 100%;
+	height: auto;
+	max-height: 440px;
+	max-width: none;
+	margin: 0;
+	padding: 0;
+	border-radius: 0;
+	box-shadow: none;
+	object-fit: cover;
+	background: var(--oc-raised);
+}
+.catalog-thumb.small { width: 48px; height: 48px; max-height: 48px; border-radius: 8px; display: inline-block; margin: 6px 0 0 6px; }
+.catalog-tile .row.ct-r2 { padding: 0 8px; }
+.catalog-tile .post-info { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 9px 11px 2px; font-size: 12px; }
+.catalog-tile .post-info br { display: none; }
+.catalog-tile .post-subject { font-size: 14px; }
+.catalog-tile .post-message {
+	padding: 0 11px;
+	margin: 4px 0 0;
+	font-size: 13px;
+	color: var(--oc-muted);
+	display: -webkit-box;
+	-webkit-line-clamp: 4;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	white-space: pre-wrap;
+}
+select.postmenu {
+	flex: none !important;
+	max-width: 24px !important;
+	width: 24px;
+	height: 20px;
+	padding: 0;
+	border: 1px solid var(--oc-line);
+	border-radius: 999px;
+	background: var(--oc-surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%238e8e93' fill='none' stroke-width='1.6'/%3E%3C/svg%3E") center/10px 6px no-repeat;
+	color: transparent;
+	vertical-align: middle;
+}
+
+/* ---------- forms ---------- */
+input[type="text"], input[type="password"], input[type="number"], input[type="email"], input:not([type]), textarea, select {
+	font: 14px var(--oc-font);
+	color: var(--input-color);
+	background: var(--input-background);
+	border: 1px solid var(--oc-line);
+	border-radius: 10px;
+	padding: 8px 11px;
+	box-sizing: border-box;
+	outline: none;
+}
+input:focus, textarea:focus, select:focus { border-color: var(--oc-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--oc-accent) 20%, transparent); }
+input[type="submit"], button, .button, input[type="button"] {
+	font: 650 14px var(--oc-font);
+	color: var(--oc-on-primary);
+	background: var(--oc-primary);
+	border: 0;
+	border-radius: 999px;
+	padding: 9px 16px;
+	cursor: pointer;
+}
+input[type="submit"]:hover, button:hover, .button:hover { opacity: 0.88; }
+.form-post .label, .label, .rlabel { background: transparent; border: 0; color: var(--oc-muted); font-weight: 600; font-size: 12.5px; }
+.form-file, .filelabel { border: 1.5px dashed var(--oc-line); border-radius: 12px; background: var(--oc-surface); }
+
+/* ---------- home ---------- */
+.oc-hero { max-width: 1100px; margin: 22px auto 10px; }
+.oc-hero h1 { font-size: clamp(26px, 4vw, 36px); font-weight: 800; letter-spacing: -0.04em; margin: 0 0 4px; }
+.oc-hero p { color: var(--oc-muted); margin: 0 0 14px; }
+.oc-cta { display: flex; gap: 8px; flex-wrap: wrap; }
+.oc-cta a { text-decoration: none; font-weight: 650; padding: 9px 15px; border-radius: 999px; background: var(--oc-raised); color: var(--oc-text); }
+.oc-cta a.primary { background: var(--oc-primary); color: var(--oc-on-primary); }
+.oc-section-title { font-size: 15px; font-weight: 700; margin: 22px 0 8px; text-align: left; max-width: 1100px; }
+
+/* ---------- footer & misc ---------- */
+.footer { color: var(--oc-muted); font-size: 12px; padding: 28px 0 36px; text-align: center; }
+.footer a { color: var(--oc-muted); }
+.modal, #float .post-container { border-radius: 14px; box-shadow: var(--oc-shadow); }
+.greentext { color: var(--greentext-color); }
+@media (max-width: 600px) {
+	.catalog { columns: 2; column-gap: 6px; }
+	.catalog-tile { margin-bottom: 6px; }
+	.nav-item { padding: 8px 10px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

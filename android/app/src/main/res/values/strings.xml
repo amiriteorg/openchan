@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">OpenChan</string>
+    <string name="title_activity_main">OpenChan</string>
+    <string name="package_name">app.openchan.ochan</string>
+    <string name="custom_url_scheme">app.openchan.ochan</string>
+</resources>
