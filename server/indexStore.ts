@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type {
+  ImageQuality,
   IndexSearchResponse,
   IndexStats,
   IndexedImage,
@@ -9,9 +11,23 @@ import type {
 } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
-import { hamming } from './quality';
 import { keysOf } from '../src/lib/dedupe';
 import { categorize } from '../src/lib/categories';
+import { itemAi } from './relevance';
+
+/**
+ * Local, persistent index of normalized image metadata, in SQLite.
+ *
+ * Items arrive from live searches and from the crawlers. Nothing is re-hosted:
+ * only metadata, tags and links are stored. Built to hold a million rows:
+ *
+ *   items      one row per picture, the full record as JSON plus the columns we filter on
+ *   fts        FTS5 over title / tags / queries / creator / source / description
+ *   item_tags  tag → item, with the quality score so "best of a topic" is an index walk
+ *   keys       canonical image keys (same picture under another id or URL)
+ *   dh         dHash split in five bands: two hashes within 4 bits share a band
+ *   tag_counts kept incrementally so the tag cloud never scans the table
+ */
 
 /** Add creative-topic tags ("web design", "typography"…) from the item's own text. */
 function withTopics<T extends { title?: string; description?: string; tags?: string[]; via?: string; source?: string; sourceName?: string }>(it: T): T {
@@ -22,43 +38,17 @@ function withTopics<T extends { title?: string; description?: string; tags?: str
   const add = topics.slice(0, 3).filter((t) => !tags.includes(t));
   return add.length ? { ...it, tags: [...tags, ...add].slice(0, 24) } : it;
 }
-import type { ImageQuality } from '../src/types';
 
-/**
- * Local, persistent index of normalized image metadata.
- *
- * Items arrive from live searches (page one is indexed automatically) and from
- * the background crawler. Nothing is re-hosted: only metadata, tags and links
- * are stored, in data/index.json.
- */
-
-interface QueryEntry {
-  query: string;
-  count: number;
-  pageMask: number;
-  at: number;
-}
-
-interface PersistedShape {
-  version: number;
-  savedAt: number;
-  items: IndexedImage[];
-  queries: { query: string; count: number; pageMask: number; at: number }[];
-  crawledChannels: string[];
-}
-
-const MAX_ITEMS = 30000;
-const MAX_QUERIES = 600;
-const SAVE_DEBOUNCE = 700;
+const MAX_ITEMS = Number(process.env.OPENCHAN_INDEX_MAX) || 1_500_000;
+const MAX_QUERIES = 20_000;
 /** Tags that appear on nearly everything and add noise to the tag cloud. */
 const IGNORED_TOP_TAGS = new Set(['web crawl']);
+const DERIVED_TAGS = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'wide', 'high-res']);
+/** dHash bands (bit widths add to 64). Five bands: hamming ≤ 4 ⇒ one band is identical. */
+const BANDS = [13, 13, 13, 13, 12];
 
 function dataDir(): string {
-  return path.join(process.cwd(), 'data');
-}
-
-function indexFile(): string {
-  return path.join(dataDir(), 'index.json');
+  return process.env.OPENCHAN_DATA_DIR || path.join(process.cwd(), 'data');
 }
 
 function normalizeQueryKey(q: string): string {
@@ -73,575 +63,792 @@ function tokenize(q: string): string[] {
     .slice(0, 8);
 }
 
-class IndexStore {
-  private items = new Map<string, IndexedImage>();
-  /** canonical image key → item id (same picture under different ids/URLs) */
-  private byKey = new Map<string, string>();
-  private dedupedOnLoad = 0;
-  private queries = new Map<string, QueryEntry>();
-  private crawledChannels = new Set<string>();
-  private saveTimer: NodeJS.Timeout | null = null;
-  private loaded = false;
-  private version = 0;
-  private statsCache: { version: number; stats: IndexStats } | null = null;
+function bands(hex: string): number[] {
+  let x: bigint;
+  try {
+    x = BigInt(`0x${hex}`);
+  } catch {
+    return [];
+  }
+  const out: number[] = [];
+  let shift = 0n;
+  for (const w of BANDS) {
+    out.push(Number((x >> shift) & ((1n << BigInt(w)) - 1n)));
+    shift += BigInt(w);
+  }
+  return out;
+}
 
-  ensureLoaded() {
-    if (this.loaded) return;
-    this.loaded = true;
+function hamming(a: string, b: string): number {
+  let x = BigInt(`0x${a}`) ^ BigInt(`0x${b}`);
+  let c = 0;
+  while (x) {
+    c += Number(x & 1n);
+    x &= x - 1n;
+  }
+  return c;
+}
+
+/** probe state: 0 = never probed, 1 = probed before AI evidence existed, 2 = done */
+function probeState(it: IndexedImage): number {
+  return it.quality ? (it.quality.ai ? 2 : 1) : 0;
+}
+
+function probeable(it: IndexedImage): number {
+  return it.source !== 'upload' && /^https?:/.test(it.fullUrl || it.thumbUrl || '') ? 1 : 0;
+}
+
+type Row = { rid: number; data: string };
+
+export interface SearchParams {
+  q?: string;
+  mature?: boolean;
+  source?: string;
+  tag?: string;
+  query?: string;
+  orientation?: 'landscape' | 'portrait' | 'square';
+  minDim?: number;
+  minQuality?: number;
+  tier?: string;
+  includeDupes?: boolean;
+  /** hide items whose own file carried AI-generation evidence */
+  hideAi?: boolean;
+  sort?: 'relevance' | 'newest' | 'largest' | 'quality';
+  limit?: number;
+  offset?: number;
+}
+
+export class IndexStore {
+  private db: DatabaseSync | null = null;
+  private file: string | null;
+  private stmts = new Map<string, StatementSync>();
+  private dedupedOnLoad = 0;
+  private statsCache: { at: number; stats: IndexStats } | null = null;
+  private qualityCache: { at: number; value: ReturnType<IndexStore['computeQualityStats']> } | null = null;
+  private countCache: { at: number; n: number } | null = null;
+
+  /** `file` = path of the SQLite database, or ':memory:' for tests. */
+  constructor(file?: string) {
+    this.file = file ?? null;
+  }
+
+  private get dbFile() {
+    return this.file ?? path.join(dataDir(), 'index.db');
+  }
+
+  ensureLoaded(): DatabaseSync {
+    if (this.db) return this.db;
+    const file = this.dbFile;
+    if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = new DatabaseSync(file);
+    this.db = db;
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -131072;
+      PRAGMA mmap_size = 1073741824;
+      CREATE TABLE IF NOT EXISTS items (
+        rid INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        data TEXT NOT NULL,
+        source TEXT NOT NULL,
+        mature INTEGER NOT NULL DEFAULT 0,
+        dupe INTEGER NOT NULL DEFAULT 0,
+        ai INTEGER NOT NULL DEFAULT 0,
+        qscore REAL,
+        tier TEXT,
+        w INTEGER NOT NULL DEFAULT 0,
+        h INTEGER NOT NULL DEFAULT 0,
+        indexed_at INTEGER NOT NULL,
+        probe INTEGER NOT NULL DEFAULT 0,
+        probeable INTEGER NOT NULL DEFAULT 1,
+        failed_at INTEGER,
+        prio INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS items_indexed ON items(indexed_at);
+      CREATE INDEX IF NOT EXISTS items_quality ON items(qscore);
+      CREATE INDEX IF NOT EXISTS items_source ON items(source, indexed_at);
+      CREATE INDEX IF NOT EXISTS items_probe ON items(probe, probeable, prio, rid);
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+        title, tags, queries, creator, source, description,
+        content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
+      );
+      CREATE TABLE IF NOT EXISTS item_tags (
+        tag TEXT NOT NULL, q REAL NOT NULL DEFAULT -1, rid INTEGER NOT NULL,
+        PRIMARY KEY (tag, rid)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS item_tags_q ON item_tags(tag, q DESC);
+      CREATE INDEX IF NOT EXISTS item_tags_rid ON item_tags(rid);
+      CREATE TABLE IF NOT EXISTS tag_counts (tag TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS item_queries (qkey TEXT NOT NULL, rid INTEGER NOT NULL, PRIMARY KEY (qkey, rid)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS keys (k TEXT PRIMARY KEY, rid INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS keys_rid ON keys(rid);
+      CREATE TABLE IF NOT EXISTS dh (band INTEGER NOT NULL, val INTEGER NOT NULL, rid INTEGER NOT NULL, PRIMARY KEY (band, val, rid)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS queries (qkey TEXT PRIMARY KEY, query TEXT NOT NULL, count INTEGER NOT NULL, page_mask INTEGER NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS queries_at ON queries(at);
+      CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+    `);
+    if (file !== ':memory:') this.importLegacyJson();
+    return db;
+  }
+
+  private st(sql: string): StatementSync {
+    let s = this.stmts.get(sql);
+    if (!s) {
+      s = this.ensureLoaded().prepare(sql);
+      this.stmts.set(sql, s);
+    }
+    return s;
+  }
+
+  /** Run several writes in one transaction (much faster for bulk adds). */
+  transaction<T>(fn: () => T): T {
+    const db = this.ensureLoaded();
+    if (db.isTransaction) return fn();
+    db.exec('BEGIN');
     try {
-      const file = indexFile();
-      if (!fs.existsSync(file)) return;
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as PersistedShape;
-      if (raw && Array.isArray(raw.items)) {
-        for (const it of raw.items) {
-          if (it && typeof it.id === 'string' && it.thumbUrl) {
-            const entry = withTopics({ ...it, queries: Array.isArray(it.queries) ? it.queries : [] });
-            const dup = this.findByKeys(entry);
-            if (dup && dup.id !== entry.id) {
-              // collapse an older duplicate into the first copy we kept
-              this.mergeInto(dup, entry);
-              this.dedupedOnLoad++;
-              continue;
-            }
-            this.items.set(entry.id, entry);
-            this.indexKeys(entry);
-          }
-        }
-      }
-      if (raw && Array.isArray(raw.queries)) {
-        for (const q of raw.queries) {
-          if (q && typeof q.query === 'string') {
-            this.queries.set(normalizeQueryKey(q.query), {
-              query: q.query,
-              count: Number(q.count) || 0,
-              pageMask: Number(q.pageMask) || 0,
-              at: Number(q.at) || Date.now(),
-            });
-          }
-        }
-      }
-      if (raw && Array.isArray(raw.crawledChannels)) {
-        for (const c of raw.crawledChannels) if (typeof c === 'string') this.crawledChannels.add(c);
-      }
-      // Re-classify everything on load so improved 18+ rules apply to old items.
-      this.retagMature();
-      if (this.dedupedOnLoad) this.scheduleSave();
-    } catch {
-      // Corrupt or unreadable index — start fresh without destroying the file until next save.
+      const out = fn();
+      db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
   }
+
+  /* ---------------- meta (crawler cursors etc.) ---------------- */
+
+  getMeta<T>(k: string): T | undefined {
+    const row = this.st('SELECT v FROM meta WHERE k = ?').get(k) as { v: string } | undefined;
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.v) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setMeta(k: string, v: unknown) {
+    this.st('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, JSON.stringify(v));
+  }
+
+  /* ---------------- one-time import of data/index.json ---------------- */
+
+  private importLegacyJson() {
+    const legacy = path.join(path.dirname(this.dbFile), 'index.json');
+    if (!fs.existsSync(legacy) || this.getMeta('legacyImported')) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(legacy, 'utf8')) as {
+        items?: IndexedImage[];
+        queries?: { query: string; count: number; pageMask: number; at: number }[];
+        crawledChannels?: string[];
+      };
+      this.transaction(() => {
+        for (const it of raw.items ?? []) {
+          if (!it || typeof it.id !== 'string' || !it.thumbUrl) continue;
+          if (!this.insertImported(it)) this.dedupedOnLoad++;
+        }
+        for (const q of raw.queries ?? []) {
+          if (q && typeof q.query === 'string') {
+            this.st('INSERT OR REPLACE INTO queries (qkey, query, count, page_mask, at) VALUES (?, ?, ?, ?, ?)').run(
+              normalizeQueryKey(q.query), q.query, Number(q.count) || 0, Number(q.pageMask) || 0, Number(q.at) || Date.now(),
+            );
+          }
+        }
+        for (const c of raw.crawledChannels ?? []) if (typeof c === 'string') this.st('INSERT OR IGNORE INTO channels (id) VALUES (?)').run(c);
+        this.setMeta('legacyImported', Date.now());
+      });
+      fs.renameSync(legacy, `${legacy}.imported`);
+    } catch {
+      // unreadable legacy file: leave it alone, start from the database
+    }
+  }
+
+  /** Import keeps the stored record (quality, dupe links) as it was. */
+  private insertImported(raw: IndexedImage): boolean {
+    let it = withTopics({ ...raw, queries: Array.isArray(raw.queries) ? raw.queries : [] });
+    if (!it.mature && classifyWebImageMature(it)) it = { ...it, mature: true, tags: [...(it.tags ?? []), 'nsfw', 'adult'] };
+    if (this.ridOf(it.id) !== undefined) return false;
+    const dup = this.findByKeys(it);
+    if (dup) {
+      this.mergeInto(dup, it);
+      return false;
+    }
+    this.insert(it);
+    if (it.quality?.dhash) this.indexHash(this.ridOf(it.id)!, it.quality.dhash);
+    return true;
+  }
+
+  /* ---------------- row helpers ---------------- */
+
+  private ridOf(id: string): number | undefined {
+    const r = this.st('SELECT rid FROM items WHERE id = ?').get(id) as { rid: number } | undefined;
+    return r?.rid;
+  }
+
+  private load(rid: number): IndexedImage | undefined {
+    const r = this.st('SELECT data FROM items WHERE rid = ?').get(rid) as { data: string } | undefined;
+    return r ? (JSON.parse(r.data) as IndexedImage) : undefined;
+  }
+
+  get(id: string): IndexedImage | undefined {
+    const r = this.st('SELECT data FROM items WHERE id = ?').get(id) as { data: string } | undefined;
+    return r ? (JSON.parse(r.data) as IndexedImage) : undefined;
+  }
+
+  private ftsRow(it: IndexedImage): string[] {
+    return [
+      it.title || '',
+      (it.tags ?? []).join(' · '),
+      (it.queries ?? []).join(' · '),
+      it.creator || '',
+      it.sourceName || '',
+      (it.description || '').slice(0, 600),
+    ];
+  }
+
+  private insert(it: IndexedImage): number {
+    const q = it.quality;
+    const res = this.st(
+      `INSERT INTO items (id, data, source, mature, dupe, ai, qscore, tier, w, h, indexed_at, probe, probeable, failed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      it.id, JSON.stringify(it), it.source, it.mature ? 1 : 0, it.dupeOf ? 1 : 0, aiFlag(it),
+      q ? q.score : null, q ? q.tier : null, Number(it.width) || 0, Number(it.height) || 0,
+      it.indexedAt || Date.now(), probeState(it), probeable(it), it.probeFailedAt ?? null,
+    );
+    const rid = Number(res.lastInsertRowid);
+    this.st('INSERT INTO fts (rowid, title, tags, queries, creator, source, description) VALUES (?, ?, ?, ?, ?, ?, ?)').run(rid, ...this.ftsRow(it));
+    this.setTags(rid, [], it.tags ?? [], q?.score ?? -1);
+    for (const qq of it.queries ?? []) this.st('INSERT OR IGNORE INTO item_queries (qkey, rid) VALUES (?, ?)').run(normalizeQueryKey(qq), rid);
+    for (const k of keysOf(it)) this.st('INSERT OR IGNORE INTO keys (k, rid) VALUES (?, ?)').run(k, rid);
+    this.countCache = null;
+    return rid;
+  }
+
+  /** Rewrite a stored item (JSON, filter columns, FTS row, tags). */
+  private update(rid: number, before: IndexedImage, it: IndexedImage) {
+    const q = it.quality;
+    this.st(
+      `UPDATE items SET data = ?, mature = ?, dupe = ?, ai = ?, qscore = ?, tier = ?, w = ?, h = ?, probe = ?, probeable = ?, failed_at = ? WHERE rid = ?`,
+    ).run(
+      JSON.stringify(it), it.mature ? 1 : 0, it.dupeOf ? 1 : 0, aiFlag(it), q ? q.score : null, q ? q.tier : null,
+      Number(it.width) || 0, Number(it.height) || 0, probeState(it), probeable(it), it.probeFailedAt ?? null, rid,
+    );
+    const a = this.ftsRow(before);
+    const b = this.ftsRow(it);
+    if (a.some((v, i) => v !== b[i])) {
+      this.st('DELETE FROM fts WHERE rowid = ?').run(rid);
+      this.st('INSERT INTO fts (rowid, title, tags, queries, creator, source, description) VALUES (?, ?, ?, ?, ?, ?, ?)').run(rid, ...b);
+    }
+    const qBefore = before.quality?.score ?? -1;
+    const qAfter = q?.score ?? -1;
+    this.setTags(rid, before.tags ?? [], it.tags ?? [], qAfter, qBefore !== qAfter);
+    for (const qq of it.queries ?? []) this.st('INSERT OR IGNORE INTO item_queries (qkey, rid) VALUES (?, ?)').run(normalizeQueryKey(qq), rid);
+  }
+
+  private setTags(rid: number, before: string[], after: string[], q: number, rescore = false) {
+    const a = new Set(before.map((t) => t.toLowerCase()));
+    const b = new Set(after.map((t) => t.toLowerCase()));
+    for (const t of a) {
+      if (b.has(t)) continue;
+      this.st('DELETE FROM item_tags WHERE tag = ? AND rid = ?').run(t, rid);
+      this.st('UPDATE tag_counts SET n = n - 1 WHERE tag = ?').run(t);
+    }
+    for (const t of b) {
+      if (a.has(t)) {
+        if (rescore) this.st('UPDATE item_tags SET q = ? WHERE tag = ? AND rid = ?').run(q, t, rid);
+        continue;
+      }
+      this.st('INSERT OR IGNORE INTO item_tags (tag, q, rid) VALUES (?, ?, ?)').run(t, q, rid);
+      this.st('INSERT INTO tag_counts (tag, n) VALUES (?, 1) ON CONFLICT(tag) DO UPDATE SET n = n + 1').run(t);
+    }
+  }
+
+  private remove(rid: number) {
+    const it = this.load(rid);
+    if (!it) return;
+    this.setTags(rid, it.tags ?? [], [], -1);
+    this.st('DELETE FROM fts WHERE rowid = ?').run(rid);
+    this.st('DELETE FROM item_queries WHERE rid = ?').run(rid);
+    this.st('DELETE FROM keys WHERE rid = ?').run(rid);
+    this.st('DELETE FROM dh WHERE rid = ?').run(rid);
+    this.st('DELETE FROM items WHERE rid = ?').run(rid);
+    this.countCache = null;
+  }
+
+  private findByKeys(item: { originalUrl?: string; fullUrl?: string; thumbUrl?: string }): { rid: number; item: IndexedImage } | undefined {
+    for (const k of keysOf(item)) {
+      const r = this.st('SELECT rid FROM keys WHERE k = ?').get(k) as { rid: number } | undefined;
+      const hit = r ? this.load(r.rid) : undefined;
+      if (r && hit) return { rid: r.rid, item: hit };
+    }
+    return undefined;
+  }
+
+  /** Fold a duplicate's queries/metadata into the copy we keep. */
+  private mergeInto(keep: { rid: number; item: IndexedImage }, dup: { queries?: string[]; tags?: string[]; width?: number; height?: number; description?: string; mature?: boolean }) {
+    const before = keep.item;
+    const next: IndexedImage = { ...before, queries: [...(before.queries ?? [])] };
+    for (const q of dup.queries ?? []) if (!next.queries.some((x) => x.toLowerCase() === q.toLowerCase())) next.queries.push(q);
+    next.queries = next.queries.slice(-10);
+    if (!next.description && dup.description) next.description = dup.description;
+    if ((!next.width || (dup.width ?? 0) > next.width) && dup.width && dup.height && !next.quality) {
+      next.width = dup.width;
+      next.height = dup.height;
+    }
+    if (dup.mature) next.mature = true;
+    if (JSON.stringify(next) !== JSON.stringify(before)) this.update(keep.rid, before, next);
+  }
+
+  private indexHash(rid: number, hex: string) {
+    bands(hex).forEach((v, band) => this.st('INSERT OR IGNORE INTO dh (band, val, rid) VALUES (?, ?, ?)').run(band, v, rid));
+  }
+
+  /* ---------------- public API ---------------- */
 
   /**
    * Re-run the mature classifier over the whole index. Tags are sticky (an
    * item that was explicitly rated mature stays mature) but previously missed
-   * 18+ items get picked up. Fast: pure text/host checks, no network.
+   * 18+ items get picked up.
    */
   retagMature(): { checked: number; tagged: number } {
     this.ensureLoaded();
-    let tagged = 0;
     let checked = 0;
-    for (const item of this.items.values()) {
-      checked++;
-      if (item.mature) continue;
-      if (!classifyWebImageMature(item)) continue;
-      item.mature = true;
-      const tags = item.tags ?? [];
-      if (!tags.includes('nsfw')) item.tags = [...tags, 'nsfw'];
-      if (!item.tags.includes('adult')) item.tags = [...item.tags, 'adult'];
-      tagged++;
+    let tagged = 0;
+    let after = 0;
+    for (;;) {
+      const rows = this.st('SELECT rid, data FROM items WHERE mature = 0 AND rid > ? ORDER BY rid LIMIT 2000').all(after) as Row[];
+      if (!rows.length) break;
+      this.transaction(() => {
+        for (const r of rows) {
+          after = r.rid;
+          checked++;
+          const it = JSON.parse(r.data) as IndexedImage;
+          if (!classifyWebImageMature(it)) continue;
+          const tags = [...(it.tags ?? [])];
+          if (!tags.includes('nsfw')) tags.push('nsfw');
+          if (!tags.includes('adult')) tags.push('adult');
+          this.update(r.rid, it, { ...it, mature: true, tags });
+          tagged++;
+        }
+      });
     }
-    if (tagged > 0) {
-      this.touch();
-      this.scheduleSave();
-    }
+    if (tagged) this.statsCache = null;
     return { checked, tagged };
-  }
-
-  private touch() {
-    this.version++;
-    this.statsCache = null;
   }
 
   /** Add or merge a web image into the index. Returns true when it was new. */
   add(item: WebImage, query: string, page = 1): boolean {
     this.ensureLoaded();
-    const effectiveMature = item.mature === true || classifyWebImageMature(item);
-    if (effectiveMature && item.mature !== true) {
+    if (!item || typeof item.id !== 'string' || !item.thumbUrl) return false;
+    if (item.mature !== true && classifyWebImageMature(item)) {
       const tags = item.tags ?? [];
-      item = {
-        ...item,
-        mature: true,
-        tags: tags.includes('nsfw') ? tags : [...tags, 'nsfw', 'adult'],
-      };
+      item = { ...item, mature: true, tags: tags.includes('nsfw') ? tags : [...tags, 'nsfw', 'adult'] };
     }
     const q = query.trim();
-    const now = Date.now();
-    let existing = this.items.get(item.id);
-    if (!existing) {
-      // the same picture under another id (other source, size variant, federated copy)
-      const dup = this.findByKeys(item);
-      if (dup) {
-        this.mergeInto(dup, { ...item, queries: q ? [q] : [] });
-        this.touch();
-        this.scheduleSave();
-        return false;
+    return this.transaction(() => {
+      const rid = this.ridOf(item.id);
+      if (rid === undefined) {
+        // the same picture under another id (other source, size variant, federated copy)
+        const dup = this.findByKeys(item);
+        if (dup) {
+          this.mergeInto(dup, { ...item, queries: q ? [q] : [] });
+          return false;
+        }
+        if (this.size >= MAX_ITEMS) this.pruneOldest(2000);
+        const entry: IndexedImage = {
+          ...withTopics(item),
+          indexed: true,
+          mature: item.mature === true ? true : undefined,
+          queries: q ? [q] : [],
+          indexedAt: Date.now(),
+        };
+        this.insert(entry);
+        if (q) this.touchQuery(q, 1, page);
+        return true;
       }
-    }
-    existing = existing as IndexedImage | undefined;
-    if (existing) {
+      const existing = this.load(rid)!;
+      const next: IndexedImage = { ...existing, queries: [...(existing.queries ?? [])] };
       let changed = false;
-      if (q && !existing.queries.some((x) => x.toLowerCase() === q.toLowerCase())) {
-        existing.queries = [...existing.queries, q].slice(-10);
+      if (q && !next.queries.some((x) => x.toLowerCase() === q.toLowerCase())) {
+        next.queries = [...next.queries, q].slice(-10);
         changed = true;
       }
-      if (item.mature && !existing.mature) {
-        existing.mature = true;
+      if (item.mature && !next.mature) {
+        next.mature = true;
         changed = true;
       }
-      // Fill in any metadata that was missing on the first pass.
-      if (!existing.description && item.description) {
-        existing.description = item.description;
+      if (!next.description && item.description) {
+        next.description = item.description;
         changed = true;
       }
-      if ((!existing.tags || existing.tags.length === 0) && item.tags?.length) {
-        existing.tags = item.tags;
+      if ((!next.tags || next.tags.length === 0) && item.tags?.length) {
+        next.tags = item.tags;
         changed = true;
       }
-      if (!existing.width && item.width) {
-        existing.width = item.width;
-        existing.height = item.height;
+      if (!next.width && item.width) {
+        next.width = item.width;
+        next.height = item.height;
         changed = true;
       }
       if (changed) {
-        this.touch();
+        this.update(rid, existing, next);
         this.touchQuery(q, 0, page);
-        this.scheduleSave();
       }
       return false;
-    }
-    if (this.items.size >= MAX_ITEMS) this.pruneOldest(1500);
-    const entry: IndexedImage = {
-      ...withTopics(item),
-      indexed: true,
-      mature: item.mature === true ? true : undefined,
-      queries: q ? [q] : [],
-      indexedAt: now,
-    };
-    this.items.set(entry.id, entry);
-    this.indexKeys(entry);
-    this.touch();
-    if (q) this.touchQuery(q, 1, page);
-    this.scheduleSave();
-    return true;
+    });
   }
 
   private touchQuery(query: string, added: number, page: number) {
     const trimmed = query.trim();
     if (!trimmed) return;
-    const key = normalizeQueryKey(trimmed);
     const pageBit = 1 << Math.min(Math.max(page - 1, 0), 29);
-    const cur = this.queries.get(key);
-    if (cur) {
-      cur.count += added;
-      cur.pageMask |= pageBit;
-      cur.at = Date.now();
-      cur.query = trimmed;
-    } else {
-      this.queries.set(key, { query: trimmed, count: added, pageMask: pageBit, at: Date.now() });
-      while (this.queries.size > MAX_QUERIES) {
-        // Drop the least recently touched query.
-        let oldestKey: string | null = null;
-        let oldestAt = Infinity;
-        for (const [k, v] of this.queries) {
-          if (v.at < oldestAt) {
-            oldestAt = v.at;
-            oldestKey = k;
-          }
-        }
-        if (!oldestKey) break;
-        this.queries.delete(oldestKey);
-      }
+    const res = this.st('UPDATE queries SET count = count + ?, page_mask = page_mask | ?, at = ?, query = ? WHERE qkey = ?').run(
+      added, pageBit, Date.now(), trimmed, normalizeQueryKey(trimmed),
+    );
+    if (Number(res.changes) > 0) return;
+    this.st('INSERT INTO queries (qkey, query, count, page_mask, at) VALUES (?, ?, ?, ?, ?)').run(
+      normalizeQueryKey(trimmed), trimmed, added, pageBit, Date.now(),
+    );
+    if (Math.random() < 0.01) {
+      this.st('DELETE FROM queries WHERE qkey IN (SELECT qkey FROM queries ORDER BY at DESC LIMIT -1 OFFSET ?)').run(MAX_QUERIES);
     }
   }
 
   private pruneOldest(count: number) {
-    const sorted = [...this.items.values()].sort((a, b) => a.indexedAt - b.indexedAt);
-    for (let i = 0; i < Math.min(count, sorted.length); i++) {
-      this.items.delete(sorted[i].id);
-      for (const k of keysOf(sorted[i])) if (this.byKey.get(k) === sorted[i].id) this.byKey.delete(k);
-    }
-  }
-
-  private findByKeys(item: { originalUrl?: string; fullUrl?: string; thumbUrl?: string }): IndexedImage | undefined {
-    for (const k of keysOf(item)) {
-      const id = this.byKey.get(k);
-      const hit = id ? this.items.get(id) : undefined;
-      if (hit) return hit;
-    }
-    return undefined;
-  }
-
-  private indexKeys(item: IndexedImage) {
-    for (const k of keysOf(item)) if (!this.byKey.has(k)) this.byKey.set(k, item.id);
-  }
-
-  /** Fold a duplicate's queries/metadata into the copy we keep. */
-  private mergeInto(keep: IndexedImage, dup: { queries?: string[]; tags?: string[]; width?: number; height?: number; description?: string; mature?: boolean }) {
-    for (const q of dup.queries ?? []) if (!keep.queries.some((x) => x.toLowerCase() === q.toLowerCase())) keep.queries.push(q);
-    keep.queries = keep.queries.slice(-10);
-    if (!keep.description && dup.description) keep.description = dup.description;
-    if ((!keep.width || (dup.width ?? 0) > keep.width) && dup.width && dup.height && !keep.quality) {
-      keep.width = dup.width;
-      keep.height = dup.height;
-    }
-    if (dup.mature) keep.mature = true;
+    const rows = this.st('SELECT rid FROM items ORDER BY indexed_at LIMIT ?').all(count) as { rid: number }[];
+    for (const r of rows) this.remove(r.rid);
   }
 
   dedupeStats() {
-    return { keys: this.byKey.size, collapsedOnLoad: this.dedupedOnLoad };
+    const keys = (this.st('SELECT count(*) AS n FROM keys').get() as { n: number }).n;
+    return { keys, collapsedOnLoad: this.dedupedOnLoad };
   }
 
   markChannels(ids: string[]) {
     this.ensureLoaded();
-    let changed = false;
-    for (const id of ids) {
-      if (!this.crawledChannels.has(id)) {
-        this.crawledChannels.add(id);
-        changed = true;
+    for (const id of ids) this.st('INSERT OR IGNORE INTO channels (id) VALUES (?)').run(id);
+  }
+
+  /** Iterate every item in insertion order (for backups/streams). */
+  *iterate(batch = 1000): Generator<IndexedImage> {
+    let after = 0;
+    for (;;) {
+      const rows = this.st('SELECT rid, data FROM items WHERE rid > ? ORDER BY rid LIMIT ?').all(after, batch) as Row[];
+      if (!rows.length) return;
+      for (const r of rows) {
+        after = r.rid;
+        yield JSON.parse(r.data) as IndexedImage;
       }
-    }
-    if (changed) {
-      this.touch();
-      this.scheduleSave();
     }
   }
 
-  /** Export a plain snapshot for backups. */
-  exportSnapshot(): {
+  /** Plain snapshot of the queries/channels; items are streamed separately (see iterate). */
+  exportSnapshot(maxItems = 50_000): {
     version: number;
     savedAt: number;
     items: IndexedImage[];
     queries: { query: string; count: number; pageMask: number; at: number }[];
     crawledChannels: string[];
+    truncated: boolean;
   } {
     this.ensureLoaded();
+    const items: IndexedImage[] = [];
+    for (const it of this.iterate()) {
+      if (items.length >= maxItems) break;
+      items.push(it);
+    }
     return {
-      version: 1,
+      version: 2,
       savedAt: Date.now(),
-      items: [...this.items.values()],
-      queries: [...this.queries.values()],
-      crawledChannels: [...this.crawledChannels],
+      items,
+      queries: (this.st('SELECT query, count, page_mask AS pageMask, at FROM queries').all() as { query: string; count: number; pageMask: number; at: number }[]).map((q) => ({ ...q })),
+      crawledChannels: (this.st('SELECT id FROM channels').all() as { id: string }[]).map((r) => r.id),
+      truncated: this.size > items.length,
     };
   }
 
   get size(): number {
     this.ensureLoaded();
-    return this.items.size;
+    const now = Date.now();
+    if (this.countCache && now - this.countCache.at < 2000) return this.countCache.n;
+    const n = (this.st('SELECT count(*) AS n FROM items').get() as { n: number }).n;
+    this.countCache = { at: now, n };
+    return n;
   }
 
   has(id: string): boolean {
     this.ensureLoaded();
-    return this.items.has(id);
+    return this.ridOf(id) !== undefined;
   }
 
   clear() {
-    this.ensureLoaded();
-    this.items.clear();
-    this.byKey.clear();
-    this.queries.clear();
-    this.crawledChannels.clear();
-    this.touch();
-    this.saveNow();
+    const db = this.ensureLoaded();
+    db.exec(`DELETE FROM items; DELETE FROM fts; DELETE FROM item_tags; DELETE FROM tag_counts; DELETE FROM item_queries;
+             DELETE FROM keys; DELETE FROM dh; DELETE FROM queries; DELETE FROM channels;`);
+    this.statsCache = null;
+    this.qualityCache = null;
+    this.countCache = null;
   }
 
-  search(params: {
-    q?: string;
-    mature?: boolean;
-    source?: string;
-    tag?: string;
-    query?: string;
-    orientation?: 'landscape' | 'portrait' | 'square';
-    minDim?: number;
-    minQuality?: number;
-    tier?: string;
-    includeDupes?: boolean;
-    sort?: 'relevance' | 'newest' | 'largest' | 'quality';
-    limit?: number;
-    offset?: number;
-  }): IndexSearchResponse {
+  search(params: SearchParams): IndexSearchResponse {
     this.ensureLoaded();
     const limit = Math.min(Math.max(params.limit ?? 48, 1), 120);
     const offset = Math.max(params.offset ?? 0, 0);
     const tokens = tokenize(params.q ?? '');
-    const phrase = (params.q ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
-    const tagFilter = params.tag ? params.tag.toLowerCase() : null;
-    const sourceFilter = params.source || null;
-    const queryFilter = params.query ? normalizeQueryKey(params.query) : null;
-    const allowMature = !!params.mature;
-    const orientation = params.orientation;
-    const minDim = Math.max(0, Number(params.minDim) || 0);
     const sort = params.sort || 'relevance';
+
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (!params.mature) where.push('i.mature = 0');
+    if (!params.includeDupes) where.push('i.dupe = 0');
+    if (params.hideAi) where.push('i.ai = 0');
     const minQuality = Math.max(0, Number(params.minQuality) || 0);
-    const tierFilter = params.tier || null;
-    const scored: { item: IndexedImage; score: number }[] = [];
-
-    for (const item of this.items.values()) {
-      if (item.mature && !allowMature) continue;
-      if (item.dupeOf && !params.includeDupes) continue;
-      if (minQuality > 0 && (item.quality?.score ?? 0) < minQuality) continue;
-      if (tierFilter && item.quality?.tier !== tierFilter) continue;
-      if (sourceFilter && item.source !== sourceFilter) continue;
-      if (queryFilter && !item.queries.some((x) => normalizeQueryKey(x) === queryFilter)) continue;
-      const tagList = (item.tags ?? []).map((t) => t.toLowerCase());
-      if (tagFilter && !tagList.includes(tagFilter)) continue;
-
-      const w = Number(item.width) || 0;
-      const h = Number(item.height) || 0;
-      const hasDims = w > 0 && h > 0;
-      if (minDim > 0 && (!hasDims || Math.max(w, h) < minDim)) continue;
-      if (orientation) {
-        if (!hasDims) continue;
-        const a = w / h;
-        if (orientation === 'landscape' && !(a > 1.08)) continue;
-        if (orientation === 'portrait' && !(a < 0.92)) continue;
-        if (orientation === 'square' && (a < 0.92 || a > 1.08)) continue;
-      }
-
-      if (!tokens.length) {
-        scored.push({ item, score: 1 });
-        continue;
-      }
-      const title = (item.title || '').toLowerCase();
-      const creator = (item.creator || '').toLowerCase();
-      const desc = (item.description || '').toLowerCase();
-      const sourceName = (item.sourceName || '').toLowerCase();
-      const queriesJoined = item.queries.join(' ').toLowerCase();
-      const tagsJoined = tagList.join(' ');
-      const all = `${title} ${creator} ${desc} ${sourceName} ${queriesJoined} ${tagsJoined}`;
-      let score = 0;
-      let missing = false;
-      if (phrase) {
-        if (title.includes(phrase)) score += 7;
-        else if (queriesJoined.includes(phrase)) score += 5.5;
-        else if (tagsJoined.includes(phrase)) score += 4.5;
-      }
-      for (const tok of tokens) {
-        if (!all.includes(tok)) {
-          missing = true;
-          break;
-        }
-        if (title.includes(tok)) score += 3;
-        if (tagList.includes(tok)) score += 3.5;
-        else if (tagsJoined.includes(tok)) score += 2;
-        if (creator.includes(tok)) score += 2;
-        if (queriesJoined.includes(tok)) score += 2.5;
-        if (sourceName.includes(tok)) score += 0.8;
-        if (desc.includes(tok)) score += 0.5;
-        // small boost for word-start matches in title
-        if (new RegExp(`(^|[^\\p{L}\\p{N}])${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'u').test(title)) {
-          score += 1;
-        }
-      }
-      if (missing || score <= 0) continue;
-      // Favour complete metadata and measured quality.
-      if (hasDims) score += 0.3 + Math.min(0.4, Math.log10(w * h) / 16);
-      if (item.quality) score += (item.quality.score - 50) / 40;
-      scored.push({ item, score });
+    if (minQuality > 0) {
+      where.push('i.qscore >= ?');
+      args.push(minQuality);
+    }
+    if (params.tier) {
+      where.push('i.tier = ?');
+      args.push(params.tier);
+    }
+    if (params.source) {
+      where.push('i.source = ?');
+      args.push(params.source);
+    }
+    if (params.query) {
+      where.push('i.rid IN (SELECT rid FROM item_queries WHERE qkey = ?)');
+      args.push(normalizeQueryKey(params.query));
+    }
+    const minDim = Math.max(0, Number(params.minDim) || 0);
+    if (minDim > 0) {
+      where.push('max(i.w, i.h) >= ?');
+      args.push(minDim);
+    }
+    if (params.orientation) {
+      where.push('i.w > 0 AND i.h > 0');
+      if (params.orientation === 'landscape') where.push('i.w > i.h * 1.08');
+      if (params.orientation === 'portrait') where.push('i.w < i.h * 0.92');
+      if (params.orientation === 'square') where.push('i.w >= i.h * 0.92 AND i.w <= i.h * 1.08');
     }
 
-    const pixelsOf = (item: IndexedImage) => {
-      const w = Number(item.width) || 0;
-      const h = Number(item.height) || 0;
-      return w > 0 && h > 0 ? w * h : 0;
-    };
-    if (sort === 'quality') {
-      scored.sort((a, b) => (b.item.quality?.score ?? -1) - (a.item.quality?.score ?? -1) || b.score - a.score);
-    } else if (sort === 'largest') {
-      scored.sort(
-        (a, b) =>
-          pixelsOf(b.item) - pixelsOf(a.item) ||
-          b.item.indexedAt - a.item.indexedAt ||
-          b.score - a.score,
-      );
-    } else if (sort === 'newest') {
-      scored.sort((a, b) => b.item.indexedAt - a.item.indexedAt || b.score - a.score);
+    const tag = params.tag ? params.tag.toLowerCase() : null;
+    const quality = 'coalesce(i.qscore, 50)';
+    let from: string;
+    let order: string;
+    const fromArgs: (string | number)[] = [];
+    if (tokens.length) {
+      // every token must match (prefix), weighted by column; quality nudges the order
+      from = 'fts JOIN items i ON i.rid = fts.rowid';
+      where.unshift('fts MATCH ?');
+      fromArgs.push(tokens.map((t) => `"${t.replace(/"/g, '')}"*`).join(' '));
+      if (tag) {
+        where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
+        args.push(tag);
+      }
+      const rel = `(-bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) + (${quality} - 50) / 25.0 + (CASE WHEN i.w > 0 THEN 0.3 ELSE 0 END))`;
+      order =
+        sort === 'quality' ? `i.qscore DESC NULLS LAST, ${rel} DESC`
+        : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
+        : sort === 'newest' ? 'i.indexed_at DESC'
+        : `${rel} DESC, i.indexed_at DESC`;
+    } else if (tag) {
+      // walk the topic's tag list in quality order: stops as soon as the page is full
+      from = 'item_tags t JOIN items i ON i.rid = t.rid';
+      where.unshift('t.tag = ?');
+      fromArgs.push(tag);
+      order =
+        sort === 'quality' || sort === 'relevance' ? 't.q DESC, i.indexed_at DESC'
+        : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
+        : 'i.indexed_at DESC';
     } else {
-      scored.sort((a, b) => b.score - a.score || b.item.indexedAt - a.item.indexedAt);
+      from = 'items i';
+      order =
+        sort === 'quality' ? 'i.qscore DESC NULLS LAST, i.indexed_at DESC'
+        : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
+        : 'i.indexed_at DESC';
     }
-    const total = scored.length;
-    const items = scored
-      .slice(offset, offset + limit)
-      .map(({ item }) => ({ ...item, indexed: true }));
-    return { items, total };
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const allArgs = [...fromArgs, ...args];
+    let rows: Row[];
+    let total: number;
+    try {
+      rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, limit, offset) as Row[];
+      // counting a million rows exactly is wasted work: cap it
+      total = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM ${from} ${whereSql} LIMIT 10000)`).get(...allArgs) as { n: number }).n;
+    } catch {
+      return { items: [], total: 0 };
+    }
+    return {
+      items: rows.map((r) => ({ ...(JSON.parse(r.data) as IndexedImage), indexed: true })),
+      total: Math.max(total, offset + rows.length),
+    };
   }
 
-  /** Items that still need (or should retry) a quality probe, newest first. */
+  /** Mark items as wanted soon (shown in a feed): the quality worker probes them first. */
+  prioritize(ids: string[]) {
+    if (!ids.length) return;
+    this.ensureLoaded();
+    this.transaction(() => {
+      for (const id of ids) this.st('UPDATE items SET prio = prio + 1 WHERE id = ? AND probe < 2').run(id);
+    });
+  }
+
+  /** Items that still need (or should retry) a quality probe: wanted first, then newest. */
   nextToProbe(n: number): IndexedImage[] {
     this.ensureLoaded();
     const retryAfter = Date.now() - 7 * 86400_000;
-    const out: IndexedImage[] = [];
-    const all = [...this.items.values()];
-    for (let i = all.length - 1; i >= 0 && out.length < n; i--) {
-      const it = all[i];
-      if (it.quality || it.source === 'upload') continue;
-      if (it.probeFailedAt && it.probeFailedAt > retryAfter) continue;
-      if (!/^https?:/.test(it.fullUrl || it.thumbUrl || '')) continue;
-      out.push(it);
+    const rows = this.st(
+      `SELECT rid, data FROM items INDEXED BY items_probe
+       WHERE probe = 0 AND probeable = 1 AND (failed_at IS NULL OR failed_at < ?)
+       ORDER BY prio DESC, rid DESC LIMIT ?`,
+    ).all(retryAfter, n) as Row[];
+    if (rows.length < n) {
+      // second pass: items probed before AI evidence was collected
+      rows.push(...(this.st(
+        `SELECT rid, data FROM items INDEXED BY items_probe
+         WHERE probe = 1 AND probeable = 1 AND (failed_at IS NULL OR failed_at < ?)
+         ORDER BY prio DESC, rid DESC LIMIT ?`,
+      ).all(retryAfter, n - rows.length) as Row[]));
     }
-    // second pass: items probed before AI evidence was collected
-    for (let i = all.length - 1; i >= 0 && out.length < n; i--) {
-      const it = all[i];
-      if (it.quality && !it.quality.ai && /^https?:/.test(it.fullUrl || it.thumbUrl || '')) out.push(it);
-    }
-    return out;
+    return rows.map((r) => JSON.parse(r.data) as IndexedImage);
   }
 
   applyQuality(id: string, q: ImageQuality | null) {
-    const it = this.items.get(id);
-    if (!it) return;
-    if (!q) {
-      it.probeFailedAt = Date.now();
-      this.scheduleSave();
-      return;
-    }
-    it.quality = q;
-    it.probeFailedAt = undefined;
-    it.width = q.width;
-    it.height = q.height;
-    const derived = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'wide', 'high-res']);
-    it.tags = [...(it.tags ?? []).filter((t) => !derived.has(t)), ...q.tags].slice(0, 24);
-    // near-duplicate collapse: keep the better-scoring copy visible
-    for (const other of this.items.values()) {
-      if (other === it || !other.quality || other.dupeOf) continue;
-      if (hamming(other.quality.dhash, q.dhash) <= 4) {
-        if (q.score > other.quality.score) other.dupeOf = it.id;
-        else it.dupeOf = other.id;
-        break;
+    this.ensureLoaded();
+    const rid = this.ridOf(id);
+    if (rid === undefined) return;
+    const before = this.load(rid)!;
+    this.transaction(() => {
+      if (!q) {
+        this.update(rid, before, { ...before, probeFailedAt: Date.now() });
+        return;
       }
-    }
-    this.touch();
-    this.scheduleSave();
+      const it: IndexedImage = {
+        ...before,
+        quality: q,
+        probeFailedAt: undefined,
+        width: q.width,
+        height: q.height,
+        tags: [...(before.tags ?? []).filter((t) => !DERIVED_TAGS.has(t)), ...q.tags].slice(0, 24),
+      };
+      // near-duplicate collapse: keep the better-scoring copy visible
+      const bs = bands(q.dhash);
+      const seen = new Set<number>([rid]);
+      outer: for (let b = 0; b < bs.length; b++) {
+        const cands = this.st('SELECT rid FROM dh WHERE band = ? AND val = ? LIMIT 64').all(b, bs[b]) as { rid: number }[];
+        for (const c of cands) {
+          if (seen.has(c.rid)) continue;
+          seen.add(c.rid);
+          const other = this.load(c.rid);
+          if (!other?.quality || other.dupeOf) continue;
+          if (hamming(other.quality.dhash, q.dhash) > 4) continue;
+          if (q.score > other.quality.score) this.update(c.rid, other, { ...other, dupeOf: it.id });
+          else it.dupeOf = other.id;
+          break outer;
+        }
+      }
+      this.st('UPDATE items SET prio = 0 WHERE rid = ?').run(rid);
+      this.update(rid, before, it);
+      this.indexHash(rid, q.dhash);
+    });
+    this.qualityCache = null;
+  }
+
+  private computeQualityStats() {
+    const r = this.st(
+      `SELECT sum(probe > 0) AS probed, sum(probe = 0 AND failed_at IS NULL) AS pending,
+              sum(probe = 0 AND failed_at IS NOT NULL) AS failed, sum(dupe) AS dupes, sum(ai) AS ai FROM items`,
+    ).get() as { probed: number | null; pending: number | null; failed: number | null; dupes: number | null; ai: number | null };
+    const tiers: Record<string, number> = { excellent: 0, good: 0, fair: 0, poor: 0 };
+    for (const t of this.st('SELECT tier, count(*) AS n FROM items WHERE tier IS NOT NULL GROUP BY tier').all() as { tier: string; n: number }[]) tiers[t.tier] = t.n;
+    return { probed: r.probed ?? 0, pending: r.pending ?? 0, failed: r.failed ?? 0, dupes: r.dupes ?? 0, ai: r.ai ?? 0, tiers };
   }
 
   qualityStats() {
-    let probed = 0, pending = 0, failed = 0, dupes = 0;
-    const tiers: Record<string, number> = { excellent: 0, good: 0, fair: 0, poor: 0 };
-    for (const it of this.items.values()) {
-      if (it.quality) {
-        probed++;
-        tiers[it.quality.tier]++;
-      } else if (it.probeFailedAt) failed++;
-      else pending++;
-      if (it.dupeOf) dupes++;
-    }
-    return { probed, pending, failed, dupes, tiers };
+    this.ensureLoaded();
+    const now = Date.now();
+    if (!this.qualityCache || now - this.qualityCache.at > 15_000) this.qualityCache = { at: now, value: this.computeQualityStats() };
+    return this.qualityCache.value;
   }
 
-  getQueries(): { query: string; count: number; pages: number; at: number }[] {
+  getQueries(limit = 200): { query: string; count: number; pages: number; at: number }[] {
     this.ensureLoaded();
-    return [...this.queries.values()]
-      .map((q) => ({
-        query: q.query,
-        count: q.count,
-        pages: popcount(q.pageMask),
-        at: q.at,
-      }))
-      .sort((a, b) => b.at - a.at);
+    return (this.st('SELECT query, count, page_mask, at FROM queries ORDER BY at DESC LIMIT ?').all(limit) as { query: string; count: number; page_mask: number; at: number }[]).map((q) => ({
+      query: q.query,
+      count: q.count,
+      pages: popcount(q.page_mask),
+      at: q.at,
+    }));
   }
 
   stats(): IndexStats {
     this.ensureLoaded();
-    if (this.statsCache && this.statsCache.version === this.version) {
-      return this.statsCache.stats;
-    }
+    const now = Date.now();
+    if (this.statsCache && now - this.statsCache.at < 20_000) return this.statsCache.stats;
     const info = getSourceInfos();
     const labelById = new Map<string, string>(info.map((s) => [s.id, s.label]));
     labelById.set('web', 'Web crawl');
     labelById.set('upload', 'Upload');
-    const counts = new Map<string, number>();
-    const tagCounts = new Map<string, number>();
-    let mature = 0;
-    let lastIndexedAt: number | null = null;
-    for (const item of this.items.values()) {
-      counts.set(item.source, (counts.get(item.source) ?? 0) + 1);
-      if (item.mature) mature++;
-      if (!lastIndexedAt || item.indexedAt > lastIndexedAt) lastIndexedAt = item.indexedAt;
-      for (const t of item.tags ?? []) {
-        const key = t.toLowerCase();
-        if (IGNORED_TOP_TAGS.has(key) || /^\d+$/.test(key)) continue;
-        tagCounts.set(key, (tagCounts.get(key) ?? 0) + 1);
+    const bySource = (this.st('SELECT source, count(*) AS n FROM items GROUP BY source ORDER BY n DESC').all() as { source: string; n: number }[]).map((r) => ({
+      id: r.source as SourceId,
+      label: labelById.get(r.source) ?? r.source,
+      count: r.n,
+    }));
+    const topTags = (this.st('SELECT tag, n FROM tag_counts WHERE n > 0 ORDER BY n DESC, tag LIMIT 40').all() as { tag: string; n: number }[])
+      .filter((t) => !IGNORED_TOP_TAGS.has(t.tag) && !/^\d+$/.test(t.tag))
+      .slice(0, 16)
+      .map((t) => ({ tag: t.tag, count: t.n }));
+    const agg = this.st('SELECT count(*) AS n, sum(mature) AS m, max(indexed_at) AS last FROM items').get() as { n: number; m: number | null; last: number | null };
+    let sizeBytes = 0;
+    for (const f of [this.dbFile, `${this.dbFile}-wal`]) {
+      try {
+        if (fs.existsSync(f)) sizeBytes += fs.statSync(f).size;
+      } catch {
+        // ignore
       }
     }
-    const bySource = [...counts.entries()]
-      .map(([id, count]) => ({
-        id: id as SourceId,
-        label: labelById.get(id) ?? id,
-        count,
-      }))
-      .sort((a, b) => b.count - a.count);
-    const topTags = [...tagCounts.entries()]
-      .map(([tag, count]) => ({ tag, count }))
-      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
-      .slice(0, 16);
-    let sizeBytes = 0;
-    try {
-      if (fs.existsSync(indexFile())) sizeBytes = fs.statSync(indexFile()).size;
-    } catch {
-      // ignore
-    }
     const stats: IndexStats = {
-      total: this.items.size,
-      mature,
-      queries: this.queries.size,
-      channelsCrawled: this.crawledChannels.size,
-      lastIndexedAt,
+      total: agg.n,
+      mature: agg.m ?? 0,
+      queries: (this.st('SELECT count(*) AS n FROM queries').get() as { n: number }).n,
+      channelsCrawled: (this.st('SELECT count(*) AS n FROM channels').get() as { n: number }).n,
+      lastIndexedAt: agg.last,
       sizeBytes,
       bySource,
       topTags,
       quality: this.qualityStats(),
     };
-    this.statsCache = { version: this.version, stats };
+    this.statsCache = { at: now, stats };
     return stats;
   }
 
-  scheduleSave() {
-    if (this.saveTimer) return;
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = null;
-      this.saveNow();
-    }, SAVE_DEBOUNCE);
-    this.saveTimer.unref?.();
-  }
+  /** Kept for API compatibility: SQLite writes are durable as they happen. */
+  scheduleSave() {}
 
-  saveNow() {
-    this.ensureLoaded();
-    try {
-      const dir = dataDir();
-      fs.mkdirSync(dir, { recursive: true });
-      const payload: PersistedShape = {
-        version: 1,
-        savedAt: Date.now(),
-        items: [...this.items.values()],
-        queries: [...this.queries.values()],
-        crawledChannels: [...this.crawledChannels],
-      };
-      const file = indexFile();
-      const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload));
-      fs.renameSync(tmp, file);
-      this.statsCache = null;
-    } catch {
-      // Disk might be read-only; the in-memory index still works for the session.
-    }
-  }
+  saveNow() {}
 
   flush() {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
+    try {
+      this.db?.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    } catch {
+      // ignore
     }
-    this.saveNow();
   }
+
+  close() {
+    this.stmts.clear();
+    this.db?.close();
+    this.db = null;
+  }
+}
+
+/** 1 when the file itself carried AI-generation evidence (or the source labelled it). */
+function aiFlag(it: IndexedImage): number {
+  return itemAi(it) === 'ai' ? 1 : 0;
 }
 
 function popcount(n: number): number {
@@ -656,27 +863,13 @@ function popcount(n: number): number {
 
 export const indexStore = new IndexStore();
 
-// Best-effort flush when the Node process exits.
-process.once('beforeExit', () => {
-  try {
-    indexStore.flush();
-  } catch {
-    // ignore
-  }
-});
-process.once('SIGINT', () => {
-  try {
-    indexStore.flush();
-  } catch {
-    // ignore
-  }
-  process.exit(0);
-});
-process.once('SIGTERM', () => {
-  try {
-    indexStore.flush();
-  } catch {
-    // ignore
-  }
-  process.exit(0);
-});
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(sig, () => {
+    try {
+      indexStore.flush();
+    } catch {
+      // ignore
+    }
+    process.exit(0);
+  });
+}

@@ -19,7 +19,11 @@ export interface RunOpts {
   mature: boolean;
   /** set when the query is one of the creative topics: hashtags, channels, instances */
   topic?: Topic;
+  /** bulk crawls ask for bigger pages; adapters clamp to what the API allows */
+  perPage?: number;
 }
+
+const per = (opts: RunOpts | undefined, normal: number, max: number) => (opts?.perPage ? Math.min(opts.perPage, max) : normal);
 
 /** Sources that search by hashtag/channel (they read opts.topic) rather than by keyword. */
 const TOPIC_NATIVE = new Set(['mastodon', 'pixelfed', 'misskey', 'bluesky', 'arena']);
@@ -127,7 +131,7 @@ interface BskyPost {
 }
 
 const bluesky: Adapter = async (query, page, opts) => {
-  const limit = 50;
+  const limit = per(opts, 50, 100);
   // topics: hashtag searches return far more relevant image posts than plain text
   const queries = opts.topic ? opts.topic.tags.slice(0, 3).map((t) => `#${t}`) : [query];
   const pages = await Promise.all(
@@ -290,8 +294,8 @@ interface WellcomeImage {
   source?: { id?: string; title?: string };
 }
 
-const wellcome: Adapter = async (query, page) => {
-  const params = new URLSearchParams({ query, page: String(page), pageSize: '24' });
+const wellcome: Adapter = async (query, page, opts) => {
+  const params = new URLSearchParams({ query, page: String(page), pageSize: String(per(opts, 24, 100)) });
   const data = await fetchJson<{ results?: WellcomeImage[]; totalResults?: number }>(
     `https://api.wellcomecollection.org/catalogue/v2/images?${params.toString()}`,
   );
@@ -475,7 +479,7 @@ interface LemmyPostView {
 const IMAGE_URL = /\.(jpe?g|png|webp|gif|avif)(\?|$)|\/pictrs\/image\//i;
 
 const lemmy: Adapter = async (query, page, opts) => {
-  const params = new URLSearchParams({ q: query, type_: 'Posts', sort: 'TopAll', limit: '40', page: String(page) });
+  const params = new URLSearchParams({ q: query, type_: 'Posts', sort: 'TopAll', limit: String(per(opts, 40, 50)), page: String(page) });
   const data = await fetchJson<{ posts?: LemmyPostView[] }>(`https://lemmy.ml/api/v3/search?${params.toString()}`, { timeout: 5000 });
   const items: WebImage[] = [];
   for (const v of data.posts ?? []) {
@@ -747,8 +751,8 @@ async function wikimediaRequest(params: URLSearchParams): Promise<WikiResponse> 
   throw new Error('search busy — try again');
 }
 
-const wikimedia: Adapter = async (query, page) => {
-  const limit = 16;
+const wikimedia: Adapter = async (query, page, opts) => {
+  const limit = per(opts, 16, 50);
   const params = new URLSearchParams({
     action: 'query',
     generator: 'search',
@@ -883,10 +887,10 @@ async function europeanaFetch(
   return data;
 }
 
-const europeana: Adapter = async (query, page) => {
+const europeana: Adapter = async (query, page, opts) => {
   if (Date.now() < euCooldownUntil) throw new Error('rate limited');
   const key = process.env.EUROPEANA_API_KEY || EU_DEMO_KEY;
-  const limit = 20;
+  const limit = per(opts, 20, 100);
   let data = await europeanaFetch(key, query, page, limit);
   const tokens = query.split(/\s+/).filter((t) => t.length > 1);
   // Europeana's default operator is AND; for sparse multi-word queries fall back to OR.
@@ -957,8 +961,8 @@ interface CmaArtwork {
   } | null;
 }
 
-const cleveland: Adapter = async (query, page) => {
-  const limit = 16;
+const cleveland: Adapter = async (query, page, opts) => {
+  const limit = per(opts, 16, 100);
   const params = new URLSearchParams({
     q: query,
     limit: String(limit),
@@ -1109,12 +1113,12 @@ interface NasaLink {
   height?: number;
 }
 
-const nasa: Adapter = async (query, page) => {
+const nasa: Adapter = async (query, page, opts) => {
   const params = new URLSearchParams({
     q: query,
     media_type: 'image',
     page: String(page),
-    page_size: '14',
+    page_size: String(per(opts, 14, 100)),
   });
   const data = await fetchJson<{
     collection?: {
@@ -1542,8 +1546,8 @@ interface ArticArtwork {
   thumbnail?: { width?: number; height?: number };
 }
 
-const artic: Adapter = async (query, page) => {
-  const limit = 18;
+const artic: Adapter = async (query, page, opts) => {
+  const limit = per(opts, 18, 100);
   const params = new URLSearchParams({
     q: query,
     page: String(page),
@@ -1614,8 +1618,8 @@ interface VamRecord {
   _images?: { _iiif_image_base_url?: string; _primary_thumbnail?: string };
 }
 
-const vam: Adapter = async (query, page) => {
-  const limit = 18;
+const vam: Adapter = async (query, page, opts) => {
+  const limit = per(opts, 18, 100);
   const params = new URLSearchParams({
     q: query,
     images_exist: '1',
@@ -1706,8 +1710,8 @@ function firstString(value: string | string[] | undefined): string {
   return value ?? '';
 }
 
-const archive: Adapter = async (query, page) => {
-  const limit = 12;
+const archive: Adapter = async (query, page, opts) => {
+  const limit = per(opts, 12, 50);
   const params = new URLSearchParams({
     q: `${query} AND mediatype:image`,
     rows: String(limit),
@@ -2458,12 +2462,13 @@ export async function runSources(
     mature?: boolean;
     sourceIds?: WebSourceId[];
     topic?: Topic;
+    perPage?: number;
     /** answer after this many ms with whatever arrived; late sources go to onLate */
     deadline?: number;
     onLate?: (outcome: SourceOutcome) => void;
   } = {},
 ): Promise<SourceOutcome[]> {
-  const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic };
+  const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic, perPage: opts.perPage };
   const wanted = opts.sourceIds ? new Set(opts.sourceIds) : opts.topic ? new Set(opts.topic.sources) : null;
   const media = hasMediaIntent(query);
   const defs = SOURCE_DEFS.filter(

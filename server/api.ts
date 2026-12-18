@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   IndexStartPayload,
+  IndexedImage,
   IndexStatusResponse,
   SearchResponse,
   SourceStat,
@@ -10,6 +11,7 @@ import type {
   WebSourceId,
 } from '../src/types';
 import { crawler } from './crawler';
+import { bulkCrawler } from './bulk';
 import { indexStore } from './indexStore';
 import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats } from './proxy';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
@@ -59,56 +61,74 @@ function putSearch(key: string, response: SearchResponse, ttl?: number) {
 let qualityStarted = false;
 const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
 
-/** Probes indexed images a few at a time, forever, at a polite pace. */
+/**
+ * Probes indexed images forever, at a polite pace: CONCURRENCY lanes, never two
+ * requests to one host at once, a short gap per host. Items shown in feeds are
+ * flagged by search() and go first (see indexStore.prioritize).
+ */
 function startQualityWorker() {
   if (qualityStarted || process.env.OPENCHAN_QUALITY === '0') return;
   qualityStarted = true;
-  const CONCURRENCY = 3;
+  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 6, 1), 16);
+  const HOST_GAP = 350;
   const busyHosts = new Set<string>();
-  const loop = async () => {
-    qualityState.running = true;
-    for (;;) {
-      const batch = indexStore.nextToProbe(24).filter((it) => {
-        try {
-          return !busyHosts.has(new URL(it.fullUrl || it.thumbUrl).hostname);
-        } catch {
-          return false;
-        }
-      });
-      if (!batch.length) {
-        await new Promise((r) => setTimeout(r, 30_000));
-        continue;
-      }
-      // one image per host at a time, CONCURRENCY hosts in parallel
-      const picked: typeof batch = [];
-      const hosts = new Set<string>();
-      for (const it of batch) {
-        const h = new URL(it.fullUrl || it.thumbUrl).hostname;
-        if (hosts.has(h)) continue;
-        hosts.add(h);
-        picked.push(it);
-        if (picked.length >= CONCURRENCY) break;
-      }
-      await Promise.all(
-        picked.map(async (it) => {
-          const host = new URL(it.fullUrl || it.thumbUrl).hostname;
-          busyHosts.add(host);
-          try {
-            indexStore.applyQuality(it.id, await analyzeQuality(it));
-            qualityState.done++;
-          } catch {
-            indexStore.applyQuality(it.id, null);
-            qualityState.failed++;
-          } finally {
-            busyHosts.delete(host);
-            qualityState.lastAt = Date.now();
-          }
-        }),
-      );
-      await new Promise((r) => setTimeout(r, 400));
+  const hostFreeAt = new Map<string, number>();
+  const inFlight = new Set<string>();
+  let queue: IndexedImage[] = [];
+  const hostOf = (it: IndexedImage) => {
+    try {
+      return new URL(it.fullUrl || it.thumbUrl).hostname;
+    } catch {
+      return '';
     }
   };
-  setTimeout(() => void loop(), 5_000);
+  const take = (): IndexedImage | undefined => {
+    if (queue.length < CONCURRENCY * 4) {
+      queue = indexStore.nextToProbe(400).filter((it) => !inFlight.has(it.id));
+    }
+    const now = Date.now();
+    const i = queue.findIndex((it) => {
+      const h = hostOf(it);
+      return h && !busyHosts.has(h) && (hostFreeAt.get(h) ?? 0) <= now;
+    });
+    if (i < 0) {
+      // every queued host is busy: drop unparseable entries so they don't clog the queue
+      queue = queue.filter((it) => hostOf(it));
+      return undefined;
+    }
+    return queue.splice(i, 1)[0];
+  };
+  const lane = async () => {
+    for (;;) {
+      const it = take();
+      if (!it) {
+        await new Promise((r) => setTimeout(r, queue.length ? 250 : 20_000));
+        continue;
+      }
+      const host = hostOf(it);
+      busyHosts.add(host);
+      inFlight.add(it.id);
+      qualityState.running = true;
+      try {
+        indexStore.applyQuality(it.id, await analyzeQuality(it));
+        qualityState.done++;
+      } catch {
+        indexStore.applyQuality(it.id, null);
+        qualityState.failed++;
+      } finally {
+        busyHosts.delete(host);
+        inFlight.delete(it.id);
+        hostFreeAt.set(host, Date.now() + HOST_GAP);
+        if (hostFreeAt.size > 5000) hostFreeAt.clear();
+        qualityState.lastAt = Date.now();
+      }
+    }
+  };
+  setTimeout(() => {
+    for (let i = 0; i < CONCURRENCY; i++) void lane();
+    // a bulk crawl that was running before a restart carries on
+    bulkCrawler.resume();
+  }, 5_000);
 }
 
 /** Topic chips in the web app; prewarmed so they open instantly for everyone. */
@@ -184,7 +204,9 @@ async function search(
       deadline: deadlineMs,
       onLate: (late) => {
         try {
-          for (const item of late.items) indexStore.add(item, query, page);
+          indexStore.transaction(() => {
+            for (const item of late.items) indexStore.add(item, query, page);
+          });
         } catch {
           /* ignore */
         }
@@ -203,7 +225,9 @@ async function search(
 
     // Index everything we just fetched so future searches can fall back on it.
     try {
-      for (const item of live) indexStore.add(item, query, page);
+      indexStore.transaction(() => {
+        for (const item of live) indexStore.add(item, query, page);
+      });
     } catch {
       // never let indexing break search
     }
@@ -232,7 +256,7 @@ async function search(
           const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0${hideAi ? '::noai' : ''}`);
           for (const it of prev?.response.results ?? []) identityKeys(it).forEach((k) => sent.add(k));
         }
-        const more = indexStore.search({ tag: topic.id, mature, minQuality: 55, sort: 'quality', limit: 120, offset: (page - 2) * 120 });
+        const more = indexStore.search({ tag: topic.id, mature, hideAi, minQuality: 55, sort: 'quality', limit: 120, offset: (page - 2) * 120 });
         const extra = gate(more.items.filter((i) => !identityKeys(i).some((k) => sent.has(k))), { topic, query, hideAi }).kept.map((i) => ({ ...i, indexed: true }));
         results = [...results, ...extra].slice(0, 240);
         indexedCount = extra.length;
@@ -245,8 +269,8 @@ async function search(
         // the local index (crawled galleries, earlier searches, probed quality) tops page one up;
         // topic feeds draw from items tagged with the topic and a good quality score
         const local = topic
-          ? indexStore.search({ tag: topic.id, mature, minQuality: 55, sort: 'quality', limit: results.length < 80 ? 80 : 36 })
-          : indexStore.search({ q: query, mature, limit: 36 });
+          ? indexStore.search({ tag: topic.id, mature, hideAi, minQuality: 55, sort: 'quality', limit: results.length < 80 ? 80 : 36 })
+          : indexStore.search({ q: query, mature, hideAi, limit: 36 });
         const seen = new Set(results.flatMap((i) => identityKeys(i)));
         const extra = gate(
           local.items.filter((i) => !identityKeys(i).some((k) => seen.has(k)) && (identityKeys(i).forEach((k) => seen.add(k)), true)),
@@ -271,6 +295,11 @@ async function search(
       indexedCount,
       mature,
     };
+    try {
+      indexStore.prioritize(results.filter((r) => !(r as IndexedImage).quality).slice(0, 120).map((r) => r.id));
+    } catch {
+      /* ignore */
+    }
     const warm = page === 1 && !mature && WARM_SET.has(query.toLowerCase().trim());
     putSearch(key, response, warm ? WARM_TTL : partial ? 45_000 : undefined);
     return response;
@@ -593,6 +622,28 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     return true;
   }
 
+  if (path === '/api/index/bulk') {
+    if (method === 'GET') {
+      sendJson(res, 200, { ...bulkCrawler.getState(), quality: indexStore.qualityStats(), worker: qualityState });
+      return true;
+    }
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: 'Use GET or POST' });
+      return true;
+    }
+    const body = (await readJsonBody(req)) as { action?: string; target?: number };
+    if (body.action === 'stop') bulkCrawler.stop();
+    else {
+      const r = bulkCrawler.start({ target: body.target });
+      if (!r.ok) {
+        sendJson(res, 409, { error: r.message });
+        return true;
+      }
+    }
+    sendJson(res, 200, bulkCrawler.getState());
+    return true;
+  }
+
   if (path === '/api/index/stop') {
     if (method !== 'POST') {
       sendJson(res, 405, { error: 'Use POST' });
@@ -608,7 +659,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       sendJson(res, 405, { error: 'Use POST' });
       return true;
     }
-    if (crawler.getState().running || webCrawler.getState().running) {
+    if (crawler.getState().running || webCrawler.getState().running || bulkCrawler.getState().running) {
       sendJson(res, 409, { error: 'Stop the crawl before clearing the index' });
       return true;
     }
