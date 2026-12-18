@@ -483,8 +483,13 @@ form.coll.new { gap: 8px; justify-items: stretch; }
   .post-dot { display: grid; place-items: center; width: 44px; height: 32px; border-radius: 12px; background: var(--primary); color: var(--on-primary); }
   .d-post { color: var(--text); }
 
-  /* neutral (default): post in the middle */
-  .d-feed { order: 1; } .d-boards { order: 2; } .d-post { order: 3; } .d-search { order: 4; } .d-library { order: 5; }
+  /* default before the setting loads = right hand */
+  .d-feed { order: 1; } .d-boards { order: 2; } .d-library { order: 3; } .d-search { order: 4; } .d-post { order: 5; }
+  [data-hand='neutral'] .d-feed { order: 1; }
+  [data-hand='neutral'] .d-boards { order: 2; }
+  [data-hand='neutral'] .d-post { order: 3; }
+  [data-hand='neutral'] .d-search { order: 4; }
+  [data-hand='neutral'] .d-library { order: 5; }
 
   /* bottom sheets instead of centred dialogs */
   .modal-bg { align-items: flex-end; padding: 0; }

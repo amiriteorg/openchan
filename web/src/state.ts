@@ -186,7 +186,7 @@ export const openPost = (draft: PostDraft = { pins: [] }) => postStore.set(draft
 /* ---------- one-handed layout ---------- */
 
 export type Hand = 'left' | 'neutral' | 'right';
-export const handStore = persisted<Hand>('oc.hand', 'neutral');
+export const handStore = persisted<Hand>('oc.hand', 'right');
 const applyHand = () => {
   document.documentElement.dataset.hand = handStore.get();
 };
