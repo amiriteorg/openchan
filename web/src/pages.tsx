@@ -15,12 +15,24 @@ import {
   type Pin,
 } from './api';
 import { href, matureStore, savedStore, timeAgo, userStore, useStore } from './state';
-import { Empty, Masonry, pinAspect, Sentinel, Spinner, Tile, useLightbox } from './ui';
+import { Empty, Masonry, pinAspect, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
+import { CreateBoard } from './boardpicker';
 
 /* ================================ Feed ================================ */
 
-const TOPICS = ['Art', 'Architecture', 'Photography', 'Design', 'Fashion', 'Film', 'Nature', 'Space', 'Street', 'Interiors', 'Vintage', 'Dark'];
-const HOME_TOPIC = TOPICS[Math.floor(Math.random() * TOPICS.length)];
+const HOME_TOPIC_LIST = TOPICS;
+const HOME_TOPIC = HOME_TOPIC_LIST[Math.floor(Math.random() * HOME_TOPIC_LIST.length)];
+
+type Shape = 'any' | 'portrait' | 'landscape' | 'square';
+function passes(p: Pin, hd: boolean, shape: Shape) {
+  const w = p.w ?? 0;
+  const h = p.h ?? 0;
+  if (hd && Math.max(w, h) < 1600) return false;
+  if (shape === 'any') return true;
+  if (!w || !h) return false;
+  const a = w / h;
+  return shape === 'portrait' ? a < 0.92 : shape === 'landscape' ? a > 1.08 : a >= 0.92 && a <= 1.08;
+}
 
 export function Feed({ q }: { q?: string }) {
   const mature = useStore(matureStore);
@@ -32,30 +44,51 @@ export function Feed({ q }: { q?: string }) {
   const query = q || HOME_TOPIC;
   const gen = useRef(0);
 
-  // board posts can arrive twice (catalog + search): key them by thread
-  const keyOf = (p: Pin) => (p.thread ? `t:${p.thread.board}:${p.thread.id}` : p.id);
+  // one tile per picture: thread, id and canonical image keys all count
+  const keysFor = (p: Pin) => [p.id, ...(p.thread ? [`t:${p.thread.board}:${p.thread.id}`] : []), ...(p.keys ?? [])];
   const addPins = (more: Pin[]) =>
     setPins((cur) => {
-      const seen = new Set(cur.map(keyOf));
-      return [...cur, ...more.filter((p) => !seen.has(keyOf(p)) && (seen.add(keyOf(p)), true))];
+      const seen = new Set(cur.flatMap(keysFor));
+      const fresh: Pin[] = [];
+      for (const p of more) {
+        const ks = keysFor(p);
+        if (ks.some((k) => seen.has(k))) continue;
+        ks.forEach((k) => seen.add(k));
+        fresh.push(p);
+      }
+      return fresh.length ? [...cur, ...fresh] : cur;
     });
 
   useEffect(() => {
     const g = ++gen.current;
-    setPins([]);
+    // stale-while-revalidate: paint the last result for this query instantly
+    const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}`;
+    let cached: Pin[] = [];
+    try {
+      cached = JSON.parse(sessionStorage.getItem(cacheKey) || localStorage.getItem(cacheKey) || '[]');
+    } catch {
+      cached = [];
+    }
+    setPins(cached);
     setPage(1);
     setDone(false);
     setError(null);
-    setBusy(true);
+    setBusy(!cached.length);
     const chan = q ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
     Promise.all([chan, search(query, 1, mature)])
       .then(([c, s]) => {
         if (g !== gen.current) return;
         // board posts lead the home feed, then the open web
-        addPins([...c.slice(0, 12), ...s]);
+        const fresh = [...c.slice(0, 12), ...s];
+        addPins(fresh);
         if (!s.length) setDone(true);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(fresh.slice(0, 120)));
+        } catch {
+          /* quota */
+        }
       })
-      .catch(() => g === gen.current && setError('The feed is unreachable right now.'))
+      .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
       .finally(() => g === gen.current && setBusy(false));
   }, [query, q, mature]);
 
@@ -75,7 +108,10 @@ export function Feed({ q }: { q?: string }) {
       .finally(() => g === gen.current && setBusy(false));
   }, [busy, done, page, query, mature]);
 
-  const { open, view } = useLightbox(pins);
+  const [hd, setHd] = useState(false);
+  const [shape, setShape] = useState<Shape>('any');
+  const shown = useMemo(() => (hd || shape !== 'any' ? pins.filter((p) => passes(p, hd, shape)) : pins), [pins, hd, shape]);
+  const { open, view } = useLightbox(shown);
   return (
     <>
       <div className="chips scroll">
@@ -88,11 +124,24 @@ export function Feed({ q }: { q?: string }) {
           </a>
         ))}
       </div>
-      {q && !TOPICS.includes(q) && <h1 className="title">{q}</h1>}
+      <div className="filters">
+        {q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
+        <div className="seg-mini" role="group" aria-label="Filters">
+          <button className={hd ? 'on' : ''} onClick={() => setHd(!hd)} title="Long edge 1600 px or more">
+            HD
+          </button>
+          {(['any', 'portrait', 'landscape', 'square'] as Shape[]).map((s) => (
+            <button key={s} className={shape === s ? 'on' : ''} onClick={() => setShape(s)}>
+              {s === 'any' ? 'All shapes' : s[0].toUpperCase() + s.slice(1)}
+            </button>
+          ))}
+        </div>
+      </div>
       {error && <Empty title={error} />}
       {!busy && !error && pins.length === 0 && <Empty title="Nothing found." />}
-      <Masonry items={pins} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} />} />
+      <Masonry items={shown} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} />} />
       {busy && <Spinner />}
+      {!busy && pins.length > 0 && shown.length === 0 && <Empty title="Nothing matches these filters yet." />}
       <Sentinel onHit={more} active={!busy && !done && pins.length > 0} />
       {view}
     </>
@@ -105,6 +154,7 @@ export function Boards({ board }: { board?: string }) {
   const [list, setList] = useState<Board[]>([]);
   const [threads, setThreads] = useState<ChanPost[] | null>(null);
   const [composing, setComposing] = useState(false);
+  const [creatingBoard, setCreatingBoard] = useState(false);
   useEffect(() => void loadBoards().then(setList), []);
   const load = useCallback(() => {
     setThreads(null);
@@ -124,6 +174,9 @@ export function Boards({ board }: { board?: string }) {
             /{b._id}/ <span className="dim">{b.settings.name}</span>
           </a>
         ))}
+        <button className="chip ghost" onClick={() => setCreatingBoard(true)}>
+          <Plus size={14} /> New board
+        </button>
       </div>
       <div className="head">
         <div>
@@ -158,6 +211,17 @@ export function Boards({ board }: { board?: string }) {
           }}
           render={(t) => <ThreadCard key={`${t.board}-${t.postId}`} t={t} showBoard={!board} />}
         />
+      )}
+      {creatingBoard && (
+        <Modal title="New board" onClose={() => setCreatingBoard(false)}>
+          <CreateBoard
+            onCreated={(uri) => {
+              setCreatingBoard(false);
+              void loadBoards().then(setList);
+              location.href = href.boards(uri);
+            }}
+          />
+        </Modal>
       )}
       {composing && board && (
         <Modal onClose={() => setComposing(false)} title={`New thread on /${board}/`}>
@@ -281,7 +345,9 @@ function Post({ p, isOp, onImage }: { p: ChanPost; isOp: boolean; onImage: (i: n
           {p.tripcode && <span className="trip">{p.tripcode}</span>}
           {p.capcode && <span className="cap">{p.capcode}</span>}
         </span>
-        <span className="dim">No. {p.postId}</span>
+        <button className="dim no" title="Quote" onClick={() => dispatchEvent(new CustomEvent('oc-quote', { detail: p.postId }))}>
+          No. {p.postId}
+        </button>
         <span className="dim">{timeAgo(p.date)}</span>
       </header>
       {p.files.length > 0 && (
@@ -335,21 +401,49 @@ function postPassword() {
   return pw;
 }
 
-function Composer({
+export function Composer({
   board,
   thread,
   newThread,
   onPosted,
+  initialFiles,
+  initialSubject,
+  initialMessage,
 }: {
   board: string;
   thread?: number;
   newThread?: boolean;
   onPosted: (postId: number) => void;
+  initialFiles?: File[];
+  initialSubject?: string;
+  initialMessage?: string;
 }) {
-  const [message, setMessage] = useState('');
-  const [subject, setSubject] = useState('');
+  const [message, setMessage] = useState(initialMessage ?? '');
+  const [subject, setSubject] = useState(initialSubject ?? '');
   const [name, setName] = useState('');
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<File[]>(initialFiles ?? []);
+  const [dragging, setDragging] = useState(false);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const addFiles = (more: File[]) => setFiles((cur) => [...cur, ...more.filter((f) => /^(image|video)\//.test(f.type))].slice(0, 4));
+  useEffect(() => {
+    if (!thread) return;
+    const q = (e: Event) => {
+      const id = (e as CustomEvent<number>).detail;
+      setMessage((m) => `${m}${m && !m.endsWith('\n') ? '\n' : ''}>>${id}\n`);
+      textRef.current?.focus();
+      textRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+    const reply = () => {
+      textRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setTimeout(() => textRef.current?.focus(), 250);
+    };
+    addEventListener('oc-quote', q);
+    addEventListener('oc-reply', reply);
+    return () => {
+      removeEventListener('oc-quote', q);
+      removeEventListener('oc-reply', reply);
+    };
+  }, [thread]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<{ message: string; link?: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -386,11 +480,32 @@ function Composer({
   }
 
   return (
-    <form className="composer" onSubmit={send}>
+    <form
+      className={`composer${dragging ? ' drag' : ''}`}
+      onSubmit={send}
+      onPaste={(e) => {
+        const pasted = Array.from(e.clipboardData.files);
+        if (pasted.length) {
+          e.preventDefault();
+          addFiles(pasted);
+        }
+      }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        addFiles(Array.from(e.dataTransfer.files));
+      }}
+    >
       {newThread && <input className="field" placeholder="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={100} />}
       <textarea
+        ref={textRef}
         className="field"
-        placeholder={newThread ? 'What is this about?' : 'Reply…'}
+        placeholder={newThread ? 'What is this about? (paste or drop images)' : 'Reply… (paste or drop images)'}
         value={message}
         onChange={(e) => setMessage(e.target.value)}
         rows={newThread ? 5 : 3}
@@ -426,7 +541,7 @@ function Composer({
           accept="image/*,video/*"
           multiple
           hidden
-          onChange={(e) => setFiles([...files, ...Array.from(e.target.files ?? [])].slice(0, 4))}
+          onChange={(e) => addFiles(Array.from(e.target.files ?? []))}
         />
         <input className="field name" placeholder="Name (optional)" value={name} onChange={(e) => setName(e.target.value)} maxLength={50} />
         <button className="btn primary" disabled={sending || (!message.trim() && !files.length)}>
@@ -437,7 +552,7 @@ function Composer({
   );
 }
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     addEventListener('keydown', k);
@@ -455,32 +570,5 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
         {children}
       </div>
     </div>
-  );
-}
-
-/* ================================ Saved ================================ */
-
-export function Saved() {
-  const saved = useStore(savedStore);
-  const user = useStore(userStore);
-  const { open, view } = useLightbox(saved);
-  return (
-    <>
-      <div className="head">
-        <div>
-          <h1 className="title">Saved</h1>
-          <p className="sub">{saved.length ? `${saved.length} image${saved.length === 1 ? '' : 's'} · ` : ''}
-            {user ? `synced to @${user.username}` : <>kept on this device · <a className="u" href={href.account()}>sign in to sync</a></>}</p>
-        </div>
-      </div>
-      {saved.length === 0 ? (
-        <Empty title="Nothing saved yet.">
-          <p className="sub">Tap the bookmark on any image.</p>
-        </Empty>
-      ) : (
-        <Masonry items={saved} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} />} />
-      )}
-      {view}
-    </>
   );
 }

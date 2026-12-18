@@ -9,6 +9,9 @@ import type {
 } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
+import { hamming } from './quality';
+import { keysOf } from '../src/lib/dedupe';
+import type { ImageQuality } from '../src/types';
 
 /**
  * Local, persistent index of normalized image metadata.
@@ -61,6 +64,9 @@ function tokenize(q: string): string[] {
 
 class IndexStore {
   private items = new Map<string, IndexedImage>();
+  /** canonical image key → item id (same picture under different ids/URLs) */
+  private byKey = new Map<string, string>();
+  private dedupedOnLoad = 0;
   private queries = new Map<string, QueryEntry>();
   private crawledChannels = new Set<string>();
   private saveTimer: NodeJS.Timeout | null = null;
@@ -78,7 +84,16 @@ class IndexStore {
       if (raw && Array.isArray(raw.items)) {
         for (const it of raw.items) {
           if (it && typeof it.id === 'string' && it.thumbUrl) {
-            this.items.set(it.id, { ...it, queries: Array.isArray(it.queries) ? it.queries : [] });
+            const entry = { ...it, queries: Array.isArray(it.queries) ? it.queries : [] };
+            const dup = this.findByKeys(entry);
+            if (dup && dup.id !== entry.id) {
+              // collapse an older duplicate into the first copy we kept
+              this.mergeInto(dup, entry);
+              this.dedupedOnLoad++;
+              continue;
+            }
+            this.items.set(entry.id, entry);
+            this.indexKeys(entry);
           }
         }
       }
@@ -99,6 +114,7 @@ class IndexStore {
       }
       // Re-classify everything on load so improved 18+ rules apply to old items.
       this.retagMature();
+      if (this.dedupedOnLoad) this.scheduleSave();
     } catch {
       // Corrupt or unreadable index — start fresh without destroying the file until next save.
     }
@@ -149,7 +165,18 @@ class IndexStore {
     }
     const q = query.trim();
     const now = Date.now();
-    const existing = this.items.get(item.id);
+    let existing = this.items.get(item.id);
+    if (!existing) {
+      // the same picture under another id (other source, size variant, federated copy)
+      const dup = this.findByKeys(item);
+      if (dup) {
+        this.mergeInto(dup, { ...item, queries: q ? [q] : [] });
+        this.touch();
+        this.scheduleSave();
+        return false;
+      }
+    }
+    existing = existing as IndexedImage | undefined;
     if (existing) {
       let changed = false;
       if (q && !existing.queries.some((x) => x.toLowerCase() === q.toLowerCase())) {
@@ -190,6 +217,7 @@ class IndexStore {
       indexedAt: now,
     };
     this.items.set(entry.id, entry);
+    this.indexKeys(entry);
     this.touch();
     if (q) this.touchQuery(q, 1, page);
     this.scheduleSave();
@@ -229,7 +257,37 @@ class IndexStore {
     const sorted = [...this.items.values()].sort((a, b) => a.indexedAt - b.indexedAt);
     for (let i = 0; i < Math.min(count, sorted.length); i++) {
       this.items.delete(sorted[i].id);
+      for (const k of keysOf(sorted[i])) if (this.byKey.get(k) === sorted[i].id) this.byKey.delete(k);
     }
+  }
+
+  private findByKeys(item: { originalUrl?: string; fullUrl?: string; thumbUrl?: string }): IndexedImage | undefined {
+    for (const k of keysOf(item)) {
+      const id = this.byKey.get(k);
+      const hit = id ? this.items.get(id) : undefined;
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  private indexKeys(item: IndexedImage) {
+    for (const k of keysOf(item)) if (!this.byKey.has(k)) this.byKey.set(k, item.id);
+  }
+
+  /** Fold a duplicate's queries/metadata into the copy we keep. */
+  private mergeInto(keep: IndexedImage, dup: { queries?: string[]; tags?: string[]; width?: number; height?: number; description?: string; mature?: boolean }) {
+    for (const q of dup.queries ?? []) if (!keep.queries.some((x) => x.toLowerCase() === q.toLowerCase())) keep.queries.push(q);
+    keep.queries = keep.queries.slice(-10);
+    if (!keep.description && dup.description) keep.description = dup.description;
+    if ((!keep.width || (dup.width ?? 0) > keep.width) && dup.width && dup.height && !keep.quality) {
+      keep.width = dup.width;
+      keep.height = dup.height;
+    }
+    if (dup.mature) keep.mature = true;
+  }
+
+  dedupeStats() {
+    return { keys: this.byKey.size, collapsedOnLoad: this.dedupedOnLoad };
   }
 
   markChannels(ids: string[]) {
@@ -278,6 +336,7 @@ class IndexStore {
   clear() {
     this.ensureLoaded();
     this.items.clear();
+    this.byKey.clear();
     this.queries.clear();
     this.crawledChannels.clear();
     this.touch();
@@ -292,7 +351,10 @@ class IndexStore {
     query?: string;
     orientation?: 'landscape' | 'portrait' | 'square';
     minDim?: number;
-    sort?: 'relevance' | 'newest' | 'largest';
+    minQuality?: number;
+    tier?: string;
+    includeDupes?: boolean;
+    sort?: 'relevance' | 'newest' | 'largest' | 'quality';
     limit?: number;
     offset?: number;
   }): IndexSearchResponse {
@@ -308,10 +370,15 @@ class IndexStore {
     const orientation = params.orientation;
     const minDim = Math.max(0, Number(params.minDim) || 0);
     const sort = params.sort || 'relevance';
+    const minQuality = Math.max(0, Number(params.minQuality) || 0);
+    const tierFilter = params.tier || null;
     const scored: { item: IndexedImage; score: number }[] = [];
 
     for (const item of this.items.values()) {
       if (item.mature && !allowMature) continue;
+      if (item.dupeOf && !params.includeDupes) continue;
+      if (minQuality > 0 && (item.quality?.score ?? 0) < minQuality) continue;
+      if (tierFilter && item.quality?.tier !== tierFilter) continue;
       if (sourceFilter && item.source !== sourceFilter) continue;
       if (queryFilter && !item.queries.some((x) => normalizeQueryKey(x) === queryFilter)) continue;
       const tagList = (item.tags ?? []).map((t) => t.toLowerCase());
@@ -365,8 +432,9 @@ class IndexStore {
         }
       }
       if (missing || score <= 0) continue;
-      // Favour complete metadata and sharper images slightly.
+      // Favour complete metadata and measured quality.
       if (hasDims) score += 0.3 + Math.min(0.4, Math.log10(w * h) / 16);
+      if (item.quality) score += (item.quality.score - 50) / 40;
       scored.push({ item, score });
     }
 
@@ -375,7 +443,9 @@ class IndexStore {
       const h = Number(item.height) || 0;
       return w > 0 && h > 0 ? w * h : 0;
     };
-    if (sort === 'largest') {
+    if (sort === 'quality') {
+      scored.sort((a, b) => (b.item.quality?.score ?? -1) - (a.item.quality?.score ?? -1) || b.score - a.score);
+    } else if (sort === 'largest') {
       scored.sort(
         (a, b) =>
           pixelsOf(b.item) - pixelsOf(a.item) ||
@@ -392,6 +462,63 @@ class IndexStore {
       .slice(offset, offset + limit)
       .map(({ item }) => ({ ...item, indexed: true }));
     return { items, total };
+  }
+
+  /** Items that still need (or should retry) a quality probe, newest first. */
+  nextToProbe(n: number): IndexedImage[] {
+    this.ensureLoaded();
+    const retryAfter = Date.now() - 7 * 86400_000;
+    const out: IndexedImage[] = [];
+    const all = [...this.items.values()];
+    for (let i = all.length - 1; i >= 0 && out.length < n; i--) {
+      const it = all[i];
+      if (it.quality || it.source === 'upload') continue;
+      if (it.probeFailedAt && it.probeFailedAt > retryAfter) continue;
+      if (!/^https?:/.test(it.fullUrl || it.thumbUrl || '')) continue;
+      out.push(it);
+    }
+    return out;
+  }
+
+  applyQuality(id: string, q: ImageQuality | null) {
+    const it = this.items.get(id);
+    if (!it) return;
+    if (!q) {
+      it.probeFailedAt = Date.now();
+      this.scheduleSave();
+      return;
+    }
+    it.quality = q;
+    it.probeFailedAt = undefined;
+    it.width = q.width;
+    it.height = q.height;
+    const derived = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'wide', 'high-res']);
+    it.tags = [...(it.tags ?? []).filter((t) => !derived.has(t)), ...q.tags].slice(0, 24);
+    // near-duplicate collapse: keep the better-scoring copy visible
+    for (const other of this.items.values()) {
+      if (other === it || !other.quality || other.dupeOf) continue;
+      if (hamming(other.quality.dhash, q.dhash) <= 4) {
+        if (q.score > other.quality.score) other.dupeOf = it.id;
+        else it.dupeOf = other.id;
+        break;
+      }
+    }
+    this.touch();
+    this.scheduleSave();
+  }
+
+  qualityStats() {
+    let probed = 0, pending = 0, failed = 0, dupes = 0;
+    const tiers: Record<string, number> = { excellent: 0, good: 0, fair: 0, poor: 0 };
+    for (const it of this.items.values()) {
+      if (it.quality) {
+        probed++;
+        tiers[it.quality.tier]++;
+      } else if (it.probeFailedAt) failed++;
+      else pending++;
+      if (it.dupeOf) dupes++;
+    }
+    return { probed, pending, failed, dupes, tiers };
   }
 
   getQueries(): { query: string; count: number; pages: number; at: number }[] {
@@ -455,6 +582,7 @@ class IndexStore {
       sizeBytes,
       bySource,
       topTags,
+      quality: this.qualityStats(),
     };
     this.statsCache = { version: this.version, stats };
     return stats;

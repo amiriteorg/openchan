@@ -1,35 +1,87 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, Bookmark, ChevronLeft, ChevronRight, MessageSquare, Search, UserRound, X } from 'lucide-react';
+import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, UserRound, X } from 'lucide-react';
+import { createCollection, downloadPin, toggleInCollection } from './collections';
 import type { Pin } from './api';
-import { href, matureStore, savedStore, toggleSaved, userStore, useStore, type Route } from './state';
+import { createPortal } from 'react-dom';
+import {
+  collectionsStore,
+  handStore,
+  href,
+  matureStore,
+  openPost,
+  recentStore,
+  rememberSearch,
+  samePin,
+  savedStore,
+  searchSheetStore,
+  toggleSaved,
+  userStore,
+  useStore,
+  type Hand,
+  type Route,
+} from './state';
 
-/* ---------- top bar ---------- */
+/* ---------- top bar + thumb dock ---------- */
+
+export const TOPICS = [
+  'Web design', 'UI', 'Typography', 'Posters', 'Branding', 'Packaging', 'Fashion', 'Streetwear', 'Interiors',
+  'Architecture', 'Illustration', 'Photography', '3D', 'Textures', 'Color', 'Art', 'Film', 'Nature', 'Space', 'Vintage', 'Dark',
+];
+
+function useMedia(query: string) {
+  const [m, setM] = useState(() => matchMedia(query).matches);
+  useEffect(() => {
+    const mq = matchMedia(query);
+    const on = () => setM(mq.matches);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, [query]);
+  return m;
+}
+export const useMobile = () => useMedia('(max-width: 760px)');
 
 export function TopBar({ route }: { route: Route }) {
   const [q, setQ] = useState(route.name === 'feed' ? route.q ?? '' : '');
   useEffect(() => setQ(route.name === 'feed' ? route.q ?? '' : ''), [route]);
+  const searchOpen = useStore(searchSheetStore);
+  // phones: the header slides away while scrolling down, back on the way up
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    let last = scrollY;
+    const on = () => {
+      const y = scrollY;
+      if (Math.abs(y - last) < 8) return;
+      setHidden(y > last && y > 90);
+      last = y;
+    };
+    addEventListener('scroll', on, { passive: true });
+    return () => removeEventListener('scroll', on);
+  }, []);
+  useEffect(() => setHidden(false), [route]);
+
+  const inBoard = route.name === 'boards' || route.name === 'thread' ? route.board : undefined;
+  const post = () => {
+    if (route.name === 'thread') dispatchEvent(new CustomEvent('oc-reply'));
+    else openPost({ pins: [], board: inBoard });
+  };
   const tab = (name: Route['name'], label: string, to: string) => (
     <a className={`tab${route.name === name || (name === 'boards' && route.name === 'thread') ? ' on' : ''}`} href={to}>
       {label}
     </a>
   );
-  const tabs = (
-    <>
-      {tab('feed', 'Feed', href.feed())}
-      {tab('boards', 'Boards', href.boards())}
-      {tab('saved', 'Saved', href.saved())}
-    </>
-  );
+  const on = (name: Route['name']) => route.name === name || (name === 'boards' && route.name === 'thread');
   return (
     <>
-      <header className="bar">
+      <header className={`bar${hidden ? ' hide' : ''}`}>
         <a className="logo" href={href.feed()} aria-label="openchan home">
+          <Mark />
           openchan
         </a>
         <form
           className="search"
           onSubmit={(e) => {
             e.preventDefault();
+            rememberSearch(q);
             location.href = href.feed(q.trim() || undefined);
           }}
         >
@@ -41,12 +93,114 @@ export function TopBar({ route }: { route: Route }) {
             </button>
           )}
         </form>
-        <nav className="tabs">{tabs}</nav>
+        <nav className="tabs">
+          {tab('feed', 'Feed', href.feed())}
+          {tab('boards', 'Boards', href.boards())}
+          {tab('saved', 'Library', href.saved())}
+        </nav>
+        <button className="post-btn" onClick={post} aria-label="New thread" title="New thread">
+          <PenSquare size={17} />
+        </button>
         <AccountMenu />
       </header>
-      {/* mobile dock lives outside the header: backdrop-filter would trap a fixed child */}
-      <nav className="dock">{tabs}</nav>
+      {/* thumb dock (phones). Order follows the left / neutral / right hand setting. */}
+      <nav className="dock" aria-label="Main">
+        <a className={`dock-item d-feed${on('feed') ? ' on' : ''}`} href={href.feed()}>
+          <Compass size={21} />
+          <span>Feed</span>
+        </a>
+        <a className={`dock-item d-boards${on('boards') ? ' on' : ''}`} href={href.boards()}>
+          <LayoutGrid size={21} />
+          <span>Boards</span>
+        </a>
+        <button className={`dock-item d-search${searchOpen ? ' on' : ''}`} onClick={() => searchSheetStore.set(true)}>
+          <Search size={21} />
+          <span>Search</span>
+        </button>
+        <button className="dock-item d-post" onClick={post} aria-label={route.name === 'thread' ? 'Reply' : 'New thread'}>
+          <span className="post-dot">{route.name === 'thread' ? <MessageSquare size={20} /> : <Plus size={22} />}</span>
+          <span>{route.name === 'thread' ? 'Reply' : 'Post'}</span>
+        </button>
+        <a className={`dock-item d-library${on('saved') ? ' on' : ''}`} href={href.saved()}>
+          <Bookmark size={21} />
+          <span>Library</span>
+        </a>
+      </nav>
+      {searchOpen && <SearchSheet initial={route.name === 'feed' ? route.q ?? '' : ''} />}
     </>
+  );
+}
+
+/** The openchan mark: an open frame with a post slipping out of its corner. */
+export function Mark({ size = 22 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M26 8H22A14 14 0 0 0 8 22V42A14 14 0 0 0 22 56H42A14 14 0 0 0 56 42V38" fill="none" stroke="currentColor" strokeWidth="8" strokeLinecap="round" />
+      <rect x="36" y="8" width="20" height="20" rx="5.5" fill="currentColor" />
+    </svg>
+  );
+}
+
+/** Phone search: a bottom sheet whose input sits mid-screen, above the keyboard. */
+function SearchSheet({ initial }: { initial: string }) {
+  const [q, setQ] = useState(initial);
+  const recent = useStore(recentStore);
+  const close = () => searchSheetStore.set(false);
+  const go = (s?: string) => {
+    if (s) rememberSearch(s);
+    close();
+    location.href = href.feed(s?.trim() || undefined);
+  };
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && close();
+    addEventListener('keydown', k);
+    return () => removeEventListener('keydown', k);
+  }, []);
+  return (
+    <div className="sheet-bg" onClick={(e) => e.target === e.currentTarget && close()}>
+      <div className="sheet search-sheet" role="dialog" aria-label="Search">
+        <form
+          className="sheet-search"
+          onSubmit={(e) => {
+            e.preventDefault();
+            go(q);
+          }}
+        >
+          <Search size={18} />
+          <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search images" enterKeyHint="search" />
+          {q && (
+            <button type="button" className="icon ghost" onClick={() => setQ('')} aria-label="Clear">
+              <X size={16} />
+            </button>
+          )}
+        </form>
+        {recent.length > 0 && (
+          <>
+            <p className="sheet-label">
+              Recent
+              <button className="linkish" onClick={() => recentStore.set([])}>
+                Clear
+              </button>
+            </p>
+            <div className="chips wrap">
+              {recent.map((r) => (
+                <button key={r} className="chip" onClick={() => go(r)}>
+                  {r}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        <p className="sheet-label">Topics</p>
+        <div className="chips wrap">
+          {TOPICS.map((t) => (
+            <button key={t} className="chip" onClick={() => go(t)}>
+              {t}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -54,68 +208,97 @@ export function TopBar({ route }: { route: Route }) {
 function AccountMenu() {
   const user = useStore(userStore);
   const mature = useStore(matureStore);
+  const hand = useStore(handStore);
+  const mobile = useMobile();
   const [open, setOpen] = useState(false);
   const [ask, setAsk] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && (setOpen(false), setAsk(false));
+    const close = (e: Event) => {
+      const n = e.target as Node;
+      if (ref.current?.contains(n) || popRef.current?.contains(n)) return;
+      setOpen(false);
+      setAsk(false);
+    };
     const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
-    addEventListener('mousedown', close);
+    addEventListener('pointerdown', close);
     addEventListener('keydown', esc);
     return () => {
-      removeEventListener('mousedown', close);
+      removeEventListener('pointerdown', close);
       removeEventListener('keydown', esc);
     };
   }, [open]);
+
+  const body = (
+    <div className={mobile ? 'sheet menu-sheet' : 'menu-pop'} role="menu" ref={popRef}>
+      {user ? (
+        <a className="menu-item head" href={href.account()}>
+          <strong>@{user.username}</strong>
+          <span className="dim">Account settings</span>
+        </a>
+      ) : (
+        <a className="menu-item head" href={href.account()}>
+          <strong>Sign in</strong>
+          <span className="dim">Optional — syncs your saved images</span>
+        </a>
+      )}
+      <div className="menu-sep" />
+      <div className="menu-item hand-row">
+        <span>Hand</span>
+        <div className="seg-mini" role="radiogroup" aria-label="Which hand do you hold your phone with">
+          {(['left', 'neutral', 'right'] as Hand[]).map((h) => (
+            <button key={h} role="radio" aria-checked={hand === h} className={hand === h ? 'on' : ''} onClick={() => handStore.set(h)}>
+              {h === 'left' ? 'Left' : h === 'right' ? 'Right' : 'Neutral'}
+            </button>
+          ))}
+        </div>
+      </div>
+      {ask ? (
+        <div className="menu-item confirm-row">
+          <span>Show adult content? You must be 18+.</span>
+          <span className="row">
+            <button
+              className="chip on"
+              onClick={() => {
+                matureStore.set(true);
+                setAsk(false);
+              }}
+            >
+              I'm 18+
+            </button>
+            <button className="chip" onClick={() => setAsk(false)}>
+              Cancel
+            </button>
+          </span>
+        </div>
+      ) : (
+        <button className="menu-item switch-row" onClick={() => (mature ? matureStore.set(false) : setAsk(true))} role="menuitemcheckbox" aria-checked={mature}>
+          <span>Adult content</span>
+          <span className={`switch${mature ? ' on' : ''}`} />
+        </button>
+      )}
+      <div className="menu-sep" />
+      <a className="menu-item" href="/boards.html">Classic boards</a>
+      <a className="menu-item" href="/feed/">Studio (moodboards, crawler)</a>
+    </div>
+  );
+
   return (
     <div className="menu" ref={ref}>
-      <button className={`avatar${user ? ' in' : ''}`} onClick={() => setOpen(!open)} aria-label="Account menu" aria-expanded={open}>
+      <button className={`avatar${user ? ' in' : ''}`} onClick={() => setOpen(!open)} aria-label="Account and settings" aria-expanded={open}>
         {user ? user.username[0].toUpperCase() : <UserRound size={17} />}
       </button>
-      {open && (
-        <div className="menu-pop" role="menu">
-          {user ? (
-            <a className="menu-item head" href={href.account()}>
-              <strong>@{user.username}</strong>
-              <span className="dim">Account settings</span>
-            </a>
-          ) : (
-            <a className="menu-item head" href={href.account()}>
-              <strong>Sign in</strong>
-              <span className="dim">Optional — syncs your saved images</span>
-            </a>
-          )}
-          <div className="menu-sep" />
-          {ask ? (
-            <div className="menu-item confirm-row">
-              <span>Show adult content? You must be 18+.</span>
-              <span className="row">
-                <button
-                  className="chip on"
-                  onClick={() => {
-                    matureStore.set(true);
-                    setAsk(false);
-                  }}
-                >
-                  I'm 18+
-                </button>
-                <button className="chip" onClick={() => setAsk(false)}>
-                  Cancel
-                </button>
-              </span>
-            </div>
-          ) : (
-            <button className="menu-item switch-row" onClick={() => (mature ? matureStore.set(false) : setAsk(true))} role="menuitemcheckbox" aria-checked={mature}>
-              <span>Adult content</span>
-              <span className={`switch${mature ? ' on' : ''}`} />
-            </button>
-          )}
-          <div className="menu-sep" />
-          <a className="menu-item" href="/boards.html">Classic boards</a>
-          <a className="menu-item" href="/feed/">Studio (moodboards, crawler)</a>
-        </div>
-      )}
+      {open &&
+        (mobile
+          ? createPortal(
+              <div className="sheet-bg" onClick={(e) => e.target === e.currentTarget && setOpen(false)}>
+                {body}
+              </div>,
+              document.body,
+            )
+          : body)}
     </div>
   );
 }
@@ -173,12 +356,15 @@ export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : 1);
 /* ---------- pin tile ---------- */
 
 export function Tile({ pin, index, onOpen }: { pin: Pin; index: number; onOpen: () => void }) {
-  const saved = useStore(savedStore).some((p) => p.id === pin.id);
+  const saved = useStore(savedStore).some((p) => samePin(p, pin));
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   if (failed) return null;
   return (
-    <figure className="tile" style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))) }}>
+    <figure
+      className="tile"
+      style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
+    >
       <button className="hit" onClick={onOpen} aria-label={pin.title}>
         <img
           src={pin.thumb}
@@ -234,7 +420,7 @@ function Lightbox({
   onClose: () => void;
 }) {
   const pin = pins[index];
-  const saved = useStore(savedStore).some((p) => p.id === pin?.id);
+  const saved = useStore(savedStore).some((p) => !!pin && samePin(p, pin));
   const prev = () => index > 0 && onIndex(index - 1);
   const next = () => index < pins.length - 1 && onIndex(index + 1);
   useEffect(() => {
@@ -254,31 +440,75 @@ function Lightbox({
     // warm the neighbours
     [pins[index + 1], pins[index - 1]].forEach((p) => p && (new Image().src = p.full));
   }, [index, pins]);
-  const touch = useRef<number | null>(null);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+  const lastTap = useRef(0);
+  const [burst, setBurst] = useState(false);
+  const [drag, setDrag] = useState(0);
   if (!pin) return null;
   return (
     <div
       className="lb"
       onClick={(e) => e.target === e.currentTarget && onClose()}
-      onTouchStart={(e) => (touch.current = e.touches[0].clientX)}
-      onTouchEnd={(e) => {
-        if (touch.current === null) return;
-        const dx = e.changedTouches[0].clientX - touch.current;
-        if (dx > 50) prev();
-        if (dx < -50) next();
-        touch.current = null;
+      onTouchStart={(e) => (touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
+      onTouchMove={(e) => {
+        if (!touch.current) return;
+        const dy = e.touches[0].clientY - touch.current.y;
+        const dx = e.touches[0].clientX - touch.current.x;
+        if (dy > 0 && Math.abs(dy) > Math.abs(dx)) setDrag(dy);
       }}
+      onTouchEnd={(e) => {
+        if (!touch.current) return;
+        const dx = e.changedTouches[0].clientX - touch.current.x;
+        const dy = e.changedTouches[0].clientY - touch.current.y;
+        touch.current = null;
+        setDrag(0);
+        if (dy > 110 && Math.abs(dx) < 80) return onClose(); // swipe down closes
+        if (dx > 50 && Math.abs(dy) < 60) prev();
+        if (dx < -50 && Math.abs(dy) < 60) next();
+      }}
+      style={drag ? { background: `rgba(0,0,0,${Math.max(0.3, 0.94 - drag / 500)})` } : undefined}
     >
-      <img key={pin.id} className="lb-img" src={pin.full} alt={pin.title} onClick={onClose} />
+      <img
+        key={pin.id}
+        className="lb-img"
+        src={pin.full}
+        alt={pin.title}
+        style={drag ? { transform: `translateY(${drag}px) scale(${Math.max(0.85, 1 - drag / 1500)})` } : undefined}
+        onClick={() => {
+          // double-tap saves (phones); a single click/tap closes on desktop
+          const now = Date.now();
+          if (now - lastTap.current < 300) {
+            lastTap.current = 0;
+            if (!saved) toggleSaved(pin);
+            setBurst(true);
+            setTimeout(() => setBurst(false), 650);
+            return;
+          }
+          lastTap.current = now;
+          if (!matchMedia('(hover: none)').matches) onClose();
+        }}
+      />
+      {burst && (
+        <span className="lb-burst" aria-hidden>
+          <Heart size={84} fill="currentColor" />
+        </span>
+      )}
       <div className="lb-bar">
         <div className="lb-meta">
           <strong>{pin.title}</strong>
           <span>{pin.source}</span>
         </div>
         <div className="lb-actions">
-          <button className={`btn${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)}>
+          <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)}>
             <Bookmark size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save'}
           </button>
+          <CollectMenu pin={pin} />
+          <DownloadButton pin={pin} />
+          {!pin.thread && (
+            <button className="btn" onClick={() => (onClose(), openPost({ pins: [pin], subject: pin.title.slice(0, 100), message: pin.href ? `Source: ${pin.href}` : undefined }))}>
+              <Send size={15} /> Post
+            </button>
+          )}
           {pin.thread ? (
             <a className="btn" href={href.thread(pin.thread.board, pin.thread.id)} onClick={onClose}>
               <MessageSquare size={15} /> Thread
@@ -290,7 +520,7 @@ function Lightbox({
               </a>
             )
           )}
-          <button className="icon" onClick={onClose} aria-label="Close">
+          <button className="icon a-close" onClick={onClose} aria-label="Close">
             <X size={18} />
           </button>
         </div>
@@ -333,4 +563,69 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 
 export function Spinner() {
   return <div className="spin" aria-label="Loading" />;
+}
+
+/** "Collect" in the lightbox: add to / remove from any collection, or start one. */
+function CollectMenu({ pin }: { pin: Pin }) {
+  const collections = useStore(collectionsStore);
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState('');
+  const inAny = collections.some((c) => c.pins.some((p) => samePin(p, pin)));
+  return (
+    <div className="collect">
+      <button className={`btn${inAny ? ' on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open}>
+        <FolderPlus size={15} /> Collect
+      </button>
+      {open && (
+        <div className="collect-pop" onClick={(e) => e.stopPropagation()}>
+          {collections.map((c) => {
+            const has = c.pins.some((p) => samePin(p, pin));
+            return (
+              <button key={c.id} className="menu-item" onClick={() => toggleInCollection(c.id, pin)}>
+                <span>{c.name}</span>
+                {has ? <Check size={15} /> : <span className="dim">{c.pins.length}</span>}
+              </button>
+            );
+          })}
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!name.trim()) return;
+              createCollection(name, [pin]);
+              setName('');
+            }}
+          >
+            <input className="field" placeholder="New collection" value={name} onChange={(e) => setName(e.target.value)} maxLength={60} />
+            <button className="icon" aria-label="Create collection">
+              <Plus size={17} />
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DownloadButton({ pin }: { pin: Pin }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'error'>('idle');
+  return (
+    <button
+      className="btn"
+      title="Download original"
+      disabled={state === 'busy'}
+      onClick={async () => {
+        setState('busy');
+        try {
+          await downloadPin(pin);
+          setState('idle');
+        } catch {
+          setState('error');
+          setTimeout(() => setState('idle'), 2000);
+        }
+      }}
+    >
+      <Download size={15} /> {state === 'busy' ? 'Saving…' : state === 'error' ? 'Failed' : 'Download'}
+    </button>
+  );
 }

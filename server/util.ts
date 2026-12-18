@@ -1,3 +1,5 @@
+import { lookup } from 'node:dns/promises';
+import net from 'node:net';
 export const USER_AGENT =
   'OpenChan/1.0 (open visual research studio; local moodboard app)';
 
@@ -112,4 +114,63 @@ export function hostOf(url: string | undefined): string {
 
 export function keywordsOf(query: string, max = 4): string[] {
   return cleanTags(query.toLowerCase().split(/[^\p{L}\p{N}]+/u), max);
+}
+
+/* ------------------------------------------------------------------ */
+/* SSRF guard: only fetch public internet addresses                    */
+/* ------------------------------------------------------------------ */
+
+
+function v4Private(ip: string): boolean {
+  const [a, b] = ip.split('.').map(Number);
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && (b === 168 || b === 0)) ||
+    (a === 198 && (b === 18 || b === 19))
+  );
+}
+
+export function isPrivateAddress(ip: string): boolean {
+  if (net.isIPv4(ip)) return v4Private(ip);
+  const x = ip.toLowerCase();
+  const mapped = x.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return v4Private(mapped[1]);
+  return x === '::' || x === '::1' || /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || x.startsWith('64:ff9b:') || x.startsWith('ff');
+}
+
+/** Throws unless the URL is http(s), has no credentials and every resolved address is public. */
+export async function assertPublicUrl(raw: string): Promise<URL> {
+  const url = new URL(raw);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('blocked: scheme');
+  if (url.username || url.password) throw new Error('blocked: credentials');
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal') || host.endsWith('.local')) {
+    throw new Error('blocked: local host');
+  }
+  const addrs = net.isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  if (!addrs.length || addrs.some((a) => isPrivateAddress(a.address))) throw new Error('blocked: private address');
+  return url;
+}
+
+/** fetch() that validates the target and every redirect hop against private ranges. */
+export async function safeFetch(raw: string, init: RequestInit = {}, maxRedirects = 5): Promise<Response> {
+  let current = raw;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    await assertPublicUrl(current);
+    const res = await fetch(current, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      current = new URL(res.headers.get('location')!, current).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('too many redirects');
 }

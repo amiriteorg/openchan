@@ -15,6 +15,8 @@ cp -R "$HERE/overlay/." "$JSCHAN/"
 cp "$HERE/openchan-config.js" "$JSCHAN/openchan-config.js"
 cd "$JSCHAN"
 node openchan-config.js
+# favicons from overlay/gulp/res/icons/master.png (uses realfavicongenerator's API; keep old icons if offline)
+npx gulp generate-favicon >/dev/null 2>&1 || echo "favicon generation skipped"
 npx gulp >/dev/null
 # board settings are cached in redis; drop them so new settings apply now
 # shellcheck disable=SC1091

@@ -11,6 +11,7 @@
 //!     so no real address reaches the engine, and writes no access log.
 
 mod auth;
+mod boards;
 mod ident;
 mod scan;
 
@@ -47,6 +48,7 @@ struct App {
     client: HttpClient,
     started: Instant,
     auth: Arc<auth::Auth>,
+    jschan_admin: Option<boards::JschanAdmin>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -97,6 +99,7 @@ async fn main() {
             &["openchan.app", "ochan.app"],
         )
         .expect("accounts db"),
+        jschan_admin: boards::JschanAdmin::from_env(&env_or("JSCHAN_UPSTREAM", "127.0.0.1:7000")),
     });
 
     tracing::info!(%listen, upstream = %app.upstream, static_root = %app.static_root.display(),
@@ -204,6 +207,9 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript"));
         return finish(r, Cache::Private);
     }
+    if decoded == "/auth/boards" && req.method() == Method::POST {
+        return finish_web(create_board(&app, req).await, Cache::Private);
+    }
     if decoded.starts_with("/auth/") {
         let host = req
             .headers()
@@ -234,6 +240,17 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     if let Some(studio) = app.studio.clone() {
         if decoded == "/feed" {
             return redirect(&format!("/feed/{query}"));
+        }
+        // The studio API's state-changing calls (crawl, clear, retag…) are admin-only:
+        // the public app only ever reads /api/search and /api/img.
+        if decoded.starts_with("/api/")
+            && req.method() != Method::GET
+            && req.method() != Method::HEAD
+            && !app.auth.is_admin(req.headers())
+        {
+            let mut r = (StatusCode::FORBIDDEN, r#"{"error":"admin only"}"#).into_response();
+            r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            return finish(r, Cache::Private);
         }
         if decoded.starts_with("/feed/") || decoded.starts_with("/api/") {
             let cache = if decoded.starts_with("/feed/assets/") { Cache::Forever } else { Cache::Passthrough };
@@ -398,6 +415,54 @@ fn finish_web(r: Response, cache: Cache) -> Response {
         HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"),
     );
     r
+}
+
+/// POST /auth/boards {uri, name, description}: create a jschan board for a signed-in account.
+async fn create_board(app: &App, req: Request) -> Response {
+    use boards::err;
+    let origin_ok = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o == "https://openchan.app" || o == "https://ochan.app");
+    let json_ok = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.starts_with("application/json"));
+    if !origin_ok || !json_ok {
+        return err(StatusCode::FORBIDDEN, "Cross-site request refused.");
+    }
+    let Some((user_id, username)) = app.auth.whoami(req.headers()) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in to create a board.");
+    };
+    let Some(admin) = &app.jschan_admin else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "Board creation isn't enabled on this server.");
+    };
+    let is_admin = app.auth.is_admin_name(&username);
+    let quota: i64 = env_or("GATE_BOARDS_PER_USER", "3").parse().unwrap_or(3);
+    if !is_admin {
+        if app.auth.boards_owned(&user_id) >= quota {
+            return err(StatusCode::FORBIDDEN, &format!("Accounts can create up to {quota} boards."));
+        }
+        if !app.auth.allow(&format!("board:{user_id}"), 1, Duration::from_secs(3600)) {
+            return err(StatusCode::TOO_MANY_REQUESTS, "One new board per hour. Try again later.");
+        }
+    }
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 8 * 1024).await else {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.");
+    };
+    let Ok(nb) = serde_json::from_slice::<boards::NewBoard>(&bytes) else {
+        return err(StatusCode::BAD_REQUEST, "Bad request.");
+    };
+    match admin.create(&app.client, &nb).await {
+        Ok(uri) => {
+            app.auth.record_board(&uri, &user_id);
+            tracing::info!(board = %uri, "board created");
+            boards::json_response(StatusCode::OK, serde_json::json!({ "uri": uri }))
+        }
+        Err((status, msg)) => err(status, &msg),
+    }
 }
 
 async fn error_page(app: &App, status: StatusCode) -> Response {

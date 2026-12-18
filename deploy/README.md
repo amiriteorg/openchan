@@ -27,6 +27,39 @@ through jschan's `/forms/` endpoint), and Saved (on-device). jschan's own pages 
 "classic" view for reports, moderation and admin, restyled by the overlay in `jschan/overlay/`
 (theme `openchan`, navbar/footer/home templates) — apply with `jschan/apply-overlay.sh`.
 
+## Sources, quality and speed
+
+- **26 live sources** behind `/api/search`, including open protocols: Bluesky (AT Protocol), Mastodon
+  tag timelines (mastodon.social, mastodon.online, mas.to), Pixelfed, Lemmy (via lemmy.ml), Misskey.io,
+  Are.na design channels, Wellcome Collection, Poly Haven, plus the museum/stock/media sources and
+  OpenChan's own boards. Fediverse images live on any instance, so they go through `/api/img?any=1`.
+- **Deadline:** search answers after `SEARCH_DEADLINE_MS` (2.5 s); slower sources keep running and land
+  in the index (partial responses are cached for 45 s only). Pages are capped at 240 images.
+- **Prewarm:** the 21 topic chips are refreshed in the background every ~25 min (35 min cache).
+- **Quality probe** (`server/quality.ts`): every indexed image is downloaded once (≤30 MB) to measure
+  real pixels, sharpness (Laplacian variance), compression (bits/pixel), colourfulness, graphic-vs-photo,
+  alpha, dominant colour and a 64-bit dHash → score 0–100, tier, and tags (`4k`, `sharp`, `blurry`,
+  `graphic`, `panorama`, colour names…). Near-duplicates (Hamming ≤ 4) are hidden behind the better copy.
+  `/api/index/search?minQuality=60&sort=quality&tier=excellent`, status at `/api/index/quality`.
+- **SSRF guard:** every server-side fetch of a user- or source-supplied URL (`safeFetch`) resolves DNS,
+  refuses private/loopback/link-local/metadata ranges and re-checks each redirect hop.
+- **Admin-only studio API:** non-GET `/api/*` (crawl, clear, retag) needs a signed-in account listed in
+  `GATE_ADMIN_USERS` (comma-separated, in `gate.env`).
+
+- **Deduplication** (`src/lib/dedupe.ts`, tested by `npm run test:dedupe`): one canonical key per
+  picture — size variants, proxy/media-proxy wrappers, federated copies and tracking params fold
+  together. Used when merging sources, across result pages, on index insert (duplicates collapse on
+  load) and in the client feed/Saved/collections. The image cache is content-addressed: variants are
+  stored once per SHA-256 of the source bytes; URLs are aliases.
+
+## Boards from the app
+
+Signed-in accounts create boards from **Boards → New board** or the post sheet's **Post to ▾ → Create a
+board**. The gate validates the address (1–16 a–z0–9, reserved names refused), applies
+`GATE_BOARDS_PER_USER` (default 3; admins unlimited) and one board per hour, then creates it in jschan
+with the site admin session (`JSCHAN_ADMIN_USER` / `JSCHAN_ADMIN_PASSWORD` in `gate.env`, server-side
+only). Ownership is stored in `accounts.sqlite` (`boards` table).
+
 ## Accounts (optional, anonymous)
 
 No email, phone or IP; posting is never linked to an account — it only syncs Saved. Sign up with a

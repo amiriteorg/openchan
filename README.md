@@ -1,239 +1,86 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mark-dark.svg">
+    <img src="assets/mark-light.svg" width="72" height="72" alt="openchan">
+  </picture>
+</p>
 
-# OpenChan
+<h1 align="center">openchan</h1>
 
-> **Production (since 2026-12-18): one app on jschan + a Rust gate.** https://openchan.app / https://ochan.app
-> serve [`web/`](web/) — a lean Feed · Boards · Saved app (open-web image search merged with images
-> posted to the boards, catalog/thread views with inline posting) — in front of
-> [jschan](https://gitgud.io/fatchan/jschan) 1.7.3, all behind **openchan-gate** ([`gate/`](gate/), Rust/axum):
-> static serving, upload hash gate, pseudonymous IPs, no access log. jschan's classic pages are restyled
-> to match ([`deploy/jschan/overlay/`](deploy/jschan/overlay/)). Runbook: [`deploy/README.md`](deploy/README.md).
->
-> The studio documented below still powers `/api/search` + `/api/img` and lives on at `/feed/`
-> (moodboard editors, crawler), but it is no longer the main UI.
+<p align="center">
+  Images from everywhere, and anonymous boards to talk about them.<br>
+  <a href="https://openchan.app">openchan.app</a>
+</p>
 
+<br>
 
-**The visual internet, sorted — then indexed.** A visual research studio: federated search across a dozen open image archives and feeds (plus five more when you add keys), a polite local crawler that indexes all of it, an indiscriminate web crawler that walks any site (including adult sites) for images, automatic colour + mood tagging that runs in your browser, and three ways to arrange what you find — moodboard canvas, storyboard, and imageboard. Light, image-first interface inspired by Cosmos and Pinterest.
+openchan puts two things side by side. One is a feed that gathers images from open archives, museums, design collections and the fediverse. The other is an imageboard where anyone can start a thread without an account. You find something, keep it, sort it into a collection, and bring it to a board when you want to talk about it.
 
-Built with React 19, TypeScript, Tailwind CSS 4 and Vite. No accounts, no tracking, no AI service — just public APIs, a little crawling, local analysis and a canvas.
+It is built to stay out of the way: one search box, three tabs, nothing to sign up for.
 
----
+## What it does
 
-## What's inside
+**Feed.** One search across 26 sources: museums and archives, Are.na channels, Bluesky, Mastodon, Pixelfed, Lemmy, Misskey, stock and media libraries, and the boards themselves. Results are merged, de-duplicated across sources and pages, and filterable by resolution and shape.
 
-### Discover — the raw open web, sorted
-- **One search, twelve live sources.** Openverse, Wikimedia Commons, Europeana, Wallhaven, Flickr Live, Cleveland Museum of Art (CC0), The Met, NASA, Open Library book covers, TVMaze (TV posters), Deezer (album covers) and Apple Podcasts cover art are queried in parallel and interleaved so every source gets airtime. Five more sources unlock with API keys (see below).
-- **30 mood packs in six categories** — Design, Dark, Fun, Crime, Raw & real, and Nature. Each pack is a live search, not a static gallery: Concrete & glass, Swiss pulse, Bauhaus geometry, Type specimens, Floating world, After hours, Gothic, Occult, Abandoned, Midnight horror, Acid graphics, Pop!, Arcade, Big top, Kitsch, Film noir, True crime, Heist, Detective, Wanted, Street, Raw & real, Protest, Roadside, Vernacular, Botanical plates, Deep field, Deep sea, Fungi, Anatomy.
-- **Two search modes (18+ gate).** SFW by default. An explicit age-checked **18+ unfiltered** switch in the sidebar unlocks mature-rated results from the sources that officially expose a content rating — see “NSFW & safety” below.
-- **Transparent provenance.** Every card and the detail lightbox show source, creator, licence (with link), dimensions, original page link, and a credit line. Mature items carry an `18+` badge. Indexed items are marked when served from the local index.
-- **Live, on-device tagging.** As each thumbnail loads, a small palette engine (deterministic k-means over a 40×40 sample) extracts dominant colours, a colour family, hue, lightness, saturation and contrast. From that it derives tags like `pastel`, `moody`, `airy`, `vibrant`, `electric`, `monochrome`, `noir`, `muted`, `high contrast`, `warm`, `cool`, `earthy`; saved images also gain structural/quality tags (`tall`, `wide`, `square`, dominant colour, `high-res`, `low-res`).
-- **Filter and sort like a colourist.** Filter by source, shape (landscape / portrait / square), colour family (nine swatches) and minimum size (long edge ≥ 800 / 1200 / 1920 / 2560 px); sort by relevance, largest first, colour sweep, light→dark, or “Surprise me”. The active-filter counter and one-click clear sit next to a **Fit: Crop / Whole** toggle that switches every grid card between edge-to-edge cropping and showing the whole image.
-- **Detail lightbox.** Keyboard-browsable (← → Esc), large image, palette swatches (click to copy hex), auto tags, source tags, add-your-own tags, add to board, save to vault, copy image URL, open source — plus a resolution badge (Web / HD / Full HD / 2K+ / 4K with megapixels) when dimensions are known.
-- **Load more** pulls the next page from sources that support pagination. Search responses are cached server-side (10 min) and client-side (10 min), keyed by SFW/18+ mode.
-- **Graceful degradation.** If a source is rate-limited or busy, the rest still deliver; the UI says which ones sat out, and local-index hits fill the gaps.
-- **Image fit & hover polish.** Tall/wide aspect ratios are preserved in the masonry (0.5–2.4 clamp) so 9:16 pins and panoramas are not chopped; card hover metadata sits on a dark scrim in white text for readable contrast. Grid cards default to Crop, and the Whole toggle remembers your choice in workspace settings.
+**Boards.** Anonymous threads with images, powered by [jschan](https://gitgud.io/fatchan/jschan). Signed-in users can open new boards. Moderation happens in the open: removals are logged publicly.
 
-### The Index — a polite crawler you control
-- **Local, persistent index** of normalized image metadata in `data/index.json` (no re-hosting, just titles, tags, links, dimensions, palettes where the source provides them). Browse it at **Index** in the sidebar.
-- **Every search feeds the index automatically** — page one of every live search is indexed in the background, so repeated or similar searches get faster and survive source outages (index hits are merged with live results and counted as “from local index”).
-- **Crawl plan.** Pick any of the **30 channels** grouped by category (or select all/none per category), add your own custom queries, choose 1–5 pages per query, and optionally include mature-rated sources (only when 18+ mode is on). The console shows total jobs, live progress, found / new / skipped counts, the current job, and a timestamped crawl log.
-- **How the channel crawler works.** One job = one query × one page through every enabled source via its public API, round-robin merged, deduplicated by id/URL, then a ~0.65s pause before the next job. Responses are cached, cooldowns are respected, and every job is abortable. Progress is saved after every job and flushed on exit.
-- **Indiscriminate web crawler.** A second crawler on the Index page walks *any* http(s) site you point it at — chanboards, porn forums, adult galleries, boorus, design feeds, photo archives, imageboards, blogs, or a direct image URL. It extracts images from `img` (including `srcset`, lazy-load `data-*` attributes on any element), `<source>`, `<video poster>`, `og:image` / Twitter / `itemprop` meta, JSON-LD `image` fields, CSS backgrounds and `<style>`, links to image files, forum attachment URLs and inline JSON URLs. It follows **threads, gallery detail pages and pagination priority-first** (pagination stays at the same depth so threads/galleries can be paged through fully), round-robins across seed sites so every seed gets a fair share, respects `robots.txt` (Allow/Disallow, `Crawl-delay`) by default, and is bounded by 48 seeds, max pages (1–2000), max depth (0–6 hops), max images (up to 10000), and a same-site toggle.
-- **Smart crawling tags.** Each crawled image gets normalized tags built from its site and content type (chanboard / imageboard / booru / forum / gallery / adult site), filename, alt text, page title and URL path — skipping hashes, timestamps, dimensions and boilerplate — so the index tag cloud and search are useful out of the box. Generic `File: 1234.jpg` alts and timestamp filenames fall back to the page title or host, and declared images smaller than 64 px are skipped.
-- **Twelve combinable seed packs.** *Wide & deep net* (everything mixed, 24 seeds, depth 3), *Chanboards & imageboards* (4chan, 4channel, 8kun, 8chan, lainchan, endchan, 2ch, wizchan, 7chan), *Booru galleries* (Safebooru, Danbooru, Gelbooru, e621, yande.re, Konachan, Derpibooru, Sankaku), *Adult tube sites · 18+*, *Porn forums · 18+* (ViperGirls, PlanetSuzy, PHUN, AdultDVDTalk, Xossip, TitsInTops, F95zone, FreeOnes), *Porn galleries & 18+ chans* (ImageFap, Motherless, Sex.com, PornPics, CoedCherry, Erome, Fapello, rule34/e621/xbooru/realbooru/tbib boorus and 4chan `/s/` `/h/` `/e/`), *Design & inspiration* (Cosmos, Savee, Are.na, Designspiration, Behance, DeviantArt, ArtStation, Pinterest, Tumblr), *Reddit & social feeds*, *Photos & stock*, *Museums & archives*, *News & photo desks*, and *Film & music*. Tap one or several packs to merge their seeds and raise the recommended crawl plan; every seed line stays editable.
-- **Arbitrary-host images.** Web-crawl images are relayed through `/api/img` with `any=1` (plus `ref=<page>` as the Referer), allowing any http(s) host while keeping the same-origin canvas-safe cache.
-- **18+ auto-tagging.** Seeds, pages, image paths, filenames and alt text are checked against an adult-host/TLD/keyword list (`src/lib/webCrawl.ts`) — including adult forums, galleries, boorus and 4chan’s adult boards — so each adult seed’s results are flagged mature automatically while SFW seeds in the same crawl stay SFW; a "tag every image 18+" toggle forces it for the whole run. Mature entries stay hidden in search, index browse and web crawl until 18+ mode is on.
-- **Stats & browse.** Images indexed, channels crawled, source distribution bars (click to filter), queries in memory, mature item count, disk size, top tags. The browse panel searches titles, tags, creators and crawl queries; filters by source, tag, shape and minimum size; sorts by relevance, newest or largest; offers the same Crop/Whole fit toggle; shows 48 at a time with “Show more”, and opens straight into the lightbox / boards. Clear the index any time (when idle).
-- **Optional keys panel** shows which environment variables are configured.
+**Library.** Saved images and named collections. A collection shows its colour palette, exports as a single moodboard image, and can be posted to a board as a thread.
 
-### NSFW & safety — what “raw & uncensored” means here
-OpenChan is **SFW by default**. The 18+ switch asks the sources that officially expose a rating to include mature results and reveals mature items found by the web crawler; everything else is unchanged:
-- **Openverse** — `mature=true` (adult CC-licensed web images from its index);
-- **Wallhaven** — purity `111` (SFW + sketchy + NSFW), only when `WALLHAVEN_API_KEY` is configured;
-- **GIPHY** — rating `r` instead of `pg-13`, when `GIPHY_API_KEY` is configured;
-- **TMDB** — adult titles included, when `TMDB_API_KEY` is configured;
-- **Web crawl** — seeds from adult hosts or adult-looking URLs/files are auto-tagged 18+ and surfaced once 18+ mode is on.
+**On a phone.** Everything you reach for sits at the bottom of the screen. A left / neutral / right setting moves posting, search and the image actions under your thumb.
 
-Everything else (Wikimedia, Europeana, museums, NASA, Open Library, TVMaze, Deezer, Podcasts, Pexels, Unsplash, Pixabay, Flickr feed) stays as the source serves it. The channel crawler never bypasses source filters or licence terms, and the web crawler respects `robots.txt` by default and never logs in or bypasses paywalls. Mature items are flagged and badged; the index never returns mature entries unless 18+ mode is on; turning the switch off restores SFW-only immediately. “Raw” here means straight from the open archive — unshaped by a recommendation feed, always credited and linked — plus whatever you deliberately crawl.
+**Accounts are optional.** A username and a passkey, or a password, and nothing else. An account only syncs your saved images and collections. It is never attached to what you post.
 
-### Moodboard canvas — freeform thinking
-- Infinite pan/zoom canvas with dot, grid, blueprint, paper, graph and sand backgrounds.
-- **Tools:** Select (V, with shift-drag marquee, multi-select, alignment guides & snapping), Hand/pan (H, Space+drag, middle-mouse, trackpad scroll, ⌘/Ctrl+scroll or pinch to zoom), Sticky note (N), Text (T), Colour swatch (S), Section frame (F), Connector arrows (C), Add from vault, Upload.
-- **Elements:** images (cover/contain, corner radius, captions, rotation), sticky notes in eight papers with handwriting type, display text in serif/sans/mono with size, weight, alignment and colour, palette swatches (row/stack/grid, hex labels), labelled section frames, and curved arrow/line/dashed connectors with editable labels and colours.
-- **Editing:** drag to move with snap-to-edge guides, eight-handle resize (images keep aspect unless Shift), double-click inline edit for notes and text, inline add-tag, duplicate, copy/paste, arrow-key nudge, layer ordering (`[` `]` + inspector), 60-step undo/redo, **Tidy into a grid**, align/distribute, and “Place swatches on canvas” from any image or selection.
-- **Inputs:** drop image files anywhere on the canvas, paste images or text from the clipboard, or pick from your vault. Large uploads are downscaled automatically and stored in IndexedDB.
-- **Export PNG** renders the whole board — background pattern, frames, images, captions, notes, text, swatches and connectors — to a crisp PNG (up to ~4096 px) with no server round-trip.
+## How it is put together
 
-### Storyboard — sequence and pitch
-- Numbered shot cards in a responsive two-column strip: 16:9, 2.39:1, 3:2, 4:3, 1:1 or 9:16 frames.
-- Per-shot fields: title, action/description, camera/movement, duration (seconds). Swap a frame, duplicate, delete, move earlier/later, or drag the grip to reorder. Add frames from your vault or upload them; a lone empty opening shot is automatically filled by the first image.
-- **Present mode:** full-screen cinema player with letterboxed frame, shot counter, title/action/camera meta, auto-advance based on each shot’s duration, progress bar and keyboard control (← → Space Esc).
-- **Export sheet:** a print-style PNG with the board title, logline, frame count, runtime and every shot’s frame, number, title, action, camera note and duration.
+```
+browser
+  └─ Cloudflare Worker        TLS, edge cache, reduces the client IP to keyed hashes
+      └─ Cloudflare Tunnel    no open ports on the server
+          └─ Anubis           proof-of-work check, only in front of sign-up and sign-in
+              └─ openchan-gate (Rust)
+                   ├─ /          the web app            web/
+                   ├─ /api/      search and image proxy  server/
+                   ├─ /auth/     accounts                gate/src/auth.rs
+                   └─ everything else → jschan, with MongoDB and Redis
+```
 
-### Imageboard — the reference wall
-- Tagged grid wall with 2–5 columns, manual drag-reorder, and view sorting by recently saved, title, colour sweep or source.
-- One-click filtering by any tag derived from the board’s images (source tags + auto mood tags + your custom tags).
-- Per-card inspect, remove, palette strip; add images from the vault or upload; **Export sheet** produces an editorial contact-sheet PNG with titles, credits, palettes and top tags.
+The gate is a small Rust service that sits where nginx would. It serves the app and jschan's pre-rendered pages from disk. Every upload is checked against a hash blocklist before jschan sees it. It also hands jschan a pseudonym instead of an address, and it keeps no access log.
 
-### Vault — saved & tagged
-- Every image you bookmark or place on a board lands here with its palette, automatic tags and your custom tags.
-- Search, tag-chip filtering (with counts), sort by newest / oldest / title / colour, upload your own, open in the lightbox, add to board, remove. Removing an image also removes it from boards (noted in the toast).
+## Privacy
 
-### Local-first & private
-- Boards, vault metadata, custom tags, recent searches and preferences (including the 18+ flag) live in `localStorage`; uploaded image bytes live in IndexedDB; the index lives in `data/index.json`. Nothing is sent anywhere except search/crawl queries and image proxy requests to the local server.
-- Remote images are relayed through a same-origin `/api/img` proxy: a host allowlist for normal search sources, and `any=1` + `ref` (Referer) for arbitrary hosts discovered by the web crawler — so the browser can draw them to canvas for palette extraction and PNG export without tainting, and upstream hosts never see the user’s IP or cookies.
+- A visitor's IP address goes no further than the edge. Everything behind it sees a keyed hash.
+- No email, no phone number, no analytics, no third-party requests from the app.
+- Posts store only a hash of that pseudonym, and accounts store only a username, a password hash (Argon2id) or passkey, and your saved lists.
+- Server-side fetches of outside images refuse private and internal addresses.
 
----
+## Running it
 
-## Sources
+You need Node 22, and Rust if you want the gate.
 
-| Source | What it adds | Mature-capable | Notes |
-| --- | --- | --- | --- |
-| **Openverse** | CC photos, art, media from the open web | Yes (18+ mode) | Anonymous search quota is small (10/day); OAuth env vars raise it. |
-| **Wikimedia Commons** | Photos, archival scans, diagrams | — | CirrusSearch occasionally answers “too busy”; retried once, then reported. |
-| **Europeana** | Open-licence European museum & archive images | — | Uses the shared `api2demo` key by default (set `EUROPEANA_API_KEY` for your own); previews are 400 px. |
-| **Wallhaven** | Digital art, illustration, wallpapers | Yes (needs `WALLHAVEN_API_KEY` for purity 111) | SFW by default. |
-| **Flickr Live** | Fresh public uploads from the Flickr feed | — | Latest uploads per tag, no pagination. |
-| **Cleveland Museum of Art** | CC0 artworks, prints, objects | — | Open Access API. |
-| **The Met** | Open-access art and artifacts | — | Search + object lookups; rare temporary 403s are skipped. |
-| **NASA** | Space, Earth science, mission imagery | — | Public domain. |
-| **Open Library** | Vintage & modern book covers | — | Cover art requires checking the original source. |
-| **TVMaze** | TV series posters & key art | — | Great for crime, drama and cult-TV searches. |
-| **Deezer** | Album covers / record sleeves | — | 1000 px artwork. |
-| **Podcast Art (Apple)** | Podcast cover art | — | 600 px artwork. |
-| **Pexels** *(optional)* | Stock photography | — | Enable with `PEXELS_API_KEY`. |
-| **Unsplash** *(optional)* | Community photography | — | Enable with `UNSPLASH_ACCESS_KEY`. |
-| **Pixabay** *(optional)* | Free photos & illustrations | — | Enable with `PIXABAY_API_KEY`. |
-| **GIPHY** *(optional)* | GIFs & stickers | Yes (rating `r`) | Enable with `GIPHY_API_KEY`. |
-| **TMDB** *(optional)* | Movie posters & backdrops | Yes (adult titles) | Enable with `TMDB_API_KEY`. |
-
-Optional env keys: `OPENVERSE_CLIENT_ID` + `OPENVERSE_CLIENT_SECRET`, `WALLHAVEN_API_KEY`, `EUROPEANA_API_KEY`, `PEXELS_API_KEY`, `UNSPLASH_ACCESS_KEY`, `PIXABAY_API_KEY`, `GIPHY_API_KEY`, `TMDB_API_KEY`. The Index page and the Sources dialog show which are configured.
-
----
-
-## Run it
-
-```bash
+```sh
 npm install
-npm run dev        # http://localhost:5173
+npm run dev:web        # the app on :5174, using openchan.app as its backend
 ```
 
-`npm run dev` runs a single Vite process; the federated search API, image proxy, local index and crawler are a Vite middleware plugin (`server/api.ts`), so there is no second server to start.
+To point the app at your own gate, set `OPENCHAN_ORIGIN=http://localhost:4173`.
 
-```bash
-npm run build      # tsc --noEmit && vite build
-npm run preview    # serves dist + API on http://localhost:4173
-npm start          # build, then preview
-npm run typecheck
+The full stack — jschan, MongoDB, Redis, Anubis and the gate — installs without root on a Debian machine with the scripts in [`deploy/jschan`](deploy/jschan). [`deploy/README.md`](deploy/README.md) walks through it, and [`deploy/netcup.md`](deploy/netcup.md) covers a systemd host.
+
+```sh
+npm run test:dedupe            # image identity rules
+(cd gate && cargo test)        # gate: accounts, scanning, routing
 ```
 
-The index is stored in `data/index.json` (gitignored). Delete that file or use **Clear index** to start fresh. Search results, tags, boards and uploads are otherwise kept in your browser profile.
+## Layout
 
----
+| Path | What lives there |
+|---|---|
+| `web/` | the app: feed, boards, library, accounts |
+| `gate/` | the Rust front door |
+| `server/` | search across sources, image proxy, quality checks, index |
+| `deploy/` | install and start scripts, jschan theme, edge worker, Anubis policy |
+| `src/` | shared code, plus the original [studio](docs/studio.md) still served at `/feed/` |
 
-## Project map
+## License
 
-```
-server/
-  api.ts        Vite plugin + routes: /api/search, /api/index/*, /api/web/*, /api/img, /api/sources, /api/health
-  sources.ts    17 source adapters (12 live + 5 keyed), retry/cooldown, interleaving, maturity flags
-  indexStore.ts Persistent local index (data/index.json), scoring search, stats, auto-prune
-  crawler.ts    Polite job queue over channels/queries, live progress + log, stop/clear hooks
-  webCrawler.ts Indiscriminate BFS site crawler: robots.txt, image/link extraction, adult auto-tagging
-  proxy.ts      Image relay (allowlist + any-host mode with Referer) with in-memory LRU cache
-  util.ts       HTML cleaning, tag normalization, fetch helpers
-src/
-  App.tsx       Hash router: Discover, Boards, Vault, Index, and the three board editors
-  pages/
-    Discover.tsx        Hero, live mosaic, 30 mood packs with category tabs, search, filters, feed
-    IndexPage.tsx       Channel + web crawl consoles, stats, source distribution, logs, index browse
-    BoardsPage.tsx      Board gallery with live previews + starter board builder
-    Library.tsx         Vault grid, tag filters, uploads
-    MoodboardEditor.tsx Infinite canvas: tools, gestures, inspector, connectors, shortcuts
-    StoryboardEditor.tsx Shot cards, drag reorder, present mode, sheet export
-    ImageboardEditor.tsx Tag-filtered, sortable reference wall
-  components/   Shell/sidebar, Rating (18+ gate), WebCrawlPanel, Lightbox, SaveDialog, ImagePicker, ImageTile, Masonry, Toasts, primitives
-  lib/
-    channels.ts   Categories + 30 crawl/index channels shared by server and UI
-    webCrawl.ts   Adult-host/keyword detection + web crawler presets shared by server and UI
-    store.tsx     Workspace state, persistence, undo/redo history, vault & boards API
-    colors.ts     Palette engine, colour families, analysis store, mood tags
-    export.ts     Canvas 2D renderers for moodboard, storyboard sheet, imageboard sheet
-    boards.ts     Board/item factories, background presets, connector geometry, labels
-    tags.ts       Mood packs, quick tags, shortcuts list
-    api.ts        Client fetch + caches (search, index + web crawl status/start/stop/clear/browse, sources)
-    image.ts      Same-origin image URLs, upload processing/downscaling
-    uploads.ts    IndexedDB storage for uploaded images
-    sources.ts    Client-side source labels, tints, blurbs
-    router.ts     Hash routing helpers
-    ui.tsx / ui-context.tsx   Toasts, overlays, lightbox/save-dialog wiring
-```
-
-### Data model (short version)
-
-- `WorkspaceState` → `boards: Board[]`, `images: Record<id, SavedImage>`, `recentSearches`, `settings` (`matureEnabled`, …).
-- `Board` is one shape for all three kinds: `items` + `connectors` + `bg` + `viewport` (moodboard), `shots` + `aspect` (storyboard), `imageIds` + `columns` (imageboard).
-- `WebImage` is the normalized search result (`id`, `source`, `title`, `creator`, `license`, `pageUrl`, `thumbUrl`, `fullUrl`, `tags`, optional `palette`, `mature`, `indexed`). `SavedImage` extends it with `savedAt`, `customTags`, `autoTags`, `uploaded`.
-- `IndexedImage` adds `indexedAt`, `queries[]`, `mature`. Stored as `{ version, savedAt, items[], queries[], crawledChannels[] }` in `data/index.json`.
-- Item kinds on the canvas: `image`, `note`, `text`, `swatch`, `frame`.
-
----
-
-## Keyboard shortcuts (moodboard)
-
-| Keys | Action |
-| --- | --- |
-| `V` / `H` | Select / Hand |
-| `N` / `T` / `S` / `F` / `C` | Sticky note / Text / Swatch / Section frame / Connector |
-| Space + drag, scroll, middle-mouse | Pan |
-| ⌘/Ctrl + scroll or pinch | Zoom to pointer |
-| ⇧ + drag | Marquee select |
-| Double-click note or text | Edit inline |
-| ⌘/Ctrl + Z, ⇧⌘/Ctrl + Z | Undo / redo |
-| ⌘/Ctrl + D, C, V | Duplicate, copy, paste |
-| ⌫ / Delete | Delete selection |
-| Arrows (⇧ for 10px) | Nudge |
-| `[` / `]` | Send backward / bring forward |
-| ⌘/Ctrl + 0, +, − | Fit board, zoom in, zoom out |
-| `?` | Shortcut cheatsheet |
-
-Discover: `/` focuses search. Lightbox: `←` `→` browse, `Esc` closes. Present mode: `←` `→` navigate, `Space` play/pause, `Esc` exit.
-
----
-
-## Android app (Capacitor)
-
-OpenChan ships as a native Android shell (Capacitor 9) that bundles this exact UI in a full-screen WebView, so the phone app looks and feels identical to the Cosmos-style web app. It talks to your OpenChan server for search, crawling and the image cache (the server can run on your computer or a host).
-
-```bash
-npm run android:sync     # build web assets + copy them into android/
-npm run android:apk      # assemble android/app/build/outputs/apk/debug/app-debug.apk
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-```
-
-Requirements: JDK 21 (Capacitor 9 / AGP 9.4 compile with Java 21 — e.g. `export JAVA_HOME=/opt/homebrew/opt/openjdk@21`), Android SDK platform 37 + build-tools, and Gradle available via the wrapper (`android/gradlew`). The wrapper is pinned to Gradle 9.8.1 and uses the SDK path from `android/local.properties` (`sdk.dir=...`).
-
-**Server connection.** The bundled UI defaults to `http://10.0.2.2:5173` (the host machine from an Android emulator). On a real phone, open the status dot → *Sources* → *Server connection*, enter your computer's LAN address (e.g. `http://192.168.1.20:5173`) or hosted domain, test it and save — or start the app with `?api=http://your-host:5173`. `androidScheme` is `http` and cleartext traffic is enabled so plain HTTP LAN servers work without mixed-content blocks. The web app and native app share the same workspace storage key, and server-side crawls/search results appear instantly in the app via the API.
-
----
-
-## Deployment (Cloudflare Tunnel)
-
-openchan runs behind a Cloudflare Worker (`deploy/cloudflare-worker/`) that owns the custom domains and reaches the origin through a Cloudflare Tunnel (Workers VPC binding), so the origin has no public inbound ports. On the origin: Anubis (:4173) → openchan-gate (:4180, Rust) → the web app, the Node search/image API (:4174) and jschan (:7000) with MongoDB and Redis. `deploy/jschan/install-userland.sh`, `setup.sh` and `start.sh` bring it up without root; `deploy/netcup.md` covers a systemd host. See [`deploy/README.md`](deploy/README.md) for the architecture, privacy model, paths and update commands.
-
----
-
-## Notes & limits
-
-- **Source reality.** These are public APIs with varying rate limits and uptime. Openverse’s anonymous search quota is small (10/day — cached, and index hits cover gaps); Europeana’s demo key is shared; Wikimedia’s search backend occasionally returns “too busy”; The Met now and then 403s single object lookups. The server retries once, cools down on 429s, caches results for 10 minutes, and reports which sources sat out on each search and in the crawl log. Optional keyed sources stay hidden until their env vars are set.
-- **The index is metadata, not a mirror.** It stores titles, tags, creators, licences, links, dimensions and palettes from the sources. Images are always loaded from (or proxied from) their origin, credited and linked. The channel crawler talks to the public APIs listed above; the web crawler fetches only the http(s) pages and image URLs you give it or that it follows from those seeds, and always respects `robots.txt` unless you turn that off.
-- **Web crawl limits & speed.** Up to 96 seeds and 8 parallel crawl lanes (default 4) across hosts, with a polite 120 ms gap per host or the site’s `Crawl-delay`. Round-robin scheduling across seed sites, up to 5,000 pages, depth 8, 20,000 images per run; HTML capped at 5 MB per page, 15 s request timeout, tiny images (<64 px) and chrome/SVG icons skipped, up to 1,200 images per page, 500 links scanned and 120 priority links queued per page. Follows threads, attachments, pagination, `rel=next` and meta refresh; sparse seed sites also mine `robots.txt` sitemaps and `/sitemap.xml` (including sitemap indexes). Extracts `srcset`, lazy `data-*` sources, Open Graph/Twitter images, JSON-LD, CSS backgrounds, `<video poster>` and escaped URLs. Tracking query params are ignored when deduping. Login/register/cart/feed boilerplate is skipped. Always check a site’s terms before reusing crawled images — everything discovered is labelled “Source site — check terms”.
-- **Image proxy cache.** `/api/img` keeps a three-tier cache: an in-memory LRU (190 MB), a persistent on-disk cache in `data/image-cache` (600 MB, pruned oldest-first), and browser HTTP caching (`immutable`, 1 year, strong ETag with 304 support, plus `X-Cache: memory|disk|miss` headers and `Access-Control-Allow-Origin`). Concurrent requests for the same image share one upstream fetch. In production builds a service worker (`public/sw.js`) adds a cache-first layer of up to 900 images for instant revisits.
-- **Licences vary.** Every image displays its source licence and links to the source page. Some sources (Openverse, Flickr, Wallhaven, Open Library covers, album/podcast/TV/film artwork, non-public-domain Met works) require you to check the original terms before reuse; CC0 / Public Domain items from Cleveland, NASA, the Met and CC-licensed Openverse works are labelled explicitly.
-- **Tagging is visual, not semantic.** Mood/colour tags come from pixel statistics; source tags come from the archives’ own metadata (plus book covers, TV genres, podcast categories, crawl queries in the index). It won’t recognise “a cat” unless the source tagged it — add your own tags for that.
-- **Storage limits.** Workspace metadata uses `localStorage` (a few MB); uploads go to IndexedDB; the index is capped at 30,000 entries and prunes the oldest automatically. Clearing site data clears boards and vault; deleting `data/index.json` clears the index.
-- **No cloud sync / accounts.** Everything is local to this browser profile and this project folder.
-
----
-
-Made with [Invincible](https://unset.invalid).
+[AGPL-3.0](LICENSE). jschan is AGPL as well. If you run a modified openchan for others, share your changes.

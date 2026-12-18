@@ -8,7 +8,7 @@ import type {
 } from '../src/types';
 import { classifyMature, smartTagsFor } from '../src/lib/webCrawl';
 import { indexStore } from './indexStore';
-import { USER_AGENT, stripHtml, titleCase, truncate } from './util';
+import { USER_AGENT, stripHtml, titleCase, truncate, safeFetch } from './util';
 
 /**
  * Indiscriminate image crawler for arbitrary websites (including adult sites).
@@ -1208,7 +1208,7 @@ class WebCrawler {
           parsed: true,
         };
         try {
-          const res = await fetch(`${origin}/robots.txt`, {
+          const res = await safeFetch(`${origin}/robots.txt`, {
             redirect: 'follow',
             headers: { 'User-Agent': USER_AGENT, Accept: 'text/plain,*/*;q=0.5' },
             signal: AbortSignal.timeout(6000),
@@ -1367,7 +1367,7 @@ class WebCrawler {
 
     const fetchXml = async (target: string): Promise<string | null> => {
       try {
-        const res = await fetch(target, {
+        const res = await safeFetch(target, {
           redirect: 'follow',
           headers: { 'User-Agent': USER_AGENT, Accept: 'application/xml,text/xml,*/*;q=0.5' },
           signal: AbortSignal.timeout(8000),
@@ -1493,7 +1493,7 @@ class WebCrawler {
 
     let res: Response;
     try {
-      res = await fetch(entry.url, {
+      res = await safeFetch(entry.url, {
         redirect: 'follow',
         headers: {
           'User-Agent': USER_AGENT,

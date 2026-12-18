@@ -22,7 +22,7 @@ export default defineConfig({
   server: {
     port: 5174,
     proxy: Object.fromEntries(
-      ['/api', '/file', '/forms', '/boards.json', '^/[a-z0-9]+/(catalog|thread)'].map((p) => [
+      ['/api', '/auth', '/file', '/forms', '/boards.json', '^/[a-z0-9]+/(catalog|thread)'].map((p) => [
         p,
         { target: origin, changeOrigin: true },
       ]),

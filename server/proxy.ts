@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { USER_AGENT } from './util';
+import { USER_AGENT, safeFetch } from './util';
+import { stripTracking } from '../src/lib/dedupe';
 
 /**
  * Same-origin image proxy with a two-tier cache and on-the-fly resizing.
@@ -29,6 +30,11 @@ import { USER_AGENT } from './util';
 
 const ALLOWED_HOSTS = new Set([
   'upload.wikimedia.org',
+  'cdn.bsky.app',
+  'd2w9rnfcy7mm78.cloudfront.net',
+  'images.are.na',
+  'iiif.wellcomecollection.org',
+  'cdn.polyhaven.com',
   'thumb.wikimedia.org',
   'commons.wikimedia.org',
   'live.staticflickr.com',
@@ -138,7 +144,42 @@ let cachedBytes = 0;
 const rawCache = new Map<string, RawImage>();
 let rawCachedBytes = 0;
 
-const stats = { memoryHits: 0, diskHits: 0, misses: 0, upstreamFailures: 0, diskBytes: 0, diskWrites: 0 };
+const stats = { memoryHits: 0, diskHits: 0, misses: 0, upstreamFailures: 0, diskBytes: 0, diskWrites: 0, contentDedupeHits: 0 };
+
+/*
+ * Content addressing: a variant is stored once per (sha256 of the original
+ * bytes, transform). Request keys (URL + transform) are only aliases to it, so
+ * the same picture fetched through different URLs is encoded and stored once.
+ */
+const aliases = new Map<string, string>();
+const MAX_ALIASES = 200_000;
+function setAlias(key: string, contentKey: string) {
+  if (key === contentKey) return;
+  aliases.delete(key);
+  aliases.set(key, contentKey);
+  if (aliases.size > MAX_ALIASES) aliases.delete(aliases.keys().next().value as string);
+}
+const aliasFile = (key: string) => path.join(DISK_DIR, `${diskKey(key)}.alias`);
+async function readAlias(key: string): Promise<string | null> {
+  const mem = aliases.get(key);
+  if (mem) return mem;
+  try {
+    const target = (await fs.readFile(aliasFile(key), 'utf8')).trim();
+    if (target) setAlias(key, target);
+    return target || null;
+  } catch {
+    return null;
+  }
+}
+async function writeAlias(key: string, contentKey: string) {
+  setAlias(key, contentKey);
+  try {
+    await fs.mkdir(DISK_DIR, { recursive: true });
+    await fs.writeFile(aliasFile(key), contentKey);
+  } catch {
+    /* best effort */
+  }
+}
 
 function getCached(url: string): CacheEntry | undefined {
   const hit = cache.get(url);
@@ -240,6 +281,17 @@ async function writeDisk(key: string, entry: CacheEntry): Promise<void> {
 async function pruneDisk(): Promise<void> {
   try {
     const names = await fs.readdir(DISK_DIR);
+    // aliases are tiny; drop ones older than 30 days (they re-create on demand)
+    const cutoff = Date.now() - 30 * 86400_000;
+    await Promise.all(
+      names
+        .filter((n) => n.endsWith('.alias'))
+        .map(async (n) => {
+          const f = path.join(DISK_DIR, n);
+          const st = await fs.stat(f).catch(() => null);
+          if (st && st.mtimeMs < cutoff) await fs.rm(f, { force: true }).catch(() => {});
+        }),
+    );
     const files = names.filter((n) => n.endsWith('.bin'));
     if (!files.length) return;
     const entries = await Promise.all(
@@ -278,6 +330,7 @@ export function getProxyCacheStats() {
     memoryBytes: cachedBytes,
     rawEntries: rawCache.size,
     rawBytes: rawCachedBytes,
+    aliases: aliases.size,
     ...stats,
   };
 }
@@ -333,8 +386,7 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
       }
       if (referer) headers.Referer = referer;
 
-      const res = await fetch(raw, {
-        redirect: 'follow',
+      const res = await safeFetch(raw, {
         headers,
         signal: AbortSignal.timeout(18_000),
       });
@@ -374,6 +426,9 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
       putRaw(rawKey, { body, type });
       return { ok: true, body, type };
     } catch (err) {
+      if (err instanceof Error && err.message.startsWith('blocked:')) {
+        return { ok: false, status: 403, message: 'Address not allowed' };
+      }
       stats.upstreamFailures++;
       const msg =
         err instanceof Error && /timeout|aborted/i.test(err.message)
@@ -450,7 +505,7 @@ async function relay(
   opts: { referer?: string; cacheKey: string; transform?: ImageTransform },
 ): Promise<ProxyResult> {
   const key = opts.cacheKey;
-  const mem = getCached(key);
+  const mem = getCached(aliases.get(key) ?? key);
   if (mem) {
     stats.memoryHits++;
     return { ok: true, body: mem.body, type: mem.type, etag: mem.etag, cache: 'memory' };
@@ -459,6 +514,17 @@ async function relay(
   if (pending) return pending;
 
   const work = (async (): Promise<ProxyResult> => {
+    // 1. request key → content key alias (memory, then disk)
+    const aliased = await readAlias(key);
+    if (aliased) {
+      const hit = getCached(aliased) ?? (await readDisk(aliased));
+      if (hit) {
+        putCached(aliased, hit);
+        stats.diskHits++;
+        return { ok: true, body: hit.body, type: hit.type, etag: hit.etag, cache: 'disk' };
+      }
+    }
+    // 2. legacy entries stored under the request key
     const disk = await readDisk(key);
     if (disk) {
       putCached(key, disk);
@@ -467,15 +533,25 @@ async function relay(
     }
     const rawRes = await fetchRaw(raw, { referer: opts.referer });
     if (!rawRes.ok) return rawRes;
+    // 3. same bytes already stored for another URL? reuse that variant
+    const contentKey = variantKey(`c:${crypto.createHash('sha256').update(rawRes.body).digest('hex')}`, opts.transform);
+    const existing = getCached(contentKey) ?? (await readDisk(contentKey));
+    if (existing) {
+      stats.contentDedupeHits++;
+      putCached(contentKey, existing);
+      void writeAlias(key, contentKey);
+      return { ok: true, body: existing.body, type: existing.type, etag: existing.etag, cache: 'disk' };
+    }
     const shaped = await shapeImage(rawRes.body, rawRes.type, opts.transform);
     const entry: CacheEntry = {
       body: shaped.body,
       type: shaped.type,
       bytes: shaped.body.byteLength,
-      etag: makeEtag(key),
+      etag: makeEtag(contentKey),
     };
-    putCached(key, entry);
-    void writeDisk(key, entry);
+    putCached(contentKey, entry);
+    void writeDisk(contentKey, entry);
+    void writeAlias(key, contentKey);
     stats.misses++;
     return { ok: true, body: entry.body, type: entry.type, etag: entry.etag, cache: 'miss' };
   })();
@@ -490,9 +566,10 @@ async function relay(
 
 /** Relay an image from an allowlisted search-source host. */
 export async function fetchProxiedImage(
-  raw: string,
+  rawIn: string,
   transform?: ImageTransform,
 ): Promise<ProxyResult> {
+  const raw = stripTracking(rawIn);
   if (!isAllowedImageUrl(raw)) {
     return { ok: false, status: 403, message: 'Image host not allowed' };
   }
@@ -501,10 +578,11 @@ export async function fetchProxiedImage(
 
 /** Relay an image from any http(s) host (web-crawler images; optional Referer). */
 export async function fetchAnyImage(
-  raw: string,
+  rawIn: string,
   referer?: string,
   transform?: ImageTransform,
 ): Promise<ProxyResult> {
+  const raw = stripTracking(rawIn);
   if (!isAnyImageUrl(raw)) {
     return { ok: false, status: 400, message: 'Image URL must be http(s)' };
   }

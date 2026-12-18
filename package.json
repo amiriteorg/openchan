@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build:app": "vite build --config web/vite.config.ts",
+    "test:dedupe": "node --experimental-strip-types --no-warnings scripts/dedupe.test.mts",
     "build:web": "OPENCHAN_BASE=/feed/ npm run build",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",

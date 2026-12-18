@@ -13,6 +13,8 @@ import { crawler } from './crawler';
 import { indexStore } from './indexStore';
 import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats } from './proxy';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
+import { analyze as analyzeQuality } from './quality';
+import { keysOf } from '../src/lib/dedupe';
 import { webCrawler } from './webCrawler';
 import { PublicStoreError, publicStore } from './publicStore';
 
@@ -21,25 +23,28 @@ type Next = (err?: unknown) => void;
 interface SearchCacheEntry {
   at: number;
   response: SearchResponse;
+  ttl?: number;
 }
 
 const searchCache = new Map<string, SearchCacheEntry>();
 const inflight = new Map<string, Promise<SearchResponse>>();
 const SEARCH_TTL = 10 * 60 * 1000;
+/** federated search answers within this budget; slower sources land in the index */
+const SEARCH_DEADLINE_MS = Number(process.env.SEARCH_DEADLINE_MS || 2500);
 const SEARCH_CACHE_MAX = 140;
 
 function getSearch(key: string): SearchResponse | undefined {
   const entry = searchCache.get(key);
   if (!entry) return undefined;
-  if (Date.now() - entry.at > SEARCH_TTL) {
+  if (Date.now() - entry.at > (entry.ttl ?? SEARCH_TTL)) {
     searchCache.delete(key);
     return undefined;
   }
   return entry.response;
 }
 
-function putSearch(key: string, response: SearchResponse) {
-  searchCache.set(key, { at: Date.now(), response });
+function putSearch(key: string, response: SearchResponse, ttl?: number) {
+  searchCache.set(key, { at: Date.now(), response, ttl });
   while (searchCache.size > SEARCH_CACHE_MAX) {
     const oldest = searchCache.keys().next().value as string | undefined;
     if (!oldest) break;
@@ -47,11 +52,97 @@ function putSearch(key: string, response: SearchResponse) {
   }
 }
 
+/* ---------------- background quality probe ---------------- */
+
+let qualityStarted = false;
+const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
+
+/** Probes indexed images a few at a time, forever, at a polite pace. */
+function startQualityWorker() {
+  if (qualityStarted || process.env.OPENCHAN_QUALITY === '0') return;
+  qualityStarted = true;
+  const CONCURRENCY = 3;
+  const busyHosts = new Set<string>();
+  const loop = async () => {
+    qualityState.running = true;
+    for (;;) {
+      const batch = indexStore.nextToProbe(24).filter((it) => {
+        try {
+          return !busyHosts.has(new URL(it.fullUrl || it.thumbUrl).hostname);
+        } catch {
+          return false;
+        }
+      });
+      if (!batch.length) {
+        await new Promise((r) => setTimeout(r, 30_000));
+        continue;
+      }
+      // one image per host at a time, CONCURRENCY hosts in parallel
+      const picked: typeof batch = [];
+      const hosts = new Set<string>();
+      for (const it of batch) {
+        const h = new URL(it.fullUrl || it.thumbUrl).hostname;
+        if (hosts.has(h)) continue;
+        hosts.add(h);
+        picked.push(it);
+        if (picked.length >= CONCURRENCY) break;
+      }
+      await Promise.all(
+        picked.map(async (it) => {
+          const host = new URL(it.fullUrl || it.thumbUrl).hostname;
+          busyHosts.add(host);
+          try {
+            indexStore.applyQuality(it.id, await analyzeQuality(it));
+            qualityState.done++;
+          } catch {
+            indexStore.applyQuality(it.id, null);
+            qualityState.failed++;
+          } finally {
+            busyHosts.delete(host);
+            qualityState.lastAt = Date.now();
+          }
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  };
+  setTimeout(() => void loop(), 5_000);
+}
+
+/** Topic chips in the web app; prewarmed so they open instantly for everyone. */
+const WARM_TOPICS = [
+  'web design', 'ui', 'typography', 'posters', 'branding', 'packaging', 'fashion', 'streetwear', 'interiors',
+  'architecture', 'illustration', 'photography', '3d', 'textures', 'color', 'art', 'film', 'nature', 'space', 'vintage', 'dark',
+];
+const WARM_SET = new Set(WARM_TOPICS);
+const WARM_TTL = 35 * 60 * 1000;
+let prewarmStarted = false;
+
+function startPrewarm() {
+  if (prewarmStarted || process.env.OPENCHAN_PREWARM === '0') return;
+  prewarmStarted = true;
+  let i = 0;
+  const tick = async () => {
+    const topic = WARM_TOPICS[i++ % WARM_TOPICS.length];
+    const key = `${topic}::1::0::0`;
+    const entry = searchCache.get(key);
+    // refresh when missing or older than ~25 min; nobody waits, so allow slow sources
+    if (!entry || Date.now() - entry.at > 25 * 60 * 1000) {
+      searchCache.delete(key);
+      await search(topic, 1, false, false, 9000).catch(() => {});
+    }
+  };
+  setTimeout(function loop() {
+    void tick().finally(() => setTimeout(loop, 20_000));
+  }, 8_000);
+}
+
 async function search(
   query: string,
   page: number,
   mature: boolean,
   indexOnly: boolean,
+  deadlineMs = SEARCH_DEADLINE_MS,
 ): Promise<SearchResponse> {
   const key = `${query.toLowerCase().replace(/\s+/g, ' ')}::${page}::${mature ? 1 : 0}::${indexOnly ? 1 : 0}`;
   const cached = getSearch(key);
@@ -80,7 +171,20 @@ async function search(
       return response;
     }
 
-    const outcomes = await runSources(query, page, { mature });
+    let partial = false;
+    const outcomes = await runSources(query, page, {
+      mature,
+      // keep search snappy: answer with what arrived; stragglers feed the index
+      deadline: deadlineMs,
+      onLate: (late) => {
+        try {
+          for (const item of late.items) indexStore.add(item, query, page);
+        } catch {
+          /* ignore */
+        }
+      },
+    });
+    partial = outcomes.some((o) => o.error === 'still loading');
     const live = interleave(outcomes);
     const sources: SourceStat[] = outcomes.map((o) => ({
       id: o.id,
@@ -98,14 +202,26 @@ async function search(
       // never let indexing break search
     }
 
-    let results: WebImage[] = live;
+    // later pages: drop anything already sent on earlier pages of this query
+    // (several sources ignore paging and resend page one)
+    let fresh = live;
+    if (page > 1) {
+      const sent = new Set<string>();
+      for (let p = 1; p < page; p++) {
+        const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0`);
+        for (const it of prev?.response.results ?? []) [it.id, ...keysOf(it)].forEach((k) => sent.add(k));
+      }
+      if (sent.size) fresh = live.filter((it) => ![it.id, ...keysOf(it)].some((k) => sent.has(k)));
+    }
+    // keep first paint light: a page is at most 240 images
+    let results: WebImage[] = fresh.slice(0, 240);
     let indexedCount = 0;
     if (page === 1) {
       try {
         const local = indexStore.search({ q: query, mature, limit: 36 });
-        const seen = new Set(live.map((i) => i.id));
+        const seen = new Set(live.flatMap((i) => [i.id, ...keysOf(i)]));
         const extra = local.items
-          .filter((i) => !seen.has(i.id))
+          .filter((i) => ![i.id, ...keysOf(i)].some((k) => seen.has(k)) && (keysOf(i).forEach((k) => seen.add(k)), true))
           .map((i) => ({ ...i, indexed: true }));
         if (extra.length) {
           results = [...live, ...extra];
@@ -124,7 +240,8 @@ async function search(
       indexedCount,
       mature,
     };
-    putSearch(key, response);
+    const warm = page === 1 && !mature && WARM_SET.has(query.toLowerCase().trim());
+    putSearch(key, response, warm ? WARM_TTL : partial ? 45_000 : undefined);
     return response;
   })();
   inflight.set(key, job);
@@ -300,6 +417,8 @@ function indexStatus(): IndexStatusResponse {
 /* ------------------------------------------------------------------ */
 
 export async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  startQualityWorker();
+  startPrewarm();
   const rawUrl = req.url || '/';
   if (!rawUrl.startsWith('/api/')) return false;
 
@@ -365,6 +484,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     return true;
   }
 
+  if (path === '/api/index/quality') {
+    sendJson(res, 200, { ...indexStore.qualityStats(), dedupe: indexStore.dedupeStats(), worker: qualityState, proxy: getProxyCacheStats() });
+    return true;
+  }
+
   if (path === '/api/index/search') {
     try {
       const q = (url.searchParams.get('q') || '').slice(0, 120);
@@ -381,7 +505,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       const minDim = Number.isFinite(minDimRaw) ? Math.min(Math.max(minDimRaw, 0), 8000) : 0;
       const sortRaw = url.searchParams.get('sort') || '';
       const sort =
-        sortRaw === 'newest' || sortRaw === 'largest' ? sortRaw : 'relevance';
+        sortRaw === 'newest' || sortRaw === 'largest' || sortRaw === 'quality' ? sortRaw : 'relevance';
+      const minQuality = Math.min(Math.max(parseInt(url.searchParams.get('minQuality') || '0', 10) || 0, 0), 100);
+      const tier = url.searchParams.get('tier') || undefined;
       const limit = parseInt(url.searchParams.get('limit') || '48', 10);
       const offset = parseInt(url.searchParams.get('offset') || '0', 10);
       const result = indexStore.search({
@@ -392,6 +518,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         query,
         orientation,
         minDim: minDim || undefined,
+        minQuality: minQuality || undefined,
+        tier,
         sort,
         limit: Number.isFinite(limit) ? limit : 48,
         offset: Number.isFinite(offset) ? offset : 0,

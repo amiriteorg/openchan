@@ -2,6 +2,14 @@ import type { SourceId, WebSourceId } from '../types';
 
 export const SOURCE_ORDER: WebSourceId[] = [
   'openchan',
+  'arena',
+  'bluesky',
+  'mastodon',
+  'pixelfed',
+  'lemmy',
+  'misskey',
+  'wellcome',
+  'polyhaven',
   'openverse',
   'wikimedia',
   'europeana',
@@ -30,6 +38,14 @@ export const SOURCE_META: Record<
   SourceId,
   { label: string; short: string; tint: string; blurb: string }
 > = {
+  mastodon: { label: 'Mastodon', short: 'Mastodon', tint: '#6364ff', blurb: 'Public hashtag timelines (ActivityPub).' },
+  pixelfed: { label: 'Pixelfed', short: 'Pixelfed', tint: '#f72ba1', blurb: 'Federated photo sharing.' },
+  lemmy: { label: 'Lemmy', short: 'Lemmy', tint: '#14854f', blurb: 'Image posts from federated forums.' },
+  misskey: { label: 'Misskey', short: 'Misskey', tint: '#86b300', blurb: 'Hashtag search on Misskey.io.' },
+  bluesky: { label: 'Bluesky', short: 'Bluesky', tint: '#1185fe', blurb: 'Image posts from Bluesky public search.' },
+  arena: { label: 'Are.na', short: 'Are.na', tint: '#7a7a7a', blurb: 'Curated public Are.na design channels.' },
+  wellcome: { label: 'Wellcome Collection', short: 'Wellcome', tint: '#ffce3c', blurb: 'Medical history, botany and prints, mostly public domain.' },
+  polyhaven: { label: 'Poly Haven', short: 'Poly Haven', tint: '#be6cff', blurb: 'CC0 textures, HDRIs and 3D models.' },
   openchan: {
     label: 'OpenChan boards',
     short: 'OpenChan',

@@ -1,5 +1,13 @@
 export type WebSourceId =
   | 'openchan'
+  | 'bluesky'
+  | 'mastodon'
+  | 'pixelfed'
+  | 'lemmy'
+  | 'misskey'
+  | 'arena'
+  | 'wellcome'
+  | 'polyhaven'
   | 'openverse'
   | 'wikimedia'
   | 'europeana'
@@ -257,10 +265,39 @@ export interface ChannelDef {
   blurb: string;
 }
 
+/** Measured by the server-side quality probe (server/quality.ts). */
+export interface ImageQuality {
+  width: number;
+  height: number;
+  bytes: number;
+  format: string;
+  /** bits per pixel of the original file (compression proxy) */
+  bpp: number;
+  /** variance of the Laplacian on a ≤512 px copy (higher = sharper) */
+  sharpness: number;
+  colorfulness: number;
+  brightness: number;
+  graphic: boolean;
+  hasAlpha: boolean;
+  /** 64-bit difference hash, hex */
+  dhash: string;
+  dominant: string;
+  /** 0–100 */
+  score: number;
+  tier: 'excellent' | 'good' | 'fair' | 'poor';
+  tags: string[];
+  at: number;
+}
+
 export interface IndexedImage extends WebImage {
   indexedAt: number;
   queries: string[];
   mature?: boolean;
+  quality?: ImageQuality;
+  /** set when the probe failed (unreachable / not an image); retried later */
+  probeFailedAt?: number;
+  /** id of a better near-duplicate; hidden from search */
+  dupeOf?: string;
 }
 
 export interface IndexStats {
@@ -272,6 +309,7 @@ export interface IndexStats {
   sizeBytes: number;
   bySource: { id: SourceId; label: string; count: number }[];
   topTags: { tag: string; count: number }[];
+  quality?: { probed: number; pending: number; failed: number; dupes: number; tiers: Record<string, number> };
 }
 
 export type CrawlLogLevel = 'info' | 'ok' | 'warn' | 'error';

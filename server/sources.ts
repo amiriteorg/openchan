@@ -1,5 +1,6 @@
 import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
+import { keysOf } from '../src/lib/dedupe';
 import {
   USER_AGENT,
   cleanTag,
@@ -101,6 +102,431 @@ const openchanBoards: Adapter = async (query, page) => {
   }
   items.sort((a, b) => Date.parse(b.date ?? '') - Date.parse(a.date ?? ''));
   return { items: items.slice(0, 40), total: items.length };
+};
+
+/* ------------------------------------------------------------------ */
+/* Bluesky (public search, image posts)                                */
+/* ------------------------------------------------------------------ */
+
+const BSKY_ADULT = new Set(['porn', 'sexual', 'nudity', 'graphic-media', 'gore', 'sexual-figurative']);
+
+interface BskyImage { thumb?: string; fullsize?: string; alt?: string; aspectRatio?: { width?: number; height?: number } }
+interface BskyPost {
+  uri: string;
+  author?: { handle?: string; displayName?: string; labels?: { val: string }[] };
+  record?: { text?: string; createdAt?: string };
+  embed?: { $type?: string; images?: BskyImage[]; media?: { images?: BskyImage[] } };
+  labels?: { val: string }[];
+  likeCount?: number;
+}
+
+const bluesky: Adapter = async (query, page, opts) => {
+  const limit = 25;
+  const params = new URLSearchParams({ q: query, limit: String(limit), sort: 'top' });
+  if (page > 1) params.set('cursor', String((page - 1) * limit));
+  const data = await fetchJson<{ posts?: BskyPost[] }>(
+    `https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?${params.toString()}`,
+    { timeout: 6000 },
+  );
+  const items: WebImage[] = [];
+  for (const post of data.posts ?? []) {
+    const images = post.embed?.images ?? post.embed?.media?.images ?? [];
+    if (!images.length) continue;
+    const labels = [...(post.labels ?? []), ...(post.author?.labels ?? [])].map((l) => l.val);
+    const adult = labels.some((l) => BSKY_ADULT.has(l));
+    if (adult && !opts.mature) continue;
+    const rkey = post.uri.split('/').pop() ?? '';
+    const handle = post.author?.handle ?? 'unknown';
+    const text = (post.record?.text ?? '').replace(/\s+/g, ' ').trim();
+    images.slice(0, 4).forEach((img, i) => {
+      if (!img.fullsize && !img.thumb) return;
+      items.push({
+        id: `bluesky:${rkey}:${i}`,
+        source: 'bluesky',
+        sourceName: 'Bluesky',
+        via: `@${handle}`,
+        nativeId: `${rkey}:${i}`,
+        title: truncate(img.alt || text || `Post by @${handle}`, 90),
+        creator: post.author?.displayName || `@${handle}`,
+        date: post.record?.createdAt,
+        license: 'Shared on Bluesky — credit the poster',
+        pageUrl: `https://bsky.app/profile/${handle}/post/${rkey}`,
+        thumbUrl: img.fullsize || img.thumb || '',
+        fullUrl: img.fullsize || img.thumb || '',
+        width: img.aspectRatio?.width,
+        height: img.aspectRatio?.height,
+        description: truncate(text, 240) || undefined,
+        tags: cleanTags([...keywordsOf(`${img.alt ?? ''} ${text}`, 6), 'social'], 8),
+        mature: adult || undefined,
+        sourceQuery: query,
+      });
+    });
+  }
+  return { items };
+};
+
+/* ------------------------------------------------------------------ */
+/* Are.na (curated public design channels)                             */
+/* ------------------------------------------------------------------ */
+
+/** Public channels checked to exist; search needs auth, channels don't. */
+const ARENA_CHANNELS: { slug: string; topics: string[] }[] = [
+  { slug: 'moodboard', topics: ['moodboard', 'mood', 'inspiration', 'aesthetic'] },
+  { slug: 'posters', topics: ['poster', 'posters', 'print', 'graphic design', 'gig poster'] },
+  { slug: 'editorial-design', topics: ['editorial', 'magazine', 'layout', 'book design', 'typography'] },
+  { slug: 'ui-design', topics: ['ui', 'interface', 'app design', 'web design', 'product design', 'dashboard'] },
+  { slug: 'color', topics: ['color', 'colour', 'palette', 'gradient'] },
+  { slug: 'streetwear', topics: ['streetwear', 'fashion', 'outfit', 'style', 'clothing'] },
+  { slug: 'architecture', topics: ['architecture', 'building', 'interior', 'interiors'] },
+  { slug: 'logos', topics: ['logo', 'logos', 'branding', 'identity', 'mark'] },
+  { slug: 'identity', topics: ['identity', 'branding', 'brand'] },
+  { slug: 'branding', topics: ['branding', 'brand', 'packaging'] },
+  { slug: '3d', topics: ['3d', 'render', 'cgi', 'motion'] },
+];
+
+interface ArenaBlock {
+  id: number;
+  class?: string;
+  title?: string | null;
+  generated_title?: string;
+  description?: string | null;
+  created_at?: string;
+  image?: { display?: { url?: string }; large?: { url?: string }; original?: { url?: string; file_size?: number } } | null;
+  source?: { url?: string } | null;
+  user?: { full_name?: string; slug?: string };
+}
+
+const arenaCache = new Map<string, { at: number; blocks: ArenaBlock[] }>();
+
+async function arenaChannel(slug: string): Promise<ArenaBlock[]> {
+  const hit = arenaCache.get(slug);
+  if (hit && Date.now() - hit.at < 6 * 3600_000) return hit.blocks;
+  const blocks: ArenaBlock[] = [];
+  for (let page = 1; page <= 3; page++) {
+    // Are.na refuses browser-like agents on the API; a plain one is fine
+    const data = await fetchJson<{ contents?: ArenaBlock[] }>(
+      `https://api.are.na/v2/channels/${slug}/contents?per=100&page=${page}&direction=desc`,
+      { timeout: 8000, headers: { 'User-Agent': 'openchan-server' } },
+    ).catch(() => ({ contents: [] as ArenaBlock[] }));
+    const got = (data.contents ?? []).filter((b) => b.class === 'Image' && b.image?.display?.url);
+    blocks.push(...got);
+    if ((data.contents ?? []).length < 100) break;
+  }
+  arenaCache.set(slug, { at: Date.now(), blocks });
+  return blocks;
+}
+
+const arena: Adapter = async (query, page) => {
+  if (page > 2) return { items: [] };
+  const q = query.toLowerCase();
+  const tokens = keywordsOf(q, 6);
+  const channels = ARENA_CHANNELS.filter((c) => c.topics.some((t) => q.includes(t) || tokens.includes(t)));
+  // topical channels come back whole; otherwise match block text across all of them
+  const pool = channels.length ? channels : ARENA_CHANNELS;
+  const lists = await Promise.all(pool.map(async (c) => ({ c, blocks: await arenaChannel(c.slug) })));
+  const items: WebImage[] = [];
+  for (const { c, blocks } of lists) {
+    for (const b of blocks) {
+      const text = `${b.title ?? ''} ${b.generated_title ?? ''} ${b.description ?? ''}`.toLowerCase();
+      if (!channels.length && !tokens.some((t) => text.includes(t))) continue;
+      const img = b.image!;
+      items.push({
+        id: `arena:${b.id}`,
+        source: 'arena',
+        sourceName: 'Are.na',
+        via: `#${c.slug}`,
+        nativeId: String(b.id),
+        title: truncate(stripHtml(b.title || b.generated_title || `${titleCase(c.slug)} block`), 90),
+        creator: b.user?.full_name,
+        date: b.created_at,
+        license: 'Collected on Are.na — see original source',
+        pageUrl: b.source?.url || `https://www.are.na/block/${b.id}`,
+        thumbUrl: img.display?.url || '',
+        fullUrl: img.large?.url || img.original?.url || img.display?.url || '',
+        description: truncate(stripHtml(b.description ?? ''), 240) || undefined,
+        tags: cleanTags([c.slug.replace(/-/g, ' '), ...c.topics.slice(0, 2), 'design reference'], 6),
+        sourceQuery: query,
+      });
+    }
+  }
+  const per = 30;
+  return { items: items.slice((page - 1) * per, page * per), total: items.length };
+};
+
+/* ------------------------------------------------------------------ */
+/* Wellcome Collection (IIIF, mostly public domain)                     */
+/* ------------------------------------------------------------------ */
+
+interface WellcomeImage {
+  id: string;
+  aspectRatio?: number;
+  thumbnail?: { url?: string };
+  locations?: { url?: string; license?: { label?: string; url?: string } }[];
+  source?: { id?: string; title?: string };
+}
+
+const wellcome: Adapter = async (query, page) => {
+  const params = new URLSearchParams({ query, page: String(page), pageSize: '24' });
+  const data = await fetchJson<{ results?: WellcomeImage[]; totalResults?: number }>(
+    `https://api.wellcomecollection.org/catalogue/v2/images?${params.toString()}`,
+  );
+  const items: WebImage[] = [];
+  for (const r of data.results ?? []) {
+    const info = r.thumbnail?.url || r.locations?.[0]?.url;
+    if (!info || !info.endsWith('/info.json')) continue;
+    const base = info.replace(/\/info\.json$/, '');
+    const ar = r.aspectRatio && r.aspectRatio > 0 ? r.aspectRatio : 1;
+    const lic = r.locations?.[0]?.license;
+    items.push({
+      id: `wellcome:${r.id}`,
+      source: 'wellcome',
+      sourceName: 'Wellcome Collection',
+      nativeId: r.id,
+      title: truncate(stripHtml(r.source?.title ?? '') || 'Untitled', 90),
+      license: lic?.label || 'Wellcome Collection — check terms',
+      licenseUrl: lic?.url,
+      pageUrl: r.source?.id ? `https://wellcomecollection.org/works/${r.source.id}/images?id=${r.id}` : 'https://wellcomecollection.org',
+      thumbUrl: `${base}/full/640,/0/default.jpg`,
+      fullUrl: `${base}/full/1600,/0/default.jpg`,
+      // IIIF only gives the aspect ratio here; the quality probe fills real pixels later
+      width: ar >= 1 ? 1600 : Math.round(1600 * ar),
+      height: ar >= 1 ? Math.round(1600 / ar) : 1600,
+      tags: cleanTags(['museum', 'archive', ...keywordsOf(r.source?.title ?? '', 4)], 6),
+      sourceQuery: query,
+    });
+  }
+  return { items, total: data.totalResults };
+};
+
+/* ------------------------------------------------------------------ */
+/* Poly Haven (CC0 textures, HDRIs, models)                            */
+/* ------------------------------------------------------------------ */
+
+interface PolyAsset { type: number; name: string; tags?: string[]; categories?: string[]; max_resolution?: number[]; authors?: Record<string, string> }
+let polyCache: { at: number; assets: [string, PolyAsset][] } | null = null;
+
+const polyhaven: Adapter = async (query, page) => {
+  if (!polyCache || Date.now() - polyCache.at > 24 * 3600_000) {
+    const data = await fetchJson<Record<string, PolyAsset>>('https://api.polyhaven.com/assets', { timeout: 10000 });
+    polyCache = { at: Date.now(), assets: Object.entries(data) };
+  }
+  const tokens = keywordsOf(query, 6).filter((t) => !['texture', 'textures', 'material', 'materials'].includes(t));
+  const wantsAny = /\b(texture|material|hdri|pbr|3d|surface)s?\b/i.test(query);
+  const KIND = ['hdri', 'texture', 'model'];
+  const hits = polyCache.assets.filter(([id, a]) => {
+    const hay = `${id} ${a.name} ${(a.tags ?? []).join(' ')} ${(a.categories ?? []).join(' ')}`.toLowerCase();
+    return tokens.length ? tokens.every((t) => hay.includes(t)) : wantsAny;
+  });
+  const per = 24;
+  const items: WebImage[] = hits.slice((page - 1) * per, page * per).map(([id, a]) => {
+    const kind = KIND[a.type] ?? 'asset';
+    const [w, h] = kind === 'hdri' ? [2048, 1024] : [1024, 1024];
+    return {
+      id: `polyhaven:${id}`,
+      source: 'polyhaven',
+      sourceName: 'Poly Haven',
+      nativeId: id,
+      title: `${a.name} (${kind})`,
+      creator: Object.keys(a.authors ?? {}).join(', ') || undefined,
+      license: 'CC0',
+      licenseUrl: 'https://polyhaven.com/license',
+      pageUrl: `https://polyhaven.com/a/${id}`,
+      thumbUrl: `https://cdn.polyhaven.com/asset_img/thumbs/${id}.png?width=640&height=${kind === 'hdri' ? 320 : 640}`,
+      fullUrl: `https://cdn.polyhaven.com/asset_img/primary/${id}.png?height=1200`,
+      width: w,
+      height: h,
+      tags: cleanTags([kind, ...(a.categories ?? []), ...(a.tags ?? [])], 8),
+      sourceQuery: query,
+    };
+  });
+  return { items, total: hits.length };
+};
+
+/* ------------------------------------------------------------------ */
+/* Fediverse: Mastodon, Pixelfed (ActivityPub), Lemmy, Misskey          */
+/* ------------------------------------------------------------------ */
+
+/** "web design" → "webdesign"; hashtags are single tokens. */
+function hashtagOf(query: string): string {
+  return query.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '').slice(0, 60);
+}
+
+interface MastoMedia { type: string; url?: string; preview_url?: string; remote_url?: string | null; description?: string | null; meta?: { original?: { width?: number; height?: number } } }
+interface MastoStatus {
+  id: string;
+  url?: string | null;
+  uri?: string;
+  sensitive?: boolean;
+  created_at?: string;
+  content?: string;
+  account?: { acct?: string; display_name?: string };
+  media_attachments?: MastoMedia[];
+  tags?: { name: string }[];
+}
+
+function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: MastoStatus[], query: string, mature: boolean): WebImage[] {
+  const items: WebImage[] = [];
+  for (const s of statuses) {
+    if (s.sensitive && !mature) continue;
+    const text = stripHtml(s.content ?? '');
+    (s.media_attachments ?? []).forEach((m, i) => {
+      if (m.type !== 'image' || !(m.url || m.remote_url)) return;
+      const full = m.url || m.remote_url || '';
+      const acct = s.account?.acct ?? 'unknown';
+      items.push({
+        id: `${source}:${s.uri || s.id}:${i}`,
+        source,
+        sourceName: label,
+        via: `@${acct}`,
+        nativeId: `${s.id}:${i}`,
+        title: truncate(m.description || text || `Post by @${acct}`, 90),
+        creator: s.account?.display_name || `@${acct}`,
+        date: s.created_at,
+        license: 'Shared on the fediverse — credit the poster',
+        pageUrl: s.url || s.uri || '',
+        originalUrl: m.remote_url || m.url || undefined,
+        thumbUrl: m.preview_url || full,
+        fullUrl: full,
+        width: m.meta?.original?.width,
+        height: m.meta?.original?.height,
+        description: truncate(text, 240) || undefined,
+        tags: cleanTags([...(s.tags ?? []).map((x) => x.name), 'fediverse'], 8),
+        mature: s.sensitive || undefined,
+        sourceQuery: query,
+      });
+    });
+  }
+  return items;
+}
+
+/** Big general instances whose public tag timelines are open and fast. */
+const MASTODON_INSTANCES = ['mastodon.social', 'mastodon.online', 'mas.to'];
+
+const mastodon: Adapter = async (query, page, opts) => {
+  if (page > 1) return { items: [] };
+  const tag = hashtagOf(query);
+  if (!tag) return { items: [] };
+  const lists = await Promise.all(
+    MASTODON_INSTANCES.map((host) =>
+      fetchJson<MastoStatus[]>(`https://${host}/api/v1/timelines/tag/${encodeURIComponent(tag)}?only_media=true&limit=40`, { timeout: 4500 }).catch(
+        () => [] as MastoStatus[],
+      ),
+    ),
+  );
+  // the same federated post shows up on several instances: dedupe by its canonical uri
+  const seen = new Set<string>();
+  const statuses = lists.flat().filter((s) => {
+    const k = s.uri || s.url || s.id;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return { items: mastoItems('mastodon', 'Mastodon', statuses, query, opts.mature) };
+};
+
+const pixelfed: Adapter = async (query, page, opts) => {
+  if (page > 1) return { items: [] };
+  const tag = hashtagOf(query);
+  if (!tag) return { items: [] };
+  const data = await fetchJson<{ tags?: { status?: MastoStatus }[] }>(
+    `https://pixelfed.social/api/pixelfed/v2/discover/tag?hashtag=${encodeURIComponent(tag)}`,
+    { timeout: 5000 },
+  );
+  const statuses = (data.tags ?? []).map((x) => x.status).filter((s): s is MastoStatus => !!s);
+  return { items: mastoItems('pixelfed', 'Pixelfed', statuses, query, opts.mature) };
+};
+
+interface LemmyPostView {
+  post: { id: number; name: string; url?: string; thumbnail_url?: string; nsfw?: boolean; ap_id?: string; body?: string; published?: string; url_content_type?: string };
+  community?: { name?: string; title?: string };
+  creator?: { name?: string };
+}
+
+const IMAGE_URL = /\.(jpe?g|png|webp|gif|avif)(\?|$)|\/pictrs\/image\//i;
+
+const lemmy: Adapter = async (query, page, opts) => {
+  const params = new URLSearchParams({ q: query, type_: 'Posts', sort: 'TopAll', limit: '40', page: String(page) });
+  const data = await fetchJson<{ posts?: LemmyPostView[] }>(`https://lemmy.ml/api/v3/search?${params.toString()}`, { timeout: 5000 });
+  const items: WebImage[] = [];
+  for (const v of data.posts ?? []) {
+    const p = v.post;
+    const isImage = (p.url_content_type ?? '').startsWith('image/') || (p.url && IMAGE_URL.test(p.url));
+    if (!p.url || !isImage) continue;
+    if (p.nsfw && !opts.mature) continue;
+    items.push({
+      id: `lemmy:${p.ap_id || p.id}`,
+      source: 'lemmy',
+      sourceName: 'Lemmy',
+      via: v.community?.name ? `!${v.community.name}` : undefined,
+      nativeId: String(p.id),
+      title: truncate(p.name, 90),
+      creator: v.creator?.name,
+      date: p.published,
+      license: 'Posted on Lemmy — credit the poster',
+      pageUrl: p.ap_id || `https://lemmy.ml/post/${p.id}`,
+      thumbUrl: p.thumbnail_url || p.url,
+      fullUrl: p.url,
+      description: truncate(stripHtml(p.body ?? ''), 240) || undefined,
+      tags: cleanTags([v.community?.name ?? '', 'forum', 'fediverse'], 6),
+      mature: p.nsfw || undefined,
+      sourceQuery: query,
+    });
+  }
+  return { items };
+};
+
+interface MisskeyNote {
+  id: string;
+  createdAt?: string;
+  text?: string | null;
+  cw?: string | null;
+  uri?: string;
+  user?: { username?: string; host?: string | null; name?: string | null };
+  files?: { type: string; url: string; thumbnailUrl?: string | null; isSensitive?: boolean; comment?: string | null; properties?: { width?: number; height?: number } }[];
+}
+
+const misskey: Adapter = async (query, page, opts) => {
+  if (page > 1) return { items: [] };
+  const tag = hashtagOf(query);
+  if (!tag) return { items: [] };
+  const res = await fetch('https://misskey.io/api/notes/search-by-tag', {
+    method: 'POST',
+    headers: { 'User-Agent': USER_AGENT, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ tag, limit: 40, withFiles: true }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const notes = (await res.json()) as MisskeyNote[];
+  const items: WebImage[] = [];
+  for (const n of notes) {
+    const handle = n.user?.username ? `@${n.user.username}${n.user.host ? `@${n.user.host}` : ''}` : '@unknown';
+    (n.files ?? []).forEach((f, i) => {
+      if (!f.type.startsWith('image/')) return;
+      const adult = !!f.isSensitive || !!n.cw;
+      if (adult && !opts.mature) return;
+      items.push({
+        id: `misskey:${n.uri || n.id}:${i}`,
+        source: 'misskey',
+        sourceName: 'Misskey',
+        via: handle,
+        nativeId: `${n.id}:${i}`,
+        title: truncate(f.comment || n.text || `Note by ${handle}`, 90),
+        creator: n.user?.name || handle,
+        date: n.createdAt,
+        license: 'Shared on the fediverse — credit the poster',
+        pageUrl: n.uri || `https://misskey.io/notes/${n.id}`,
+        thumbUrl: f.thumbnailUrl || f.url,
+        fullUrl: f.url,
+        width: f.properties?.width,
+        height: f.properties?.height,
+        description: truncate(n.text ?? '', 240) || undefined,
+        tags: cleanTags([tag, 'fediverse'], 6),
+        mature: adult || undefined,
+        sourceQuery: query,
+      });
+    });
+  }
+  return { items };
 };
 
 /* ------------------------------------------------------------------ */
@@ -1722,6 +2148,67 @@ const tmdb: Adapter = async (query, page, opts) => {
 
 const SOURCE_DEFS: SourceDef[] = [
   {
+    id: 'mastodon',
+    label: 'Mastodon',
+    blurb: 'Public hashtag timelines from large Mastodon instances (ActivityPub).',
+    homepage: 'https://joinmastodon.org',
+    matureCapable: true,
+    adapter: mastodon,
+  },
+  {
+    id: 'pixelfed',
+    label: 'Pixelfed',
+    blurb: 'Federated photo sharing — photography, fashion, street.',
+    homepage: 'https://pixelfed.org',
+    matureCapable: true,
+    adapter: pixelfed,
+  },
+  {
+    id: 'lemmy',
+    label: 'Lemmy',
+    blurb: 'Image posts from federated Lemmy forums.',
+    homepage: 'https://join-lemmy.org',
+    matureCapable: true,
+    adapter: lemmy,
+  },
+  {
+    id: 'misskey',
+    label: 'Misskey',
+    blurb: 'Hashtag search on Misskey.io (federated).',
+    homepage: 'https://misskey-hub.net',
+    matureCapable: true,
+    adapter: misskey,
+  },
+  {
+    id: 'bluesky',
+    label: 'Bluesky',
+    blurb: 'Image posts from the Bluesky public search — designers, photographers, fashion.',
+    homepage: 'https://bsky.app',
+    matureCapable: true,
+    adapter: bluesky,
+  },
+  {
+    id: 'arena',
+    label: 'Are.na',
+    blurb: 'Curated public Are.na channels: moodboards, posters, editorial, UI, streetwear, logos.',
+    homepage: 'https://www.are.na',
+    adapter: arena,
+  },
+  {
+    id: 'wellcome',
+    label: 'Wellcome Collection',
+    blurb: 'Medical history, botany, prints and ephemera — mostly public domain, IIIF.',
+    homepage: 'https://wellcomecollection.org',
+    adapter: wellcome,
+  },
+  {
+    id: 'polyhaven',
+    label: 'Poly Haven',
+    blurb: 'CC0 textures, HDRIs and 3D models for design and rendering.',
+    homepage: 'https://polyhaven.com',
+    adapter: polyhaven,
+  },
+  {
     id: 'openchan',
     label: 'OpenChan boards',
     blurb: "Images posted to OpenChan's own anonymous boards.",
@@ -1930,15 +2417,21 @@ export interface SourceOutcome {
 export async function runSources(
   query: string,
   page: number,
-  opts: { mature?: boolean; sourceIds?: WebSourceId[] } = {},
+  opts: {
+    mature?: boolean;
+    sourceIds?: WebSourceId[];
+    /** answer after this many ms with whatever arrived; late sources go to onLate */
+    deadline?: number;
+    onLate?: (outcome: SourceOutcome) => void;
+  } = {},
 ): Promise<SourceOutcome[]> {
   const runOpts: RunOpts = { mature: !!opts.mature };
   const wanted = opts.sourceIds ? new Set(opts.sourceIds) : null;
   const defs = SOURCE_DEFS.filter(
     (d) => isSourceEnabled(d) && (!wanted || wanted.has(d.id)),
   );
-  return Promise.all(
-    defs.map(async (def): Promise<SourceOutcome> => {
+  const run = (def: SourceDef) =>
+    (async (): Promise<SourceOutcome> => {
       const start = Date.now();
       try {
         const res = await def.adapter(query, page, runOpts);
@@ -1969,6 +2462,26 @@ export async function runSources(
           error: message,
         };
       }
+    })();
+  if (!opts.deadline) return Promise.all(defs.map(run));
+  const deadline = opts.deadline;
+  return Promise.all(
+    defs.map((def) => {
+      const start = Date.now();
+      const job = run(def);
+      let timedOut = false;
+      return Promise.race([
+        job,
+        new Promise<SourceOutcome>((resolve) =>
+          setTimeout(() => {
+            timedOut = true;
+            resolve({ id: def.id, label: def.label, items: [], ms: Date.now() - start, error: 'still loading' });
+          }, deadline),
+        ),
+      ]).then((first) => {
+        if (timedOut) void job.then((late) => opts.onLate?.(late));
+        return first;
+      });
     }),
   );
 }
@@ -1985,10 +2498,10 @@ export function interleave(outcomes: SourceOutcome[]): WebImage[] {
       const list = outcomes[i].items;
       while (cursors[i] < list.length) {
         const item = list[cursors[i]++];
-        const key = `${item.pageUrl}|${item.thumbUrl}`;
-        if (seen.has(key) || seen.has(item.id)) continue;
-        seen.add(key);
-        seen.add(item.id);
+        // same picture from two sources / sizes / federated copies → keep the first
+        const keys = [item.id, ...keysOf(item)];
+        if (keys.some((k) => seen.has(k))) continue;
+        for (const k of keys) seen.add(k);
         out.push(item);
         remaining = true;
         break;

@@ -58,6 +58,7 @@ pub struct Auth {
     pending_auth: Mutex<HashMap<String, PendingAuth>>,
     limits: Mutex<HashMap<String, Vec<Instant>>>,
     dummy_hash: String,
+    admins: Vec<String>,
 }
 
 fn now() -> i64 {
@@ -160,6 +161,9 @@ impl Auth {
              CREATE TABLE IF NOT EXISTS sessions(
                token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                created INTEGER NOT NULL, expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS boards(
+               uri TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+               created INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
              CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);",
         )?;
@@ -183,6 +187,12 @@ impl Auth {
             pending_auth: Mutex::new(HashMap::new()),
             limits: Mutex::new(HashMap::new()),
             dummy_hash: hash_password(&random_hex(16)),
+            admins: std::env::var("GATE_ADMIN_USERS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
         });
         let sweeper = me.clone();
         tokio::spawn(async move {
@@ -203,7 +213,7 @@ impl Auth {
     }
 
     /// Sliding-window limiter. Returns false when the key is over budget.
-    fn allow(&self, key: &str, max: usize, window: Duration) -> bool {
+    pub fn allow(&self, key: &str, max: usize, window: Duration) -> bool {
         let mut m = self.limits.lock().unwrap();
         let v = m.entry(key.to_string()).or_default();
         v.retain(|t| t.elapsed() < window);
@@ -233,6 +243,35 @@ impl Auth {
         .optional()
         .ok()
         .flatten()
+    }
+
+    /// (user id, username) of the signed-in account, if any.
+    pub fn whoami(&self, headers: &HeaderMap) -> Option<(String, String)> {
+        self.session_user(headers)
+    }
+
+    pub fn is_admin_name(&self, name: &str) -> bool {
+        self.admins.iter().any(|a| a == name)
+    }
+
+    pub fn boards_owned(&self, user_id: &str) -> i64 {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM boards WHERE user_id = ?1", params![user_id], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn record_board(&self, uri: &str, user_id: &str) {
+        let _ = self.db.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO boards(uri, user_id, created) VALUES(?1, ?2, ?3)",
+            params![uri, user_id, now()],
+        );
+    }
+
+    /// Signed-in account listed in GATE_ADMIN_USERS.
+    pub fn is_admin(&self, headers: &HeaderMap) -> bool {
+        self.session_user(headers).is_some_and(|(_, name)| self.admins.iter().any(|a| a == &name))
     }
 
     fn new_session(&self, user_id: &str) -> String {
@@ -357,7 +396,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             return fail(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a few minutes.");
         }
     }
-    let limit = if path == "/auth/saved" { 1_200_000 } else { 64 * 1024 };
+    let limit = if path == "/auth/saved" || path == "/auth/collections" { 1_200_000 } else { 64 * 1024 };
     let body = match axum::body::to_bytes(req.into_body(), limit).await {
         Ok(b) => b,
         Err(_) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "Request too large."),
@@ -613,6 +652,31 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                 return fail(StatusCode::BAD_REQUEST, "Too many saved items.");
             }
             let _ = auth.db.lock().unwrap().execute("UPDATE users SET saved = ?1 WHERE id = ?2", params![Value::Array(list.clone()).to_string(), id]);
+            ok(json!({ "ok": true }))
+        }
+
+        ("GET", "/auth/collections") => {
+            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
+            let s: String = auth.db.lock().unwrap().query_row("SELECT prefs FROM users WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
+            let prefs = serde_json::from_str::<Value>(&s).unwrap_or(json!({}));
+            ok(json!({ "collections": prefs.get("collections").cloned().unwrap_or(json!([])) }))
+        }
+
+        ("PUT", "/auth/collections") => {
+            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Some(list) = v.get("collections").and_then(|s| s.as_array()) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            if list.len() > 200 || !list.iter().all(|c| c.is_object()) {
+                return fail(StatusCode::BAD_REQUEST, "Too many collections.");
+            }
+            let db = auth.db.lock().unwrap();
+            let s: String = db.query_row("SELECT prefs FROM users WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
+            let mut prefs = serde_json::from_str::<Value>(&s).unwrap_or(json!({}));
+            if !prefs.is_object() {
+                prefs = json!({});
+            }
+            prefs["collections"] = Value::Array(list.clone());
+            let _ = db.execute("UPDATE users SET prefs = ?1 WHERE id = ?2", params![prefs.to_string(), id]);
             ok(json!({ "ok": true }))
         }
 

@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { auth, type Me, type Pin } from './api';
+import { auth, type Collection, type Me, type Pin } from './api';
 
 /* ---------- routing (hash, so it never collides with jschan paths) ---------- */
 
@@ -7,14 +7,14 @@ export type Route =
   | { name: 'feed'; q?: string }
   | { name: 'boards'; board?: string }
   | { name: 'thread'; board: string; id: number }
-  | { name: 'saved' }
+  | { name: 'saved'; collection?: string }
   | { name: 'account' };
 
 export function parseRoute(hash = location.hash): Route {
   if (location.pathname === '/account') return { name: 'account' };
   const [path, qs] = hash.replace(/^#\/?/, '').split('?');
   const seg = path.split('/').filter(Boolean).map(decodeURIComponent);
-  if (seg[0] === 'saved') return { name: 'saved' };
+  if (seg[0] === 'saved') return { name: 'saved', collection: seg[1] };
   if (seg[0] === 'boards') return { name: 'boards', board: seg[1] };
   if (seg[0] === 't' && seg[1] && seg[2]) return { name: 'thread', board: seg[1], id: Number(seg[2]) };
   const q = new URLSearchParams(qs || '').get('q') || undefined;
@@ -27,6 +27,7 @@ export const href = {
   boards: (b?: string) => (b ? `/#/boards/${b}` : '/#/boards'),
   thread: (b: string, id: number) => `/#/t/${b}/${id}`,
   saved: () => '/#/saved',
+  collection: (id: string) => `/#/saved/${id}`,
   account: () => '/account',
 };
 
@@ -93,14 +94,22 @@ export const userStore = memory<Me | null | undefined>(undefined);
 
 export const savedStore = persisted<Pin[]>('oc.saved', []);
 export const matureStore = persisted<boolean>('oc.18', false);
+export const collectionsStore = persisted<Collection[]>('oc.collections', []);
 
 export function useStore<T>(s: { get: () => T; subscribe: (f: () => void) => () => void }): T {
   return useSyncExternalStore(s.subscribe, s.get, s.get);
 }
 
+/** Same picture? by id, or by any shared canonical image key. */
+export function samePin(a: Pin, b: Pin): boolean {
+  if (a.id === b.id) return true;
+  const ka = a.keys ?? [];
+  return !!b.keys?.some((k) => ka.includes(k));
+}
+
 export function toggleSaved(pin: Pin) {
   const list = savedStore.get();
-  savedStore.set(list.some((p) => p.id === pin.id) ? list.filter((p) => p.id !== pin.id) : [pin, ...list]);
+  savedStore.set(list.some((p) => samePin(p, pin)) ? list.filter((p) => !samePin(p, pin)) : [pin, ...list]);
 }
 
 export function timeAgo(iso: string): string {
@@ -128,6 +137,16 @@ export async function signedIn(user: Me | null) {
     const merged = [...local, ...server].filter((p) => p && !seen.has(p.id) && (seen.add(p.id), true));
     savedStore.set(merged);
     if (merged.length !== server.length) await auth.putSaved(merged);
+    // collections: union by id, newest edit wins
+    const remote = await auth.getCollections();
+    const byId = new Map<string, Collection>();
+    for (const c of [...remote, ...collectionsStore.get()]) {
+      const cur = byId.get(c.id);
+      if (!cur || c.updated > cur.updated) byId.set(c.id, c);
+    }
+    const all = [...byId.values()].sort((a, b) => b.updated - a.updated);
+    collectionsStore.set(all);
+    await auth.putCollections(all);
   } catch {
     /* offline: keep local */
   } finally {
@@ -141,6 +160,43 @@ savedStore.subscribe(() => {
   pushTimer = setTimeout(() => void auth.putSaved(savedStore.get()).catch(() => {}), 800);
 });
 
+let collTimer: ReturnType<typeof setTimeout> | undefined;
+collectionsStore.subscribe(() => {
+  if (syncing || !userStore.get()) return;
+  clearTimeout(collTimer);
+  collTimer = setTimeout(() => void auth.putCollections(collectionsStore.get()).catch(() => {}), 900);
+});
+
 export function loadSession() {
   auth.me().then(signedIn, () => userStore.set(null));
+}
+
+/* ---------- global "post" sheet ---------- */
+
+export interface PostDraft {
+  pins: Pin[];
+  /** preselect this board (e.g. when posting from inside it) */
+  board?: string;
+  subject?: string;
+  message?: string;
+}
+export const postStore = memory<PostDraft | null>(null);
+export const openPost = (draft: PostDraft = { pins: [] }) => postStore.set(draft);
+
+/* ---------- one-handed layout ---------- */
+
+export type Hand = 'left' | 'neutral' | 'right';
+export const handStore = persisted<Hand>('oc.hand', 'neutral');
+const applyHand = () => {
+  document.documentElement.dataset.hand = handStore.get();
+};
+applyHand();
+handStore.subscribe(applyHand);
+
+export const searchSheetStore = memory<boolean>(false);
+export const recentStore = persisted<string[]>('oc.recent', []);
+export function rememberSearch(q: string) {
+  const s = q.trim();
+  if (!s) return;
+  recentStore.set([s, ...recentStore.get().filter((x) => x.toLowerCase() !== s.toLowerCase())].slice(0, 8));
 }

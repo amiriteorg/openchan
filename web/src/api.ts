@@ -1,3 +1,5 @@
+import { imageKey, keysOf } from '../../src/lib/dedupe';
+
 /* Data layer: one Pin shape for everything the grid shows, whether it comes
    from the open-web search API or from a jschan board. */
 
@@ -14,6 +16,20 @@ export interface Pin {
   href?: string;
   thread?: { board: string; id: number };
   mature?: boolean;
+  /** dominant colour (placeholder while loading) and 0–100 quality, when probed */
+  color?: string;
+  score?: number;
+  /** canonical image identities (see src/lib/dedupe.ts) */
+  keys?: string[];
+}
+
+export interface Collection {
+  id: string;
+  name: string;
+  note?: string;
+  pins: Pin[];
+  created: number;
+  updated: number;
 }
 
 export interface Board {
@@ -62,10 +78,15 @@ interface WebImage {
   pageUrl: string;
   thumbUrl: string;
   fullUrl: string;
+  originalUrl?: string;
   width?: number;
   height?: number;
   mature?: boolean;
+  quality?: { score: number; tier: string; dominant: string };
 }
+
+/** Sources whose images live on arbitrary hosts (fediverse instances, crawls). */
+const ANY_HOST = new Set(['web', 'mastodon', 'pixelfed', 'lemmy', 'misskey']);
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers: { Accept: 'application/json', ...(init?.headers || {}) } });
@@ -79,7 +100,7 @@ const proxied = (url: string, w: number, any = false) =>
 function webPin(it: WebImage): Pin {
   const local = it.thumbUrl.startsWith('/');
   const chan = it.source === 'openchan' ? it.pageUrl.match(/^\/(\w+)\/thread\/(\d+)\.html/) : null;
-  const any = it.source === 'web';
+  const any = ANY_HOST.has(it.source);
   return {
     id: it.id,
     thumb: local ? it.thumbUrl : proxied(it.thumbUrl || it.fullUrl, 480, any),
@@ -94,6 +115,9 @@ function webPin(it: WebImage): Pin {
     href: chan ? undefined : it.pageUrl,
     thread: chan ? { board: chan[1], id: Number(chan[2]) } : undefined,
     mature: it.mature,
+    color: it.quality?.dominant,
+    score: it.quality?.score,
+    keys: keysOf(it),
   };
 }
 
@@ -112,6 +136,7 @@ export function postPins(post: ChanPost): Pin[] {
     title: post.subject || post.nomarkup?.split('\n')[0]?.slice(0, 90) || `/${post.board}/ No. ${post.postId}`,
     source: `/${post.board}/`,
     thread: { board: post.board, id: post.thread || post.postId },
+    keys: [imageKey(`/file/${f.filename}`) ?? `chan:${f.hash}`],
   }));
 }
 
@@ -123,6 +148,9 @@ export async function search(q: string, page: number, mature: boolean): Promise<
 }
 
 let boardsCache: Promise<Board[]> | null = null;
+export const refreshBoards = () => {
+  boardsCache = null;
+};
 export function boards(): Promise<Board[]> {
   boardsCache ??= json<{ boards: Board[] }>('/boards.json').then((d) => d.boards ?? []);
   return boardsCache;
@@ -209,8 +237,20 @@ export const auth = {
     authCall<{ user: Me }>('/auth/password', 'POST', { current, new: next }).then((d) => d.user),
   removePasskey: (id: number) => authCall<{ user: Me }>(`/auth/passkey/${id}`, 'DELETE', {}).then((d) => d.user),
   deleteAccount: (username: string) => authCall('/auth/delete', 'POST', { username }),
+  createBoard: (b: { uri: string; name: string; description: string }) =>
+    authCall<{ uri: string }>('/auth/boards', 'POST', b).then((d) => {
+      // jschan caches its board list for ~60 s: show the new board right away
+      const created: Board = { _id: d.uri, settings: { name: b.name, description: b.description } };
+      boardsCache = json<{ boards: Board[] }>('/boards.json')
+        .then((r) => r.boards ?? [])
+        .catch(() => [] as Board[])
+        .then((list) => (list.some((x) => x._id === d.uri) ? list : [...list, created]));
+      return d.uri;
+    }),
   getSaved: () => authCall<{ saved: Pin[] }>('/auth/saved').then((d) => d.saved),
   putSaved: (saved: Pin[]) => authCall('/auth/saved', 'PUT', { saved }),
+  getCollections: () => authCall<{ collections: Collection[] }>('/auth/collections').then((d) => d.collections),
+  putCollections: (collections: Collection[]) => authCall('/auth/collections', 'PUT', { collections }),
 };
 
 /* ---- passkeys (WebAuthn JSON ⇄ ArrayBuffer) ---- */
