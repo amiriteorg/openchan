@@ -1,6 +1,7 @@
-import { it, expect } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { gate } from '../server/relevance';
-import { topicFor } from '../src/lib/categories';
+import { categorizeItem, topicById, topicFor } from '../src/lib/categories';
+import type { IndexedImage } from '../src/types';
 
 // The relevance + quality bar every feed result must clear (server/relevance.ts).
 const ok = (cond: boolean, label: string, extra = '') => it(label, () => expect(cond, extra).toBe(true));
@@ -35,3 +36,30 @@ ok(keep(item({ title: 'Cover Ethiopiques, vol. 5', source: 'wikimedia' }), null,
 const reps = gate([1, 2, 3, 4].map((k) => item({ title: 'Landing page templates, new drop every week', source: 'misskey', height: 900 + k * 100 })), { topic: web, query: 'Web design' });
 ok(reps.kept.length === 1 && reps.dropped.series + reps.dropped.repeat === 3, 'one bot account repeating a caption shows once', JSON.stringify(reps.dropped));
 
+
+describe('topic labels from real index items', () => {
+  const stored = (over: Partial<IndexedImage>) => ({ id: `x:${Math.random()}`, source: 'archive', thumbUrl: 'https://a/b.jpg', width: 2000, height: 1400, indexedAt: 1, queries: [], ...over }) as IndexedImage;
+  const fashion = topicById('fashion')!;
+  const web = topicById('web design')!;
+
+  it('a car-show photo is not fashion because the caption says "model"', () => {
+    const car = stored({ title: '1978 Chrysler Valiant ute rear', tags: ['classic car', 'car show', 'fashion'], description: 'The Valiant was sold as a Chrysler model in Australia, and took a different design.' });
+    expect(gate([car], { topic: fashion, query: 'fashion' }).kept).toHaveLength(0);
+    expect(categorizeItem({ ...car, tags: ['classic car', 'car show'] })).not.toContain('fashion');
+  });
+
+  it('"visit the website" in a museum caption is not web design', () => {
+    const painting = stored({ title: 'Woman working on plein air painting by water', tags: ['woman', 'art', 'web design'], description: 'Please visit the California Revealed website to see the most complete version of this object.' });
+    expect(gate([painting], { topic: web, query: 'web design' }).kept).toHaveLength(0);
+  });
+
+  it('web design price spam is dropped', () => {
+    const spam = stored({ source: 'archive', title: 'lotus365-websit_1776410200', description: 'Lotus365-style web design costs ₹10,000–₹5,00,000+, depending on features like UI/UX.' });
+    expect(gate([spam], { query: 'web design', topic: web }).dropped.spam).toBe(1);
+  });
+
+  it('a real web design shot still passes', () => {
+    const shot = stored({ source: 'bluesky', title: 'New landing page for a ceramics studio #webdesign', tags: ['web design'] });
+    expect(gate([shot], { topic: web, query: 'web design' }).kept).toHaveLength(1);
+  });
+});

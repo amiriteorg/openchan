@@ -12,7 +12,7 @@ import type {
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
 import { keysOf } from '../src/lib/dedupe';
-import { categorize } from '../src/lib/categories';
+import { categorizeItem, TOPICS } from '../src/lib/categories';
 import { itemAi } from './relevance';
 
 /**
@@ -32,7 +32,7 @@ import { itemAi } from './relevance';
 /** Add creative-topic tags ("web design", "typography"…) from the item's own text. */
 function withTopics<T extends { title?: string; description?: string; tags?: string[]; via?: string; source?: string; sourceName?: string }>(it: T): T {
   const host = it.source === 'web' ? (it.sourceName || '').toLowerCase() : undefined;
-  const topics = categorize([it.title, it.description, (it.tags ?? []).join(' '), it.via].filter(Boolean).join(' '), host);
+  const topics = categorizeItem(it, host);
   if (!topics.length) return it;
   const tags = it.tags ?? [];
   const add = topics.slice(0, 3).filter((t) => !tags.includes(t));
@@ -79,12 +79,12 @@ function bands(hex: string): number[] {
   return out;
 }
 
-function hamming(a: string, b: string): number {
+export function hamming(a: string, b: string): number {
   let x = BigInt(`0x${a}`) ^ BigInt(`0x${b}`);
   let c = 0;
   while (x) {
-    c += Number(x & 1n);
-    x &= x - 1n;
+    c++;
+    x &= x - 1n; // clear the lowest set bit
   }
   return c;
 }
@@ -113,6 +113,12 @@ export interface SearchParams {
   includeDupes?: boolean;
   /** hide items whose own file carried AI-generation evidence */
   hideAi?: boolean;
+  /** every one of these tags is required (colour, "photo"/"graphic"…) */
+  allTags?: string[];
+  /** match any word instead of all of them */
+  any?: boolean;
+  /** ranked a little higher when the item carries this tag (e.g. the same dominant colour) */
+  boostTag?: string;
   sort?: 'relevance' | 'newest' | 'largest' | 'quality';
   limit?: number;
   offset?: number;
@@ -189,8 +195,17 @@ export class IndexStore {
       CREATE INDEX IF NOT EXISTS queries_at ON queries(at);
       CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts_v USING fts5vocab(fts, 'row');
     `);
     if (file !== ':memory:') this.importLegacyJson();
+    if (!this.getMeta('prioTopics1')) {
+      // one-time: unprobed pictures that belong to a feed topic get probed before the long tail
+      const ids = TOPICS.map((t) => t.id);
+      db.prepare(
+        `UPDATE items SET prio = max(prio, 1) WHERE probe = 0 AND rid IN (SELECT rid FROM item_tags WHERE tag IN (${ids.map(() => '?').join(',')}))`,
+      ).run(...ids);
+      this.setMeta('prioTopics1', Date.now());
+    }
     return db;
   }
 
@@ -312,12 +327,13 @@ export class IndexStore {
   private insert(it: IndexedImage): number {
     const q = it.quality;
     const res = this.st(
-      `INSERT INTO items (id, data, source, mature, dupe, ai, qscore, tier, w, h, indexed_at, probe, probeable, failed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO items (id, data, source, mature, dupe, ai, qscore, tier, w, h, indexed_at, probe, probeable, failed_at, prio)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       it.id, JSON.stringify(it), it.source, it.mature ? 1 : 0, it.dupeOf ? 1 : 0, aiFlag(it),
       q ? q.score : null, q ? q.tier : null, Number(it.width) || 0, Number(it.height) || 0,
       it.indexedAt || Date.now(), probeState(it), probeable(it), it.probeFailedAt ?? null,
+      (it.tags ?? []).some((t) => TOPIC_ID_SET.has(t)) ? 1 : 0,
     );
     const rid = Number(res.lastInsertRowid);
     this.st('INSERT INTO fts (rowid, title, tags, queries, creator, source, description) VALUES (?, ?, ?, ?, ?, ?, ?)').run(rid, ...this.ftsRow(it));
@@ -611,6 +627,11 @@ export class IndexStore {
       where.push('i.qscore >= ?');
       args.push(minQuality);
     }
+    for (const t of params.allTags ?? []) {
+      if (!t) continue;
+      where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
+      args.push(t.toLowerCase());
+    }
     if (params.tier) {
       where.push('i.tier = ?');
       args.push(params.tier);
@@ -640,16 +661,19 @@ export class IndexStore {
     let from: string;
     let order: string;
     const fromArgs: (string | number)[] = [];
+    const orderArgs: (string | number)[] = [];
     if (tokens.length) {
       // every token must match (prefix), weighted by column; quality nudges the order
       from = 'fts JOIN items i ON i.rid = fts.rowid';
       where.unshift('fts MATCH ?');
-      fromArgs.push(tokens.map((t) => `"${t.replace(/"/g, '')}"*`).join(' '));
+      fromArgs.push(tokens.map((t) => `"${t.replace(/"/g, '')}"*`).join(params.any ? ' OR ' : ' '));
       if (tag) {
         where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
         args.push(tag);
       }
-      const rel = `(-bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) + (${quality} - 50) / 25.0 + (CASE WHEN i.w > 0 THEN 0.3 ELSE 0 END))`;
+      const boost = params.boostTag ? ' + (CASE WHEN EXISTS (SELECT 1 FROM item_tags b WHERE b.tag = ? AND b.rid = i.rid) THEN 1.5 ELSE 0 END)' : '';
+      const rel = `(-bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) + (${quality} - 50) / 25.0 + (CASE WHEN i.w > 0 THEN 0.3 ELSE 0 END)${boost})`;
+      if (params.boostTag && (sort === 'relevance' || sort === 'quality')) orderArgs.push(params.boostTag.toLowerCase());
       order =
         sort === 'quality' ? `i.qscore DESC NULLS LAST, ${rel} DESC`
         : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
@@ -676,7 +700,7 @@ export class IndexStore {
     let rows: Row[];
     let total: number;
     try {
-      rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, limit, offset) as Row[];
+      rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as Row[];
       // counting a million rows exactly is wasted work: cap it
       total = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM ${from} ${whereSql} LIMIT 10000)`).get(...allArgs) as { n: number }).n;
     } catch {
@@ -688,12 +712,136 @@ export class IndexStore {
     };
   }
 
+  /** How many items contain each word (from the full-text index itself). */
+  docFreq(terms: string[]): Map<string, number> {
+    this.ensureLoaded();
+    const out = new Map<string, number>();
+    for (const t of terms) {
+      const r = this.st('SELECT doc FROM fts_v WHERE term = ?').get(t) as { doc: number } | undefined;
+      out.set(t, r?.doc ?? 0);
+    }
+    return out;
+  }
+
+  /**
+   * "More like this": the item's most distinctive words (its tags and title,
+   * neither too rare nor too common across the index), matched as an OR query
+   * and ranked by relevance and quality, with a nudge for the same dominant colour.
+   */
+  similar(id: string, params: Omit<SearchParams, 'q' | 'any' | 'boostTag' | 'sort'> = {}): IndexSearchResponse & { terms: string[] } {
+    const it = this.get(id);
+    if (!it) return { items: [], total: 0, terms: [] };
+    const words = new Set<string>();
+    const add = (text: string) => {
+      for (const w of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+        if (w.length > 2 && !SIMILAR_STOP.has(w) && !/\d/.test(w)) words.add(w);
+      }
+    };
+    for (const t of it.tags ?? []) if (!DERIVED_TAGS.has(t) && !SIMILAR_SKIP_TAGS.has(t)) add(t);
+    add(it.title || '');
+    if (words.size < 3) add((it.description || '').slice(0, 300));
+    const n = Math.max(this.size, 1);
+    const freq = this.docFreq([...words]);
+    const terms = [...words]
+      .filter((w) => {
+        const d = freq.get(w) ?? 0;
+        return d >= 3 && d <= n * 0.08;
+      })
+      .sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0))
+      .slice(0, 6);
+    if (!terms.length) return { items: [], total: 0, terms };
+    const dominant = it.quality?.dominant ? colourTag(it.quality.tags) : undefined;
+    const res = this.search({ ...params, q: terms.join(' '), any: true, boostTag: dominant, sort: 'relevance', limit: (params.limit ?? 48) + 1 });
+    const items = res.items.filter((x) => x.id !== id && x.dupeOf !== id && it.dupeOf !== x.id).slice(0, params.limit ?? 48);
+    return { items, total: Math.max(0, res.total - 1), terms };
+  }
+
+  /**
+   * Recompute every near-duplicate link from the stored hashes (after a bad
+   * comparison, or a change of threshold). Runs in small slices so the server
+   * keeps answering; returns how many items ended up hidden as duplicates.
+   */
+  async rebuildDupes(onProgress?: (done: number, total: number) => void): Promise<number> {
+    this.ensureLoaded();
+    const yieldNow = () => new Promise<void>((r) => setImmediate(r));
+    // 1. read hashes and scores of every probed item
+    const hashes = new Map<number, { h: string; score: number; id: string }>();
+    let after = 0;
+    for (;;) {
+      const rows = this.st(
+        `SELECT rid, id, json_extract(data, '$.quality.dhash') AS h, qscore FROM items WHERE probe > 0 AND rid > ? ORDER BY rid LIMIT 5000`,
+      ).all(after) as { rid: number; id: string; h: string | null; qscore: number | null }[];
+      if (!rows.length) break;
+      for (const r of rows) {
+        after = r.rid;
+        if (r.h) hashes.set(r.rid, { h: r.h, score: r.qscore ?? 0, id: r.id });
+      }
+      await yieldNow();
+    }
+    // 2. bucket by band, then compare within buckets: the better copy stays visible
+    const buckets = new Map<string, number[]>();
+    for (const [rid, v] of hashes) bands(v.h).forEach((val, b) => {
+      const k = `${b}:${val}`;
+      const list = buckets.get(k);
+      if (list) list.push(rid);
+      else buckets.set(k, [rid]);
+    });
+    const dupeOf = new Map<number, number>();
+    const root = (rid: number) => {
+      let r = rid;
+      while (dupeOf.has(r)) r = dupeOf.get(r)!;
+      return r;
+    };
+    let n = 0;
+    let cmp = 0;
+    for (const list of buckets.values()) {
+      if (list.length > 1) {
+        for (let i = 0; i < list.length; i++) {
+          for (let j = i + 1; j < list.length; j++) {
+            const a = root(list[i]);
+            const b = root(list[j]);
+            if (a === b) continue;
+            if (++cmp % 50_000 === 0) await yieldNow();
+            if (hamming(hashes.get(a)!.h, hashes.get(b)!.h) > 4) continue;
+            const [keep, drop] = hashes.get(a)!.score >= hashes.get(b)!.score ? [a, b] : [b, a];
+            dupeOf.set(drop, keep);
+          }
+        }
+      }
+      if (++n % 2000 === 0) await yieldNow();
+    }
+    // 3. write: clear every old link, set the new ones
+    let cleared = 0;
+    for (;;) {
+      const rows = this.st('SELECT rid FROM items WHERE dupe = 1 LIMIT 2000').all() as { rid: number }[];
+      if (!rows.length) break;
+      this.transaction(() => {
+        for (const r of rows) this.st(`UPDATE items SET dupe = 0, data = json_remove(data, '$.dupeOf') WHERE rid = ?`).run(r.rid);
+      });
+      cleared += rows.length;
+      onProgress?.(cleared, hashes.size);
+      await yieldNow();
+    }
+    const links = [...dupeOf.keys()].map((rid) => [rid, hashes.get(root(rid))!.id] as const);
+    for (let i = 0; i < links.length; i += 2000) {
+      this.transaction(() => {
+        for (const [rid, keepId] of links.slice(i, i + 2000)) {
+          this.st(`UPDATE items SET dupe = 1, data = json_set(data, '$.dupeOf', ?) WHERE rid = ?`).run(keepId, rid);
+        }
+      });
+      await yieldNow();
+    }
+    this.qualityCache = null;
+    this.statsCache = null;
+    return links.length;
+  }
+
   /** Mark items as wanted soon (shown in a feed): the quality worker probes them first. */
   prioritize(ids: string[]) {
     if (!ids.length) return;
     this.ensureLoaded();
     this.transaction(() => {
-      for (const id of ids) this.st('UPDATE items SET prio = prio + 1 WHERE id = ? AND probe < 2').run(id);
+      for (const id of ids) this.st('UPDATE items SET prio = prio + 2 WHERE id = ? AND probe < 2').run(id);
     });
   }
 
@@ -850,6 +998,12 @@ export class IndexStore {
 function aiFlag(it: IndexedImage): number {
   return itemAi(it) === 'ai' ? 1 : 0;
 }
+
+const TOPIC_ID_SET = new Set<string>(TOPICS.map((t) => t.id));
+const COLOUR_TAGS = ['black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'monochrome'];
+const colourTag = (tags: string[]) => tags.find((t) => COLOUR_TAGS.includes(t));
+const SIMILAR_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'its', 'are', 'was', 'his', 'her', 'their', 'our', 'you', 'your', 'untitled', 'image', 'photo', 'picture', 'view', 'new', 'one', 'two', 'des', 'les', 'der', 'die', 'das', 'und', 'von', 'del', 'por', 'una', 'het', 'een', 'jpg', 'png', 'file', 'detail', 'part', 'no', 'object']);
+const SIMILAR_SKIP_TAGS = new Set(['web crawl', 'nsfw', 'adult', 'openverse', 'wikimedia', 'flickr', 'museum', 'public domain', 'cc0']);
 
 function popcount(n: number): number {
   let c = 0;

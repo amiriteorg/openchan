@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, UserRound, X } from 'lucide-react';
+import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
 import { hashImage } from './visualdup';
 import type { Pin } from './api';
@@ -40,11 +40,14 @@ function useMedia(query: string) {
   }, [query]);
   return m;
 }
+/** like:<id> routes are "More like this", not something the user typed */
+export const visibleQuery = (q?: string) => (q && !q.startsWith('like:') ? q : '');
+
 export const useMobile = () => useMedia('(max-width: 760px)');
 
 export function TopBar({ route }: { route: Route }) {
-  const [q, setQ] = useState(route.name === 'feed' ? route.q ?? '' : '');
-  useEffect(() => setQ(route.name === 'feed' ? route.q ?? '' : ''), [route]);
+  const [q, setQ] = useState(route.name === 'feed' ? visibleQuery(route.q) : '');
+  useEffect(() => setQ(route.name === 'feed' ? visibleQuery(route.q) : ''), [route]);
   const searchOpen = useStore(searchSheetStore);
   // phones: the header slides away while scrolling down, back on the way up
   const [hidden, setHidden] = useState(false);
@@ -128,7 +131,7 @@ export function TopBar({ route }: { route: Route }) {
           <span>Library</span>
         </a>
       </nav>
-      {searchOpen && <SearchSheet initial={route.name === 'feed' ? route.q ?? '' : ''} />}
+      {searchOpen && <SearchSheet initial={route.name === 'feed' ? visibleQuery(route.q) : ''} />}
     </>
   );
 }
@@ -533,6 +536,11 @@ function Lightbox({
           </button>
           <CollectMenu pin={pin} />
           <DownloadButton pin={pin} />
+          {!pin.thread && (
+            <a className="btn" href={href.feed(`like:${pin.id}`)} onClick={onClose} title="More like this">
+              <Sparkles size={15} /> Similar
+            </a>
+          )}
           {!pin.thread && (
             <button className="btn" onClick={() => (onClose(), openPost({ pins: [pin], subject: pin.title.slice(0, 100), message: pin.href ? `Source: ${pin.href}` : undefined }))}>
               <Send size={15} /> Post

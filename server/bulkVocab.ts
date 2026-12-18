@@ -91,6 +91,38 @@ const COLOR_SUBJECTS = ['poster', 'interior', 'flower', 'abstract', 'architectur
 const ERAS = ['1890s', '1900s', '1910s', '1920s', '1930s', '1940s', '1950s', '1960s', '1970s', '1980s', '1990s'];
 const ERA_SUBJECTS = ['poster', 'advertisement', 'fashion', 'photograph', 'interior', 'car', 'architecture', 'magazine', 'packaging', 'illustration', 'furniture', 'typography', 'street', 'family photo', 'airplane', 'book cover'];
 
+/**
+ * Trade vocabulary, appended after everything above (crawl cursors index into
+ * this list, so new terms only ever go at the end).
+ */
+const TRADES = [
+  // fashion
+  'trench coat', 'blazer', 'tailoring', 'pleated skirt', 'corset', 'bodice', 'crinoline', 'bustle dress', 'evening dress', 'ball gown',
+  'wedding dress', 'shirt collar', 'lapel', 'ruffle', 'lace', 'brocade', 'velvet', 'silk', 'linen', 'tweed', 'tartan', 'plaid',
+  'houndstooth', 'paisley', 'ikat', 'batik', 'block print textile', 'toile de jouy', 'chintz', 'damask', 'jacquard', 'tulle', 'sequins',
+  'beadwork', 'smocking', 'quilted jacket', 'workwear', 'military jacket', 'bomber jacket', 'leather jacket', 'raincoat', 'cape',
+  'shawl', 'scarf', 'gloves', 'fan', 'parasol', 'handbag', 'purse', 'belt buckle', 'button', 'brooch', 'necklace', 'earrings', 'ring',
+  'bracelet', 'tiara', 'boots', 'heels', 'sandals', 'loafers', 'clogs', 'slippers', 'sewing pattern', 'dress pattern', 'mannequin',
+  'textile sample', 'swatch book', 'fashion sketch', 'lookbook', 'menswear', 'womenswear', 'childrenswear', 'sportswear',
+  // web, UI, product
+  'web interface', 'app screen', 'ui kit', 'wireframe', 'mockup', 'design system', 'style guide', 'brand guidelines', 'button design',
+  'navigation menu', 'data visualization', 'chart design', 'timetable', 'ticket design', 'menu design', 'business card', 'letterhead',
+  'stationery', 'envelope', 'stamp', 'postage stamp', 'label', 'matchbox label', 'cigar band', 'tin can', 'bottle label', 'poster design',
+  'flyer', 'leaflet', 'brochure', 'catalogue cover', 'trade catalogue', 'advertising poster', 'billboard', 'shop sign', 'enamel sign',
+  'typeface', 'alphabet', 'initial letter', 'drop cap', 'blackletter', 'script lettering', 'stencil lettering', 'neon lettering',
+  'product photography studio', 'radio design', 'telephone', 'kettle', 'toaster', 'clock design', 'tableware', 'cutlery', 'textile design',
+  // interiors, architecture, landscape
+  'interior', 'parlour', 'drawing room', 'dining room', 'bathroom', 'tiles', 'terrazzo', 'parquet', 'wallpaper', 'curtains', 'upholstery',
+  'sofa', 'armchair', 'cabinet', 'bookcase', 'desk', 'mirror frame', 'chandelier', 'fireplace', 'staircase design', 'shopfront',
+  'hotel lobby', 'restaurant interior', 'office interior', 'exhibition design', 'stage design', 'set design', 'pavilion', 'atrium',
+  'floor plan', 'elevation drawing', 'architectural model', 'architectural drawing', 'blueprint', 'section drawing', 'perspective drawing',
+  'landscape architecture', 'park design', 'fountain', 'gate', 'railing', 'ironwork', 'balcony', 'window design', 'column', 'capital',
+  // craft & making
+  'woodwork', 'marquetry', 'inlay', 'glassblowing', 'enamel', 'cloisonne', 'goldsmith', 'silverware', 'pewter', 'leatherwork',
+  'bookbinding', 'paper cut', 'origami', 'basketry', 'lacework', 'needlework', 'sampler embroidery', 'rug', 'kilim', 'ceramic glaze',
+  'stoneware', 'earthenware', 'tile design', 'azulejo', 'majolica', 'delftware', 'celadon', 'raku', 'studio pottery', 'model making',
+];
+
 export function bulkVocabulary(): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -107,5 +139,6 @@ export function bulkVocabulary(): string[] {
   for (const list of [DESIGN, ART, PHOTO, PLACES, NATURE, THINGS, WORLD]) for (const q of list) push(q);
   for (const c of COLORS) for (const s of COLOR_SUBJECTS) push(`${c} ${s}`);
   for (const e of ERAS) for (const s of ERA_SUBJECTS) push(`${e} ${s}`);
+  for (const q of TRADES) push(q);
   return out;
 }

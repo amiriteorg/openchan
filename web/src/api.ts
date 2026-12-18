@@ -144,10 +144,29 @@ export function postPins(post: ChanPost): Pin[] {
   }));
 }
 
-export async function search(q: string, page: number, mature: boolean, showAi = false): Promise<Pin[]> {
+export interface Filters {
+  color?: string;
+  shape?: 'portrait' | 'landscape' | 'square';
+  hd?: boolean;
+  kind?: 'photo' | 'graphic';
+}
+
+export const COLOURS: { id: string; hex: string }[] = [
+  { id: 'red', hex: '#d8453b' }, { id: 'orange', hex: '#ec8a2f' }, { id: 'yellow', hex: '#ecc94b' }, { id: 'green', hex: '#4a9b5a' },
+  { id: 'teal', hex: '#2c9c96' }, { id: 'blue', hex: '#3f6fd8' }, { id: 'purple', hex: '#8a5cc9' }, { id: 'pink', hex: '#e57fb0' },
+  { id: 'brown', hex: '#8b5e3c' }, { id: 'black', hex: '#161616' }, { id: 'white', hex: '#f4f4f2' }, { id: 'grey', hex: '#9a9a9a' },
+];
+
+export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind].filter(Boolean).join('|');
+
+export async function search(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}): Promise<Pin[]> {
   const p = new URLSearchParams({ q, page: String(page) });
   if (mature) p.set('mature', '1');
   if (!showAi) p.set('ai', 'hide');
+  if (f.color) p.set('color', f.color);
+  if (f.shape) p.set('shape', f.shape);
+  if (f.hd) p.set('hd', '1');
+  if (f.kind) p.set('kind', f.kind);
   const d = await json<{ results: WebImage[] }>(`/api/search?${p}`);
   return d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin);
 }

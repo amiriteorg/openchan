@@ -96,7 +96,7 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'fashion',
-    terms: ['fashion', 'dress', 'gown', 'couture', 'outfit', 'runway', 'lookbook', 'costume', 'garment', 'textile', 'clothing', 'coat', 'jacket', 'menswear', 'womenswear', 'fashion plate', 'editorial', 'model', 'tailoring', 'kimono', 'hat', 'shoes'],
+    terms: ['fashion', 'dress', 'gown', 'couture', 'outfit', 'runway', 'lookbook', 'costume', 'garment', 'textile', 'clothing', 'coat', 'jacket', 'menswear', 'womenswear', 'fashion plate', 'editorial', 'fashion model', 'tailoring', 'kimono', 'hat', 'shoes'],
     tags: ['fashion', 'ootd', 'fashiondesign', 'style', 'lookbook', 'vintagefashion'],
     arena: ['streetwear'],
     instances: ['photog.social'],
@@ -266,6 +266,8 @@ const SERVICE_AD = new RegExp(
     String.raw`\b(more (customers|clients|leads|sales)|lose (them|customers|clients)|get found)\b`,
     String.raw`\b(book a call|free quote|get a quote|free consultation)\b`,
     String.raw`\bwebsite ideas\b|\bfor (a|your) local\b`,
+    String.raw`\b(web|website|app|logo) (design|development) (costs?|prices?|pricing|packages?)\b`,
+    String.raw`[₹$€£]\s?\d[\d,.]*\s?[–-]\s?[₹$€£]?\s?\d[\d,.]*\+?[^.]{0,30}\b(depending|website|design)\b`,
   ].join('|'),
   'i',
 );
@@ -307,8 +309,38 @@ export function topicScore(topic: Topic, text: string, host?: string): number {
   if (topic.negative?.some((n) => re(n).test(t))) return 0;
   let score = 0;
   for (const term of topic.terms) if (re(term).test(t)) score += term.includes(' ') ? 2 : 1;
-  for (const tag of topic.tags) if (t.includes(`#${tag}`) || re(tag).test(t)) score += 1;
+  // everyday words ("style") only count as a hashtag
+  for (const tag of topic.tags) if (t.includes(`#${tag}`) || (!HASHTAG_ONLY.has(tag) && re(tag).test(t))) score += 1;
   return score;
+}
+
+const HASHTAG_ONLY = new Set(['style', 'art', 'design', 'space', 'dark', 'color', 'type']);
+
+/**
+ * Topic fit of a picture: its title, tags and channel decide; a long
+ * description only counts when it is clearly about the topic ("visit our
+ * website" in a museum caption doesn't make a painting web design).
+ * `ignoreTopicTags` drops stored topic labels so they can't vouch for themselves.
+ */
+export function itemTopicScore(
+  topic: Topic,
+  it: { title?: string; description?: string; tags?: string[]; via?: string; creator?: string },
+  host?: string,
+  ignoreTopicTags = false,
+): number {
+  const tags = ignoreTopicTags ? (it.tags ?? []).filter((x) => !TOPIC_IDS.has(x.toLowerCase())) : it.tags ?? [];
+  const head = topicScore(topic, [it.title, tags.join(' '), it.via, it.creator].filter(Boolean).join(' '), host);
+  if (head >= 1) return head;
+  const desc = it.description ? topicScore(topic, it.description) : 0;
+  return desc >= 2 ? desc - 1 : 0;
+}
+
+/** Topics an item belongs to, by itemTopicScore. */
+export function categorizeItem(it: Parameters<typeof itemTopicScore>[1], host?: string): TopicId[] {
+  return TOPICS.map((t) => ({ id: t.id, s: itemTopicScore(t, it, host) }))
+    .filter((x) => x.s >= 1)
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.id);
 }
 
 /** All topics a piece of text belongs to, strongest first. */
@@ -318,6 +350,8 @@ export function categorize(text: string, host?: string): TopicId[] {
     .sort((a, b) => b.s - a.s)
     .map((x) => x.id);
 }
+
+const TOPIC_IDS = new Set<string>(TOPICS.map((t) => t.id));
 
 export function topicById(id: string): Topic | undefined {
   return BY_ID.get(id as TopicId);

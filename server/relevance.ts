@@ -1,7 +1,7 @@
 import type { WebImage, IndexedImage } from '../src/types';
 import { aiVerdict, type AiVerdict } from '../src/lib/ai';
 import { keysOf } from '../src/lib/dedupe';
-import { hasMediaIntent, isSpam, isTextScreenshot, MEDIA_SOURCES, topicScore, type Topic } from '../src/lib/categories';
+import { hasMediaIntent, isSpam, isTextScreenshot, itemTopicScore, MEDIA_SOURCES, topicScore, type Topic } from '../src/lib/categories';
 
 /**
  * The bar every result must clear before it reaches a feed:
@@ -70,7 +70,7 @@ export function itemAi(it: WebImage): AiVerdict {
   return v.verdict;
 }
 
-export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hideAi?: boolean }) {
+export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hideAi?: boolean; keepOrder?: boolean }) {
   const dropped: Record<DropReason, number> = { spam: 0, 'text-shot': 0, small: 0, 'low-quality': 0, 'off-topic': 0, repeat: 0, ai: 0, 'cross-post': 0, 'same-post': 0, series: 0 };
   const series = new Set<string>();
   const crossPosts = new Set<string>();
@@ -112,7 +112,8 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
     if (opts.topic) {
       const t = opts.topic;
       const onTopic =
-        topicScore(t, text, hostOf(it)) >= 1 ||
+        // stored topic labels can't vouch for themselves (they may come from an older, looser tagger)
+        itemTopicScore(t, it, hostOf(it), 'indexedAt' in it) >= 1 ||
         (it.source === 'arena' && !!t.arena?.some((ch) => it.via === `#${ch}`)) ||
         (!!t.visual && KEYWORD_SOURCES_TRUSTED_FOR_VISUAL.has(it.source)) ||
         it.source === 'polyhaven';
@@ -172,7 +173,7 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
     }
     kept.push(ai === 'unknown' ? it : { ...it, ai });
   }
-  return { kept: rank(kept, opts.topic, tokens), dropped };
+  return { kept: opts.keepOrder ? kept : rank(kept, opts.topic, tokens), dropped };
 }
 
 /**

@@ -218,6 +218,8 @@ export interface SourceStat {
 }
 
 export interface SearchResponse {
+  /** for like:<id> queries, the words the match was made on */
+  terms?: string[];
   query: string;
   page: number;
   /** creative topic the query was routed to, if any */

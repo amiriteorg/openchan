@@ -69,7 +69,7 @@ const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
 function startQualityWorker() {
   if (qualityStarted || process.env.OPENCHAN_QUALITY === '0') return;
   qualityStarted = true;
-  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 6, 1), 16);
+  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 8, 1), 16);
   const HOST_GAP = 350;
   const busyHosts = new Set<string>();
   const hostFreeAt = new Map<string, number>();
@@ -128,6 +128,11 @@ function startQualityWorker() {
     for (let i = 0; i < CONCURRENCY; i++) void lane();
     // a bulk crawl that was running before a restart carries on
     bulkCrawler.resume();
+    // one-time repair: near-duplicate links made with a broken bit count (fixed in 2026-12)
+    if (!indexStore.getMeta('dupeFix1')) {
+      const t0 = Date.now();
+      void indexStore.rebuildDupes().then((n) => indexStore.setMeta('dupeFix1', { at: Date.now(), ms: Date.now() - t0, dupes: n }));
+    }
   }, 5_000);
 }
 
@@ -160,6 +165,85 @@ function startPrewarm() {
   }, 8_000);
 }
 
+/** Designer filters, applied in the index (SQL) and to live results that carry the data. */
+export interface Filters {
+  color?: string;
+  shape?: 'portrait' | 'landscape' | 'square';
+  hd?: boolean;
+  kind?: 'photo' | 'graphic';
+}
+
+export const FILTER_COLOURS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'monochrome'];
+
+export function parseFilters(sp: URLSearchParams): Filters {
+  const f: Filters = {};
+  const color = (sp.get('color') || '').toLowerCase();
+  if (FILTER_COLOURS.includes(color)) f.color = color;
+  const shape = sp.get('shape');
+  if (shape === 'portrait' || shape === 'landscape' || shape === 'square') f.shape = shape;
+  if (sp.get('hd') === '1') f.hd = true;
+  const kind = sp.get('kind');
+  if (kind === 'photo' || kind === 'graphic') f.kind = kind;
+  return f;
+}
+
+const filterKey = (f: Filters) => {
+  const parts = [f.color, f.shape, f.hd ? 'hd' : '', f.kind].filter(Boolean);
+  return parts.length ? `::f=${parts.join('|')}` : '';
+};
+
+const indexFilters = (f: Filters) => ({
+  orientation: f.shape,
+  minDim: f.hd ? 1600 : undefined,
+  allTags: [f.color, f.kind].filter((x): x is string => !!x),
+});
+
+export function passesFilters(it: WebImage, f: Filters): boolean {
+  const w = Number(it.width) || 0;
+  const h = Number(it.height) || 0;
+  if ((f.hd || f.shape) && !(w && h)) return false;
+  if (f.hd && Math.max(w, h) < 1600) return false;
+  if (f.shape) {
+    const a = w / h;
+    if (f.shape === 'portrait' && !(a < 0.92)) return false;
+    if (f.shape === 'landscape' && !(a > 1.08)) return false;
+    if (f.shape === 'square' && (a < 0.92 || a > 1.08)) return false;
+  }
+  if (f.color || f.kind) {
+    // colour and kind come from the quality probe: unprobed live items can't prove it
+    const tags = (it as IndexedImage).quality?.tags;
+    if (!tags) return false;
+    if (f.color && !tags.includes(f.color)) return false;
+    if (f.kind && !tags.includes(f.kind)) return false;
+  }
+  return true;
+}
+
+/** Alternate two ranked lists (live first) so neither crowds the other out. */
+function mix<T>(a: T[], b: T[]): T[] {
+  const out: T[] = [];
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if (i < a.length) out.push(a[i]);
+    if (i < b.length) out.push(b[i]);
+  }
+  return out;
+}
+
+const PAGE_FROM_INDEX = 120;
+
+/** Free-text matches from the index: every word first, then pictures that share most of them. */
+function indexForQuery(query: string, page: number, mature: boolean, hideAi: boolean, filters: Filters): IndexedImage[] {
+  const base = { q: query, mature, hideAi, ...indexFilters(filters), limit: PAGE_FROM_INDEX };
+  const exact = indexStore.search({ ...base, offset: (page - 1) * PAGE_FROM_INDEX });
+  const words = query.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 1).length;
+  if (words < 2 || exact.items.length >= PAGE_FROM_INDEX / 2) return exact.items as IndexedImage[];
+  const exactTotal = exact.total;
+  const anyOffset = Math.max(0, (page - 1) * PAGE_FROM_INDEX - exactTotal);
+  const loose = indexStore.search({ ...base, any: true, offset: anyOffset, limit: PAGE_FROM_INDEX - exact.items.length });
+  const ids = new Set(exact.items.map((i) => i.id));
+  return [...exact.items, ...loose.items.filter((i) => !ids.has(i.id))] as IndexedImage[];
+}
+
 async function search(
   query: string,
   page: number,
@@ -167,19 +251,34 @@ async function search(
   indexOnly: boolean,
   deadlineMs = SEARCH_DEADLINE_MS,
   hideAi = false,
+  filters: Filters = {},
 ): Promise<SearchResponse> {
-  const key = `${query.toLowerCase().replace(/\s+/g, ' ')}::${page}::${mature ? 1 : 0}::${indexOnly ? 1 : 0}${hideAi ? '::noai' : ''}`;
+  const norm = query.toLowerCase().replace(/\s+/g, ' ');
+  const keyFor = (p: number, idx = indexOnly) => `${norm}::${p}::${mature ? 1 : 0}::${idx ? 1 : 0}${hideAi ? '::noai' : ''}${filterKey(filters)}`;
+  const key = keyFor(page);
   const cached = getSearch(key);
   if (cached) return cached;
   const pending = inflight.get(key);
   if (pending) return pending;
 
   const job = (async (): Promise<SearchResponse> => {
+    // "More like this": like:<item id>
+    if (query.startsWith('like:')) {
+      const limit = 60;
+      const r = indexStore.similar(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
+      const kept = gate(r.items, { query: '', hideAi, keepOrder: true }).kept.map((i) => ({ ...i, indexed: true }));
+      const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms };
+      putSearch(key, response);
+      return response;
+    }
+
     if (indexOnly) {
       const limit = 48;
       const local = indexStore.search({
         q: query,
         mature,
+        hideAi,
+        ...indexFilters(filters),
         limit,
         offset: (page - 1) * limit,
       });
@@ -232,58 +331,45 @@ async function search(
       // never let indexing break search
     }
 
+    // anything already sent on earlier pages of this query (several sources ignore paging)
+    const sent = new Set<string>();
+    for (let p = 1; p < page; p++) {
+      for (const it of searchCache.get(keyFor(p, false))?.response.results ?? []) identityKeys(it).forEach((k) => sent.add(k));
+    }
+    const unseen = (it: WebImage) => !identityKeys(it).some((k) => sent.has(k));
+    const anyFilter = !!filterKey(filters);
+
     // relevance + quality bar (see server/relevance.ts)
     const gated = gate(live, { topic, query, hideAi });
-    let fresh = gated.kept;
-    // later pages: drop anything already sent on earlier pages of this query
-    // (several sources ignore paging and resend page one)
-    if (page > 1) {
-      const sent = new Set<string>();
-      for (let p = 1; p < page; p++) {
-        const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0${hideAi ? '::noai' : ''}`);
-        for (const it of prev?.response.results ?? []) identityKeys(it).forEach((k) => sent.add(k));
-      }
-      if (sent.size) fresh = fresh.filter((it) => !identityKeys(it).some((k) => sent.has(k)));
+    const fresh = gated.kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
+
+    // the local index (a million crawled pictures, probed for quality) is searched alongside
+    let local: WebImage[] = [];
+    try {
+      const raw = topic
+        ? indexStore.search({
+            tag: topic.id,
+            mature,
+            hideAi,
+            ...indexFilters(filters),
+            minQuality: 55,
+            sort: 'quality',
+            limit: PAGE_FROM_INDEX,
+            offset: (page - 1) * PAGE_FROM_INDEX,
+          }).items
+        : indexForQuery(query, page, mature, hideAi, filters);
+      const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
+      local = gate(
+        raw.filter((i) => unseen(i) && !identityKeys(i).some((k) => liveKeys.has(k)) && (identityKeys(i).forEach((k) => liveKeys.add(k)), true)),
+        { topic, query, hideAi },
+      ).kept.map((i) => ({ ...i, indexed: true }));
+    } catch {
+      // ignore index errors
     }
+
     // keep first paint light: a page is at most 240 images
-    let results: WebImage[] = fresh.slice(0, 240);
-    let indexedCount = 0;
-    if (page > 1 && topic) {
-      // hashtag/channel sources only have one page: deeper topic pages come from the index
-      try {
-        const sent = new Set(results.flatMap((i) => identityKeys(i)));
-        for (let p = 1; p < page; p++) {
-          const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0${hideAi ? '::noai' : ''}`);
-          for (const it of prev?.response.results ?? []) identityKeys(it).forEach((k) => sent.add(k));
-        }
-        const more = indexStore.search({ tag: topic.id, mature, hideAi, minQuality: 55, sort: 'quality', limit: 120, offset: (page - 2) * 120 });
-        const extra = gate(more.items.filter((i) => !identityKeys(i).some((k) => sent.has(k))), { topic, query, hideAi }).kept.map((i) => ({ ...i, indexed: true }));
-        results = [...results, ...extra].slice(0, 240);
-        indexedCount = extra.length;
-      } catch {
-        /* ignore */
-      }
-    }
-    if (page === 1) {
-      try {
-        // the local index (crawled galleries, earlier searches, probed quality) tops page one up;
-        // topic feeds draw from items tagged with the topic and a good quality score
-        const local = topic
-          ? indexStore.search({ tag: topic.id, mature, hideAi, minQuality: 55, sort: 'quality', limit: results.length < 80 ? 80 : 36 })
-          : indexStore.search({ q: query, mature, hideAi, limit: 36 });
-        const seen = new Set(results.flatMap((i) => identityKeys(i)));
-        const extra = gate(
-          local.items.filter((i) => !identityKeys(i).some((k) => seen.has(k)) && (identityKeys(i).forEach((k) => seen.add(k)), true)),
-          { topic, query, hideAi },
-        ).kept.map((i) => ({ ...i, indexed: true }));
-        if (extra.length) {
-          results = [...results, ...extra].slice(0, 280);
-          indexedCount = extra.length;
-        }
-      } catch {
-        // ignore index errors
-      }
-    }
+    const results: WebImage[] = mix(fresh, local).slice(0, 240);
+    const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
     const response: SearchResponse = {
       query,
@@ -300,7 +386,7 @@ async function search(
     } catch {
       /* ignore */
     }
-    const warm = page === 1 && !mature && WARM_SET.has(query.toLowerCase().trim());
+    const warm = page === 1 && !mature && !anyFilter && WARM_SET.has(query.toLowerCase().trim());
     putSearch(key, response, warm ? WARM_TTL : partial ? 45_000 : undefined);
     return response;
   })();
@@ -527,7 +613,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       return true;
     }
     try {
-      const response = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide');
+      const response = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide', parseFilters(url.searchParams));
       sendJson(res, 200, response);
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : 'Search failed' });

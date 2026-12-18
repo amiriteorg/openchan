@@ -547,3 +547,14 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 
 .ai-badge { position: absolute; top: 8px; left: 8px; z-index: 2; padding: 2px 7px; border-radius: 999px; background: rgba(0,0,0,.62); color: #fff; font-size: 11px; font-weight: 750; letter-spacing: .02em; backdrop-filter: blur(6px); pointer-events: none; }
 .small { font-size: 12px; font-weight: 500; }
+
+/* designer filters: size/shape, kind, colour */
+.filter-row { display: flex; align-items: center; gap: 8px; overflow-x: auto; scrollbar-width: none; max-width: 100%; }
+.filter-row::-webkit-scrollbar { display: none; }
+.filter-row > * { flex: none; }
+.swatches { display: inline-flex; gap: 5px; padding: 5px 7px; border-radius: 999px; background: var(--raised); }
+.swatch { width: 20px; height: 20px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(127, 127, 127, 0.35); transition: transform 0.12s; }
+.swatch:hover { transform: scale(1.12); }
+.swatch.on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--primary); }
+.link-mini { font-size: 12.5px; font-weight: 600; color: var(--muted); padding: 0 6px; height: 28px; }
+.link-mini:hover { color: var(--text); }

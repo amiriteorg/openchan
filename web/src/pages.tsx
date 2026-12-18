@@ -9,6 +9,9 @@ import {
   postPins,
   search,
   submitPost,
+  COLOURS,
+  filtersKey,
+  type Filters,
   thread as loadThread,
   type Board,
   type ChanPost,
@@ -35,9 +38,19 @@ function passes(p: Pin, hd: boolean, shape: Shape) {
   return shape === 'portrait' ? a < 0.92 : shape === 'landscape' ? a > 1.08 : a >= 0.92 && a <= 1.08;
 }
 
+/** Designer filters survive navigation between searches (a colour hunt spans queries). */
+let lastFilters: Filters = {};
+
 export function Feed({ q }: { q?: string }) {
   const mature = useStore(matureStore);
   const showAi = useStore(showAiStore);
+  const [filters, setFiltersState] = useState<Filters>(lastFilters);
+  const setFilters = (f: Filters) => {
+    lastFilters = f;
+    setFiltersState(f);
+  };
+  const fk = filtersKey(filters);
+  const similar = q?.startsWith('like:');
   const [pins, setPins] = useState<Pin[]>([]);
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
@@ -64,7 +77,7 @@ export function Feed({ q }: { q?: string }) {
   useEffect(() => {
     const g = ++gen.current;
     // stale-while-revalidate: paint the last result for this query instantly
-    const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}`;
+    const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${fk}`;
     let cached: Pin[] = [];
     try {
       cached = JSON.parse(sessionStorage.getItem(cacheKey) || localStorage.getItem(cacheKey) || '[]');
@@ -76,8 +89,8 @@ export function Feed({ q }: { q?: string }) {
     setDone(false);
     setError(null);
     setBusy(!cached.length);
-    const chan = q ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
-    Promise.all([chan, search(query, 1, mature, showAi)])
+    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
+    Promise.all([chan, search(query, 1, mature, showAi, filters)])
       .then(([c, s]) => {
         if (g !== gen.current) return;
         // board posts lead the home feed, then the open web
@@ -92,14 +105,14 @@ export function Feed({ q }: { q?: string }) {
       })
       .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
       .finally(() => g === gen.current && setBusy(false));
-  }, [query, q, mature, showAi]);
+  }, [query, q, mature, showAi, fk]);
 
   const more = useCallback(() => {
     if (busy || done || page >= 8) return;
     const g = gen.current;
     const next = page + 1;
     setBusy(true);
-    search(query, next, mature, showAi)
+    search(query, next, mature, showAi, filters)
       .then((s) => {
         if (g !== gen.current) return;
         if (!s.length) setDone(true);
@@ -108,14 +121,14 @@ export function Feed({ q }: { q?: string }) {
       })
       .catch(() => setDone(true))
       .finally(() => g === gen.current && setBusy(false));
-  }, [busy, done, page, query, mature, showAi]);
+  }, [busy, done, page, query, mature, showAi, fk]);
 
-  const [hd, setHd] = useState(false);
-  const [shape, setShape] = useState<Shape>('any');
+  const hd = !!filters.hd;
+  const shape: Shape = filters.shape ?? 'any';
   const shown = useMemo(() => (hd || shape !== 'any' ? pins.filter((p) => passes(p, hd, shape)) : pins), [pins, hd, shape]);
   const { open, view } = useLightbox(shown);
   // one visual-duplicate registry per feed (new query = fresh registry)
-  const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi]);
+  const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
   return (
     <>
       <div className="chips scroll">
@@ -129,16 +142,43 @@ export function Feed({ q }: { q?: string }) {
         ))}
       </div>
       <div className="filters">
-        {q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
-        <div className="seg-mini" role="group" aria-label="Filters">
-          <button className={hd ? 'on' : ''} onClick={() => setHd(!hd)} title="Long edge 1600 px or more">
-            HD
-          </button>
-          {(['any', 'portrait', 'landscape', 'square'] as Shape[]).map((s) => (
-            <button key={s} className={shape === s ? 'on' : ''} onClick={() => setShape(s)}>
-              {s === 'any' ? 'All shapes' : s[0].toUpperCase() + s.slice(1)}
+        {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
+        <div className="filter-row">
+          <div className="seg-mini" role="group" aria-label="Size and shape">
+            <button className={hd ? 'on' : ''} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
+              HD
             </button>
-          ))}
+            {(['any', 'portrait', 'landscape', 'square'] as Shape[]).map((s) => (
+              <button key={s} className={shape === s ? 'on' : ''} onClick={() => setFilters({ ...filters, shape: s === 'any' ? undefined : s })}>
+                {s === 'any' ? 'All shapes' : s[0].toUpperCase() + s.slice(1)}
+              </button>
+            ))}
+          </div>
+          <div className="seg-mini" role="group" aria-label="Kind">
+            {(['photo', 'graphic'] as const).map((k) => (
+              <button key={k} className={filters.kind === k ? 'on' : ''} onClick={() => setFilters({ ...filters, kind: filters.kind === k ? undefined : k })}>
+                {k === 'photo' ? 'Photo' : 'Graphic'}
+              </button>
+            ))}
+          </div>
+          <div className="swatches" role="group" aria-label="Colour">
+            {COLOURS.map((c) => (
+              <button
+                key={c.id}
+                className={`swatch${filters.color === c.id ? ' on' : ''}`}
+                style={{ background: c.hex }}
+                title={c.id}
+                aria-label={c.id}
+                aria-pressed={filters.color === c.id}
+                onClick={() => setFilters({ ...filters, color: filters.color === c.id ? undefined : c.id })}
+              />
+            ))}
+          </div>
+          {fk && (
+            <button className="link-mini" onClick={() => setFilters({})}>
+              Clear
+            </button>
+          )}
         </div>
       </div>
       {error && <Empty title={error} />}

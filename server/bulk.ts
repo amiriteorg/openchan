@@ -27,7 +27,7 @@ interface LaneDef {
 
 /** Keyword sources that paginate. Gaps sit well under each API's published limits. */
 const LANES: LaneDef[] = [
-  { id: 'wikimedia', gap: 1500, pages: 20, perPage: 50 },
+  { id: 'wikimedia', gap: 5000, pages: 12, perPage: 30 },
   { id: 'openverse', gap: 5000, pages: 10, perPage: 20 },
   { id: 'europeana', gap: 3000, pages: 10, perPage: 100 },
   { id: 'artic', gap: 1200, pages: 10, perPage: 100 },
@@ -112,7 +112,7 @@ class BulkCrawler {
 
   start(opts: { target?: number } = {}): { ok: boolean; message?: string } {
     if (this.running) return { ok: false, message: 'Bulk crawl already running' };
-    this.target = Math.min(Math.max(Number(opts.target) || 1_000_000, 1000), 2_000_000);
+    this.target = Math.min(Math.max(Number(opts.target) || 1_000_000, 1000), 1_500_000);
     this.vocab = bulkVocabulary();
     this.running = true;
     this.stopRequested = false;

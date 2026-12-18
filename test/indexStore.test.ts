@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { IndexStore } from '../server/indexStore';
+import { IndexStore, hamming } from '../server/indexStore';
 import type { ImageQuality, WebImage } from '../src/types';
 
 let n = 0;
@@ -139,6 +139,74 @@ describe('IndexStore (SQLite)', () => {
     expect(store.search({ source: 'met' }).total).toBe(1);
     expect(store.search({ query: 'ALPHA' }).items[0].title).toBe('wide');
     expect(store.search({ minDim: 2500 }).items[0].title).toBe('wide');
+  });
+
+  it('falls back to any-word matching when asked', () => {
+    store.add(img({ title: 'Swiss poster' }), 'q');
+    store.add(img({ title: 'Bauhaus chair' }), 'q');
+    expect(store.search({ q: 'swiss chair' }).total).toBe(0);
+    expect(store.search({ q: 'swiss chair', any: true }).total).toBe(2);
+  });
+
+  it('requires every filter tag (colour, kind)', () => {
+    const a = img({ title: 'red graphic' });
+    const b = img({ title: 'red photo' });
+    store.add(a, 'q');
+    store.add(b, 'q');
+    store.applyQuality(a.id, quality({ tags: ['red', 'graphic'], dhash: 'aaaaaaaaaaaaaaaa' }));
+    store.applyQuality(b.id, quality({ tags: ['red', 'photo'], dhash: '5555555555555555' }));
+    expect(store.search({ allTags: ['red'] }).total).toBe(2);
+    expect(store.search({ allTags: ['red', 'graphic'] }).items.map((i) => i.id)).toEqual([a.id]);
+    expect(store.search({ q: 'red', allTags: ['photo'] }).items.map((i) => i.id)).toEqual([b.id]);
+  });
+
+  it('finds similar pictures by their distinctive words, not by the item itself', () => {
+    const seed = img({ title: 'Bauhaus exhibition poster', tags: ['bauhaus', 'typography'] });
+    store.add(seed, 'q');
+    const near = img({ title: 'Bauhaus lettering study', tags: ['typography'] });
+    const far = img({ title: 'Mountain lake at dawn' });
+    store.add(near, 'q');
+    store.add(far, 'q');
+    // filler so the shared words aren't "too common" for the 8% cut-off
+    for (let i = 0; i < 60; i++) store.add(img({ title: `filler ${i} landscape` }), 'q');
+    for (let i = 0; i < 3; i++) store.add(img({ title: `bauhaus poster ${i}`, tags: ['typography'] }), 'q');
+    const r = store.similar(seed.id);
+    const ids = r.items.map((i) => i.id);
+    expect(ids).not.toContain(seed.id);
+    expect(ids).toContain(near.id);
+    expect(ids).not.toContain(far.id);
+    expect(r.terms).toContain('bauhaus');
+  });
+
+  it('counts differing bits correctly', () => {
+    expect(hamming('0000000000000000', '0000000000000000')).toBe(0);
+    expect(hamming('0000000000000000', 'ffffffffffffffff')).toBe(64);
+    expect(hamming('0000000000000000', '000000000000000f')).toBe(4);
+    expect(hamming('8000000000000001', '0000000000000000')).toBe(2);
+  });
+
+  it('does not collapse different pictures that merely share a hash band', () => {
+    const a = img();
+    const b = img();
+    store.add(a, 'q');
+    store.add(b, 'q');
+    // same lowest 13 bits (band 0), far apart everywhere else
+    store.applyQuality(a.id, quality({ dhash: '0000000000001abc', score: 60 }));
+    store.applyQuality(b.id, quality({ dhash: 'fffffffffffe1abc', score: 70 }));
+    expect(store.get(a.id)?.dupeOf).toBeUndefined();
+    expect(store.get(b.id)?.dupeOf).toBeUndefined();
+    expect(store.qualityStats().dupes).toBe(0);
+  });
+
+  it('rebuilds near-duplicate links from stored hashes', async () => {
+    const [a, b, c] = [img(), img(), img()];
+    for (const x of [a, b, c]) store.add(x, 'q');
+    store.applyQuality(a.id, quality({ dhash: '00000000000000ff', score: 50 }));
+    store.applyQuality(b.id, quality({ dhash: '00000000000000f0', score: 80 }));
+    store.applyQuality(c.id, quality({ dhash: 'ffffffff00000000', score: 90 }));
+    expect(await store.rebuildDupes()).toBe(1);
+    expect(store.get(a.id)?.dupeOf).toBe(b.id);
+    expect(store.get(c.id)?.dupeOf).toBeUndefined();
   });
 
   it('keeps crawl cursors in meta', () => {
