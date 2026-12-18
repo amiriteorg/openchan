@@ -1,6 +1,7 @@
 import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { keysOf } from '../src/lib/dedupe';
+import { hasMediaIntent, MEDIA_SOURCES, type Topic } from '../src/lib/categories';
 import {
   USER_AGENT,
   cleanTag,
@@ -16,7 +17,12 @@ import {
 
 export interface RunOpts {
   mature: boolean;
+  /** set when the query is one of the creative topics: hashtags, channels, instances */
+  topic?: Topic;
 }
+
+/** Sources that search by hashtag/channel (they read opts.topic) rather than by keyword. */
+const TOPIC_NATIVE = new Set(['mastodon', 'pixelfed', 'misskey', 'bluesky', 'arena']);
 
 export interface SourceResult {
   items: WebImage[];
@@ -121,13 +127,20 @@ interface BskyPost {
 }
 
 const bluesky: Adapter = async (query, page, opts) => {
-  const limit = 25;
-  const params = new URLSearchParams({ q: query, limit: String(limit), sort: 'top' });
-  if (page > 1) params.set('cursor', String((page - 1) * limit));
-  const data = await fetchJson<{ posts?: BskyPost[] }>(
-    `https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?${params.toString()}`,
-    { timeout: 6000 },
+  const limit = 50;
+  // topics: hashtag searches return far more relevant image posts than plain text
+  const queries = opts.topic ? opts.topic.tags.slice(0, 3).map((t) => `#${t}`) : [query];
+  const pages = await Promise.all(
+    queries.map((q) => {
+      const params = new URLSearchParams({ q, limit: String(limit), sort: 'top' });
+      if (page > 1) params.set('cursor', String((page - 1) * limit));
+      return fetchJson<{ posts?: BskyPost[] }>(`https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?${params.toString()}`, {
+        timeout: 6000,
+      }).catch(() => ({ posts: [] as BskyPost[] }));
+    }),
   );
+  const seenPost = new Set<string>();
+  const data = { posts: pages.flatMap((p) => p.posts ?? []).filter((p) => !seenPost.has(p.uri) && (seenPost.add(p.uri), true)) };
   const items: WebImage[] = [];
   for (const post of data.posts ?? []) {
     const images = post.embed?.images ?? post.embed?.media?.images ?? [];
@@ -182,6 +195,15 @@ const ARENA_CHANNELS: { slug: string; topics: string[] }[] = [
   { slug: 'identity', topics: ['identity', 'branding', 'brand'] },
   { slug: 'branding', topics: ['branding', 'brand', 'packaging'] },
   { slug: '3d', topics: ['3d', 'render', 'cgi', 'motion'] },
+  { slug: 'poster-design', topics: ['poster', 'posters'] },
+  { slug: 'typefaces', topics: ['typography', 'typeface', 'font', 'fonts'] },
+  { slug: 'type-specimens', topics: ['typography', 'specimen', 'type'] },
+  { slug: 'swiss-design', topics: ['swiss', 'poster', 'typography', 'grid'] },
+  { slug: 'editorial', topics: ['editorial', 'magazine', 'layout'] },
+  { slug: 'interior-inspiration', topics: ['interior', 'interiors', 'furniture'] },
+  { slug: 'drawings', topics: ['drawing', 'drawings', 'illustration', 'sketch'] },
+  { slug: 'exhibition-design', topics: ['exhibition', 'signage', 'wayfinding', 'branding'] },
+  { slug: 'materials', topics: ['material', 'materials', 'texture'] },
 ];
 
 interface ArenaBlock {
@@ -216,11 +238,14 @@ async function arenaChannel(slug: string): Promise<ArenaBlock[]> {
   return blocks;
 }
 
-const arena: Adapter = async (query, page) => {
+const arena: Adapter = async (query, page, opts) => {
   if (page > 2) return { items: [] };
   const q = query.toLowerCase();
   const tokens = keywordsOf(q, 6);
-  const channels = ARENA_CHANNELS.filter((c) => c.topics.some((t) => q.includes(t) || tokens.includes(t)));
+  const channels = opts.topic
+    ? ARENA_CHANNELS.filter((c) => opts.topic!.arena?.includes(c.slug))
+    : ARENA_CHANNELS.filter((c) => c.topics.some((t) => q.includes(t) || tokens.includes(t)));
+  if (opts.topic && !channels.length) return { items: [] };
   // topical channels come back whole; otherwise match block text across all of them
   const pool = channels.length ? channels : ARENA_CHANNELS;
   const lists = await Promise.all(pool.map(async (c) => ({ c, blocks: await arenaChannel(c.slug) })));
@@ -404,10 +429,15 @@ const MASTODON_INSTANCES = ['mastodon.social', 'mastodon.online', 'mas.to'];
 
 const mastodon: Adapter = async (query, page, opts) => {
   if (page > 1) return { items: [] };
-  const tag = hashtagOf(query);
-  if (!tag) return { items: [] };
+  const tags = opts.topic ? opts.topic.tags.slice(0, 2) : [hashtagOf(query)].filter(Boolean);
+  if (!tags.length) return { items: [] };
+  // big instances × first two hashtags, plus the topic's specialist instances
+  const jobs: [string, string][] = [];
+  for (const host of MASTODON_INSTANCES.slice(0, 2)) for (const tag of tags) jobs.push([host, tag]);
+  for (const host of opts.topic?.instances ?? []) jobs.push([host, tags[0]]);
+  if (!opts.topic) jobs.push([MASTODON_INSTANCES[2], tags[0]]);
   const lists = await Promise.all(
-    MASTODON_INSTANCES.map((host) =>
+    jobs.slice(0, 7).map(([host, tag]) =>
       fetchJson<MastoStatus[]>(`https://${host}/api/v1/timelines/tag/${encodeURIComponent(tag)}?only_media=true&limit=40`, { timeout: 4500 }).catch(
         () => [] as MastoStatus[],
       ),
@@ -426,7 +456,7 @@ const mastodon: Adapter = async (query, page, opts) => {
 
 const pixelfed: Adapter = async (query, page, opts) => {
   if (page > 1) return { items: [] };
-  const tag = hashtagOf(query);
+  const tag = opts.topic ? opts.topic.tags[0] : hashtagOf(query);
   if (!tag) return { items: [] };
   const data = await fetchJson<{ tags?: { status?: MastoStatus }[] }>(
     `https://pixelfed.social/api/pixelfed/v2/discover/tag?hashtag=${encodeURIComponent(tag)}`,
@@ -487,7 +517,7 @@ interface MisskeyNote {
 
 const misskey: Adapter = async (query, page, opts) => {
   if (page > 1) return { items: [] };
-  const tag = hashtagOf(query);
+  const tag = opts.topic ? opts.topic.tags[0] : hashtagOf(query);
   if (!tag) return { items: [] };
   const res = await fetch('https://misskey.io/api/notes/search-by-tag', {
     method: 'POST',
@@ -1123,7 +1153,11 @@ const nasa: Adapter = async (query, page) => {
       source: 'nasa',
       sourceName: 'NASA',
       nativeId: d.nasa_id,
-      title: stripHtml(d.title) || 'Untitled',
+      // many NASA titles are bare photo IDs (KSC-2014-2743): use the caption's first sentence instead
+      title:
+        /^[A-Z]{2,6}[-_ ]?\d/.test(stripHtml(d.title)) && description
+          ? truncate(description.split(/(?<=\.)\s/)[0], 90)
+          : stripHtml(d.title) || 'Untitled',
       creator: truncate(stripHtml(d.secondary_creator || d.center || 'NASA'), 70) || undefined,
       date: d.date_created ? d.date_created.slice(0, 10) : undefined,
       license: 'Public domain (NASA)',
@@ -2420,21 +2454,29 @@ export async function runSources(
   opts: {
     mature?: boolean;
     sourceIds?: WebSourceId[];
+    topic?: Topic;
     /** answer after this many ms with whatever arrived; late sources go to onLate */
     deadline?: number;
     onLate?: (outcome: SourceOutcome) => void;
   } = {},
 ): Promise<SourceOutcome[]> {
-  const runOpts: RunOpts = { mature: !!opts.mature };
-  const wanted = opts.sourceIds ? new Set(opts.sourceIds) : null;
+  const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic };
+  const wanted = opts.sourceIds ? new Set(opts.sourceIds) : opts.topic ? new Set(opts.topic.sources) : null;
+  const media = hasMediaIntent(query);
   const defs = SOURCE_DEFS.filter(
-    (d) => isSourceEnabled(d) && (!wanted || wanted.has(d.id)),
+    (d) =>
+      isSourceEnabled(d) &&
+      (!wanted || wanted.has(d.id)) &&
+      // music / podcast / TV / book catalogues only answer media questions
+      (!MEDIA_SOURCES.has(d.id) || media || (opts.topic?.sources.includes(d.id) ?? false)),
   );
   const run = (def: SourceDef) =>
     (async (): Promise<SourceOutcome> => {
       const start = Date.now();
       try {
-        const res = await def.adapter(query, page, runOpts);
+        // keyword sources get the topic's search phrase; hashtag/channel sources read opts.topic
+        const q = opts.topic && !TOPIC_NATIVE.has(def.id) ? opts.topic.query ?? query : query;
+        const res = await def.adapter(q, page, runOpts);
         const items: WebImage[] = [];
         for (const it of res.items) {
           const mature = it.mature === true || classifyWebImageMature(it);

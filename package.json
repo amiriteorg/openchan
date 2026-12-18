@@ -7,7 +7,9 @@
     "dev": "vite",
     "dev:web": "vite --config web/vite.config.ts",
     "build:app": "vite build --config web/vite.config.ts",
-    "test:dedupe": "node --experimental-strip-types --no-warnings scripts/dedupe.test.mts",
+    "test": "vitest run",
+    "test:live": "OPENCHAN_LIVE=1 vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
     "build:web": "OPENCHAN_BASE=/feed/ npm run build",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
@@ -37,6 +39,7 @@
     "@vitejs/plugin-react": "^4.5.0",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "4.1.12"
   }
 }

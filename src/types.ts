@@ -218,6 +218,10 @@ export interface SourceStat {
 export interface SearchResponse {
   query: string;
   page: number;
+  /** creative topic the query was routed to, if any */
+  topic?: string;
+  /** how many candidates the relevance/quality gate removed, by reason */
+  filtered?: Record<string, number>;
   results: WebImage[];
   sources: SourceStat[];
   indexedCount?: number;

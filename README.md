@@ -67,9 +67,12 @@ To point the app at your own gate, set `OPENCHAN_ORIGIN=http://localhost:4173`.
 The full stack — jschan, MongoDB, Redis, Anubis and the gate — installs without root on a Debian machine with the scripts in [`deploy/jschan`](deploy/jschan). [`deploy/README.md`](deploy/README.md) walks through it, and [`deploy/netcup.md`](deploy/netcup.md) covers a systemd host.
 
 ```sh
-npm run test:dedupe            # image identity rules
+npm test                       # unit: image identity, topic classifier, relevance gate
+npm run test:live              # live: every topic against a running server (OPENCHAN_URL)
 (cd gate && cargo test)        # gate: accounts, scanning, routing
 ```
+
+The live suite asks each topic for results and checks what a person would notice: enough images from several sources, no duplicates, no music or book catalogues in design feeds, no ads or screenshots of text, nothing tiny, and results that are actually about the topic.
 
 ## Layout
 

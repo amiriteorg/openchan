@@ -11,6 +11,17 @@ import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
 import { hamming } from './quality';
 import { keysOf } from '../src/lib/dedupe';
+import { categorize } from '../src/lib/categories';
+
+/** Add creative-topic tags ("web design", "typography"…) from the item's own text. */
+function withTopics<T extends { title?: string; description?: string; tags?: string[]; via?: string; source?: string; sourceName?: string }>(it: T): T {
+  const host = it.source === 'web' ? (it.sourceName || '').toLowerCase() : undefined;
+  const topics = categorize([it.title, it.description, (it.tags ?? []).join(' '), it.via].filter(Boolean).join(' '), host);
+  if (!topics.length) return it;
+  const tags = it.tags ?? [];
+  const add = topics.slice(0, 3).filter((t) => !tags.includes(t));
+  return add.length ? { ...it, tags: [...tags, ...add].slice(0, 24) } : it;
+}
 import type { ImageQuality } from '../src/types';
 
 /**
@@ -84,7 +95,7 @@ class IndexStore {
       if (raw && Array.isArray(raw.items)) {
         for (const it of raw.items) {
           if (it && typeof it.id === 'string' && it.thumbUrl) {
-            const entry = { ...it, queries: Array.isArray(it.queries) ? it.queries : [] };
+            const entry = withTopics({ ...it, queries: Array.isArray(it.queries) ? it.queries : [] });
             const dup = this.findByKeys(entry);
             if (dup && dup.id !== entry.id) {
               // collapse an older duplicate into the first copy we kept
@@ -210,7 +221,7 @@ class IndexStore {
     }
     if (this.items.size >= MAX_ITEMS) this.pruneOldest(1500);
     const entry: IndexedImage = {
-      ...item,
+      ...withTopics(item),
       indexed: true,
       mature: item.mature === true ? true : undefined,
       queries: q ? [q] : [],

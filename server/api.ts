@@ -15,6 +15,8 @@ import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats } from './proxy';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
 import { analyze as analyzeQuality } from './quality';
 import { keysOf } from '../src/lib/dedupe';
+import { topicFor } from '../src/lib/categories';
+import { gate } from './relevance';
 import { webCrawler } from './webCrawler';
 import { PublicStoreError, publicStore } from './publicStore';
 
@@ -172,8 +174,10 @@ async function search(
     }
 
     let partial = false;
+    const topic = topicFor(query);
     const outcomes = await runSources(query, page, {
       mature,
+      topic,
       // keep search snappy: answer with what arrived; stragglers feed the index
       deadline: deadlineMs,
       onLate: (late) => {
@@ -202,29 +206,36 @@ async function search(
       // never let indexing break search
     }
 
+    // relevance + quality bar (see server/relevance.ts)
+    const gated = gate(live, { topic, query });
+    let fresh = gated.kept;
     // later pages: drop anything already sent on earlier pages of this query
     // (several sources ignore paging and resend page one)
-    let fresh = live;
     if (page > 1) {
       const sent = new Set<string>();
       for (let p = 1; p < page; p++) {
         const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0`);
         for (const it of prev?.response.results ?? []) [it.id, ...keysOf(it)].forEach((k) => sent.add(k));
       }
-      if (sent.size) fresh = live.filter((it) => ![it.id, ...keysOf(it)].some((k) => sent.has(k)));
+      if (sent.size) fresh = fresh.filter((it) => ![it.id, ...keysOf(it)].some((k) => sent.has(k)));
     }
     // keep first paint light: a page is at most 240 images
     let results: WebImage[] = fresh.slice(0, 240);
     let indexedCount = 0;
     if (page === 1) {
       try {
-        const local = indexStore.search({ q: query, mature, limit: 36 });
-        const seen = new Set(live.flatMap((i) => [i.id, ...keysOf(i)]));
-        const extra = local.items
-          .filter((i) => ![i.id, ...keysOf(i)].some((k) => seen.has(k)) && (keysOf(i).forEach((k) => seen.add(k)), true))
-          .map((i) => ({ ...i, indexed: true }));
+        // the local index (crawled galleries, earlier searches, probed quality) tops page one up;
+        // topic feeds draw from items tagged with the topic and a good quality score
+        const local = topic
+          ? indexStore.search({ tag: topic.id, mature, minQuality: 55, sort: 'quality', limit: results.length < 80 ? 80 : 36 })
+          : indexStore.search({ q: query, mature, limit: 36 });
+        const seen = new Set(results.flatMap((i) => [i.id, ...keysOf(i)]));
+        const extra = gate(
+          local.items.filter((i) => ![i.id, ...keysOf(i)].some((k) => seen.has(k)) && (keysOf(i).forEach((k) => seen.add(k)), true)),
+          { topic, query },
+        ).kept.map((i) => ({ ...i, indexed: true }));
         if (extra.length) {
-          results = [...live, ...extra];
+          results = [...results, ...extra].slice(0, 280);
           indexedCount = extra.length;
         }
       } catch {
@@ -235,6 +246,8 @@ async function search(
     const response: SearchResponse = {
       query,
       page,
+      topic: topic?.id,
+      filtered: gated.dropped,
       results,
       sources,
       indexedCount,
