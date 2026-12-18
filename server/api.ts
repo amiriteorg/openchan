@@ -13,7 +13,8 @@ import type {
 import { crawler } from './crawler';
 import { bulkCrawler } from './bulk';
 import { indexStore } from './indexStore';
-import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats } from './proxy';
+import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, prefetchImages } from './proxy';
+import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
 import { analyze as analyzeQuality } from './quality';
 import { keysOf } from '../src/lib/dedupe';
@@ -157,7 +158,9 @@ function startPrewarm() {
     // refresh when missing or older than ~25 min; nobody waits, so allow slow sources
     if (!entry || Date.now() - entry.at > 25 * 60 * 1000) {
       searchCache.delete(key);
-      await search(topic, 1, false, false, 9000, true).catch(() => {});
+      const r = await search(topic, 1, false, false, 9000, true).catch(() => null);
+      // the topic chips are the most-visited pages: keep their pictures cached too
+      if (r) warmResultImages(r.results);
     }
   };
   setTimeout(function loop() {
@@ -244,6 +247,19 @@ function indexForQuery(query: string, page: number, mature: boolean, hideAi: boo
   return [...exact.items, ...loose.items.filter((i) => !ids.has(i.id))] as IndexedImage[];
 }
 
+/**
+ * Get the page's images into the cache while the browser is still laying out
+ * the grid: every tile at the size phones and retina screens ask for, and the
+ * viewer image for the first few (the ones people open).
+ */
+function warmResultImages(results: WebImage[]) {
+  const jobs: { url: string; any: boolean; width: number }[] = [];
+  results.slice(0, 30).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
+  results.slice(0, 4).forEach((it) => jobs.push({ ...fullOrigin(it), width: FULL_WIDTH }));
+  results.slice(30, 120).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
+  prefetchImages(jobs);
+}
+
 async function search(
   query: string,
   page: number,
@@ -252,10 +268,17 @@ async function search(
   deadlineMs = SEARCH_DEADLINE_MS,
   hideAi = false,
   filters: Filters = {},
+  /** index half only (no live sources): the app paints this first, then appends the full page */
+  fast = false,
 ): Promise<SearchResponse> {
   const norm = query.toLowerCase().replace(/\s+/g, ' ');
   const keyFor = (p: number, idx = indexOnly) => `${norm}::${p}::${mature ? 1 : 0}::${idx ? 1 : 0}${hideAi ? '::noai' : ''}${filterKey(filters)}`;
-  const key = keyFor(page);
+  const key = keyFor(page) + (fast ? '::fast' : '');
+  // a finished full page is better than the fast half
+  if (fast) {
+    const full = getSearch(keyFor(page));
+    if (full) return full;
+  }
   const cached = getSearch(key);
   if (cached) return cached;
   const pending = inflight.get(key);
@@ -296,7 +319,7 @@ async function search(
 
     let partial = false;
     const topic = topicFor(query);
-    const outcomes = await runSources(query, page, {
+    const outcomes = fast ? [] : await runSources(query, page, {
       mature,
       topic,
       // keep search snappy: answer with what arrived; stragglers feed the index
@@ -322,14 +345,17 @@ async function search(
       error: o.error,
     }));
 
-    // Index everything we just fetched so future searches can fall back on it.
-    try {
-      indexStore.transaction(() => {
-        for (const item of live) indexStore.add(item, query, page);
-      });
-    } catch {
-      // never let indexing break search
-    }
+    // Index everything we just fetched so future searches can fall back on it,
+    // after the answer has gone out (the page doesn't need it)
+    setImmediate(() => {
+      try {
+        indexStore.transaction(() => {
+          for (const item of live) indexStore.add(item, query, page);
+        });
+      } catch {
+        // never let indexing break search
+      }
+    });
 
     // anything already sent on earlier pages of this query (several sources ignore paging)
     const sent = new Set<string>();
@@ -618,8 +644,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       return true;
     }
     try {
-      const response = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide', parseFilters(url.searchParams));
+      const fast = url.searchParams.get('fast') === '1';
+      const response = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide', parseFilters(url.searchParams), fast);
       sendJson(res, 200, response);
+      warmResultImages(response.results);
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : 'Search failed' });
     }

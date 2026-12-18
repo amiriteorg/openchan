@@ -285,7 +285,11 @@ img { display: block; max-width: 100%; }
 /* ---------- lightbox ---------- */
 .lb { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.94); display: grid; place-items: center; padding: 16px 16px 84px; animation: fade 0.15s ease; }
 @keyframes fade { from { opacity: 0; } }
-.lb-img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; cursor: zoom-out; }
+/* viewer: a frame of the picture's shape; the grid tile fills it at once, the full image fades in on top */
+.lb-frame { --a: 1; --room-w: calc(100vw - 32px); --room-h: calc(100dvh - 100px); position: relative; aspect-ratio: var(--a); width: min(var(--room-w), calc(var(--room-h) * var(--a))); cursor: zoom-out; }
+.lb-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; border-radius: 6px; }
+.lb-img { opacity: 0; transition: opacity 0.18s ease; }
+.lb-img.in { opacity: 1; }
 .lb-bar {
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.75) 45%);
   position: fixed;
@@ -507,6 +511,7 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 
   /* viewer: actions within thumb reach, save + close first */
   .lb { padding: 8px 8px calc(84px + env(safe-area-inset-bottom)); }
+  .lb-frame { --room-w: calc(100vw - 16px); --room-h: calc(100dvh - 92px - env(safe-area-inset-bottom)); }
   .lb-meta { display: none; }
   .lb-bar { justify-content: center; }
   .lb-actions { gap: 6px; }

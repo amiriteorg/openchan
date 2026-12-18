@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
 import { hashImage } from './visualdup';
@@ -389,11 +389,22 @@ export function Tile({
       className="tile"
       style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
     >
-      <button className="hit" onClick={onOpen} aria-label={pin.title}>
+      <button
+        className="hit"
+        onClick={onOpen}
+        aria-label={pin.title}
+        // the viewer image starts loading on intent: a hovering mouse or a finger touching down
+        onPointerEnter={(e) => {
+          if (e.pointerType !== 'mouse') return;
+          const t = setTimeout(() => warmFull(pin), 120);
+          e.currentTarget.addEventListener('pointerleave', () => clearTimeout(t), { once: true });
+        }}
+        onTouchStart={() => warmFull(pin)}
+      >
         <img
           src={pin.thumb}
           srcSet={pin.srcset}
-          sizes="(max-width: 640px) 50vw, 300px"
+          sizes={GRID_SIZES}
           alt=""
           loading={index < 8 ? 'eager' : 'lazy'}
           fetchPriority={index < 4 ? 'high' : 'auto'}
@@ -428,7 +439,37 @@ export function Tile({
   );
 }
 
+/* ---------- image warming ---------- */
+
+const warmed = new Set<string>();
+/** Start loading the viewer image before it's opened (hover on desktop, touch on phones). */
+export function warmFull(pin: Pin) {
+  if (warmed.has(pin.full)) return;
+  warmed.add(pin.full);
+  if (warmed.size > 400) warmed.delete(warmed.values().next().value as string);
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = pin.full;
+}
+
 /* ---------- lightbox ---------- */
+
+const GRID_SIZES = '(max-width: 640px) 50vw, 300px';
+
+/**
+ * The viewer shows the grid tile at once (the browser already has it, same
+ * srcset and sizes), then fades the full-size image in over it.
+ */
+function LbImage({ pin, style, onClick }: { pin: Pin; style?: CSSProperties; onClick: () => void }) {
+  const [ready, setReady] = useState(false);
+  const a = Math.min(4, Math.max(0.25, pinAspect(pin)));
+  return (
+    <div className="lb-frame" style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
+      {!ready && pin.srcset && <img className="lb-ph" src={pin.thumb} srcSet={pin.srcset} sizes={GRID_SIZES} alt="" decoding="async" />}
+      <img className={`lb-img${ready ? ' in' : ''}`} src={pin.full} alt={pin.title} decoding="async" onLoad={() => setReady(true)} />
+    </div>
+  );
+}
 
 export function useLightbox(pins: Pin[]) {
   const [index, setIndex] = useState<number | null>(null);
@@ -469,8 +510,8 @@ function Lightbox({
     };
   });
   useEffect(() => {
-    // warm the neighbours
-    [pins[index + 1], pins[index - 1]].forEach((p) => p && (new Image().src = p.full));
+    // warm the neighbours (two ahead: swiping forward is the common case)
+    [pins[index + 1], pins[index + 2], pins[index - 1]].forEach((p) => p && warmFull(p));
   }, [index, pins]);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const lastTap = useRef(0);
@@ -500,11 +541,9 @@ function Lightbox({
       }}
       style={drag ? { background: `rgba(0,0,0,${Math.max(0.3, 0.94 - drag / 500)})` } : undefined}
     >
-      <img
+      <LbImage
         key={pin.id}
-        className="lb-img"
-        src={pin.full}
-        alt={pin.title}
+        pin={pin}
         style={drag ? { transform: `translateY(${drag}px) scale(${Math.max(0.85, 1 - drag / 1500)})` } : undefined}
         onClick={() => {
           // double-tap saves (phones); a single click/tap closes on desktop

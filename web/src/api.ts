@@ -1,4 +1,5 @@
 import { imageKey, keysOf } from '../../src/lib/dedupe';
+import { FULL_WIDTH, GRID_WIDTH, GRID_WIDTHS, fullOrigin, gridOrigin, proxyPath } from '../../src/lib/gridImage';
 
 /* Data layer: one Pin shape for everything the grid shows, whether it comes
    from the open-web search API or from a jschan board. */
@@ -89,7 +90,7 @@ interface WebImage {
 }
 
 /** Sources whose images live on arbitrary hosts (fediverse instances, crawls). */
-const ANY_HOST = new Set(['web', 'mastodon', 'pixelfed', 'lemmy', 'misskey']);
+
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers: { Accept: 'application/json', ...(init?.headers || {}) } });
@@ -97,20 +98,18 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-const proxied = (url: string, w: number, any = false) =>
-  `/api/img?url=${encodeURIComponent(url)}${any ? '&any=1' : ''}&w=${w}`;
 
 function webPin(it: WebImage): Pin {
   const local = it.thumbUrl.startsWith('/');
   const chan = it.source === 'openchan' ? it.pageUrl.match(/^\/(\w+)\/thread\/(\d+)\.html/) : null;
-  const any = ANY_HOST.has(it.source);
+  const grid = gridOrigin(it);
+  const big = fullOrigin(it);
   return {
     id: it.id,
-    thumb: local ? it.thumbUrl : proxied(it.thumbUrl || it.fullUrl, 480, any),
-    srcset: local
-      ? undefined
-      : [240, 360, 480, 720].map((w) => `${proxied(it.thumbUrl || it.fullUrl, w, any)} ${w}w`).join(', '),
-    full: it.fullUrl.startsWith('/') ? it.fullUrl : proxied(it.fullUrl || it.thumbUrl, 1600, any),
+    // the server pre-caches exactly these variants (src/lib/gridImage.ts)
+    thumb: local ? it.thumbUrl : proxyPath(grid.url, GRID_WIDTH, grid.any),
+    srcset: local ? undefined : GRID_WIDTHS.map((w) => `${proxyPath(grid.url, w, grid.any)} ${w}w`).join(', '),
+    full: it.fullUrl.startsWith('/') ? it.fullUrl : proxyPath(big.url, FULL_WIDTH, big.any),
     w: it.width,
     h: it.height,
     title: it.title,
@@ -159,8 +158,10 @@ export const COLOURS: { id: string; hex: string }[] = [
 
 export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind].filter(Boolean).join('|');
 
-export async function search(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}): Promise<Pin[]> {
+export async function search(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}, fast = false): Promise<Pin[]> {
   const p = new URLSearchParams({ q, page: String(page) });
+  // fast: the index half of the page only (~0.1 s), painted while live sources answer
+  if (fast) p.set('fast', '1');
   if (mature) p.set('mature', '1');
   if (!showAi) p.set('ai', 'hide');
   if (f.color) p.set('color', f.color);

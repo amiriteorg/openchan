@@ -90,8 +90,20 @@ export function Feed({ q }: { q?: string }) {
     setError(null);
     setBusy(!cached.length);
     const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
+    // searches paint the index half at once; live sources' pictures join at the end when they arrive
+    let full = false;
+    if (q && !similar && !cached.length) {
+      search(query, 1, mature, showAi, filters, true)
+        .then((s) => {
+          if (g !== gen.current || full || !s.length) return;
+          addPins(s);
+          setBusy(false);
+        })
+        .catch(() => {});
+    }
     Promise.all([chan, search(query, 1, mature, showAi, filters)])
       .then(([c, s]) => {
+        full = true;
         if (g !== gen.current) return;
         // board posts lead the home feed, then the open web
         const fresh = [...c.slice(0, 12), ...s];

@@ -1,4 +1,6 @@
 import sharp from 'sharp';
+import { seedVariant } from './proxy';
+import { GRID_WIDTH, gridOrigin } from '../src/lib/gridImage';
 import type { ImageQuality, IndexedImage } from '../src/types';
 import { USER_AGENT, safeFetch } from './util';
 import { aiFromBytes, aiVerdict } from '../src/lib/ai';
@@ -98,7 +100,7 @@ function hueName(r: number, g: number, b: number): string {
   return 'pink';
 }
 
-export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 'referer'>): Promise<ImageQuality> {
+export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 'referer' | 'source'>): Promise<ImageQuality> {
   const url = item.fullUrl || item.thumbUrl;
   if (!url || !/^https?:/.test(url)) throw new Error('no remote url');
   const buf = await download(url, item.referer);
@@ -107,6 +109,9 @@ export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 
   const width = meta.autoOrient?.width ?? meta.width ?? 0;
   const height = meta.autoOrient?.height ?? meta.height ?? 0;
   if (!width || !height) throw new Error('not an image');
+  // we hold the picture now: leave its grid tile in the image cache for later
+  const grid = gridOrigin(item);
+  void seedVariant(grid.url, grid.any, buf, `image/${meta.format ?? 'jpeg'}`, GRID_WIDTH).catch(() => false);
 
   const base = sharp(buf, { failOn: 'none', animated: false, limitInputPixels: 268_000_000 }).rotate();
   const [grey, small, hashPx, stats] = await Promise.all([

@@ -22,8 +22,9 @@ import { stripTracking } from '../src/lib/dedupe';
  *   lightbox asks for a larger width. GIF/SVG pass through untouched.
  *
  * Cache layers:
- *   1. In-memory LRU for resized variants (190 MB) + raw upstream buffers (96 MB).
- *   2. On-disk cache under data/image-cache (survives restarts, capped at 600 MB).
+ *   1. In-memory LRU for resized variants (320 MB) + raw upstream buffers (96 MB).
+ *   2. On-disk cache under data/image-cache (survives restarts; 6 GB by default,
+ *      OPENCHAN_IMG_CACHE_MB), least recently used out first.
  *   3. Browser / Service Worker cache via immutable Cache-Control + ETag.
  * Concurrent requests for the same URL/variant are coalesced into one fetch.
  */
@@ -132,10 +133,10 @@ interface RawImage {
   type: string;
 }
 
-const MAX_BYTES = 190 * 1024 * 1024;
+const MAX_BYTES = 320 * 1024 * 1024;
 const MAX_RAW_BYTES = 96 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-const MAX_DISK_BYTES = 600 * 1024 * 1024;
+const MAX_DISK_BYTES = (Number(process.env.OPENCHAN_IMG_CACHE_MB) || 6144) * 1024 * 1024;
 const DISK_DIR = path.join(process.cwd(), 'data', 'image-cache');
 
 const cache = new Map<string, CacheEntry>();
@@ -144,7 +145,7 @@ let cachedBytes = 0;
 const rawCache = new Map<string, RawImage>();
 let rawCachedBytes = 0;
 
-const stats = { memoryHits: 0, diskHits: 0, misses: 0, upstreamFailures: 0, diskBytes: 0, diskWrites: 0, contentDedupeHits: 0 };
+const stats = { memoryHits: 0, diskHits: 0, misses: 0, upstreamFailures: 0, diskBytes: 0, diskWrites: 0, contentDedupeHits: 0, prefetched: 0, seeded: 0 };
 
 /*
  * Content addressing: a variant is stored once per (sha256 of the original
@@ -254,7 +255,34 @@ async function readDisk(key: string): Promise<CacheEntry | null> {
   }
 }
 
-let diskWritesSincePrune = 0;
+/*
+ * Disk budget. The directory is scanned once at startup into an in-memory
+ * index (oldest first); after that every write and hit just updates the index,
+ * so pruning never has to re-list a directory of a hundred thousand files.
+ */
+const diskIndex = new Map<string, number>();
+let diskIndexReady = false;
+let pruning = false;
+
+function noteDisk(base: string, bytes: number) {
+  const prev = diskIndex.get(base);
+  if (prev !== undefined) {
+    stats.diskBytes -= prev;
+    diskIndex.delete(base);
+  }
+  diskIndex.set(base, bytes);
+  stats.diskBytes += bytes;
+  if (diskIndexReady && stats.diskBytes > MAX_DISK_BYTES) void pruneDisk();
+}
+
+function touchDisk(key: string) {
+  const base = diskKey(key);
+  const bytes = diskIndex.get(base);
+  if (bytes === undefined) return;
+  diskIndex.delete(base);
+  diskIndex.set(base, bytes);
+}
+
 async function writeDisk(key: string, entry: CacheEntry): Promise<void> {
   try {
     await fs.mkdir(DISK_DIR, { recursive: true });
@@ -266,62 +294,60 @@ async function writeDisk(key: string, entry: CacheEntry): Promise<void> {
       diskMetaFile(key),
       JSON.stringify({ type: entry.type, etag: entry.etag, at: Date.now(), bytes: entry.bytes }),
     );
-    stats.diskBytes += entry.bytes;
     stats.diskWrites++;
-    diskWritesSincePrune++;
-    if (diskWritesSincePrune >= 40 || stats.diskBytes > MAX_DISK_BYTES) {
-      diskWritesSincePrune = 0;
-      void pruneDisk();
-    }
+    noteDisk(base, entry.bytes);
   } catch {
     // Disk is best-effort — memory cache still works.
   }
 }
 
+/** Drop least-recently-used files until the cache is back under 85% of its budget. */
 async function pruneDisk(): Promise<void> {
+  if (pruning) return;
+  pruning = true;
+  try {
+    for (const [base, bytes] of diskIndex) {
+      if (stats.diskBytes <= MAX_DISK_BYTES * 0.85) break;
+      diskIndex.delete(base);
+      stats.diskBytes -= bytes;
+      await fs.rm(path.join(DISK_DIR, `${base}.bin`), { force: true }).catch(() => {});
+      await fs.rm(path.join(DISK_DIR, `${base}.json`), { force: true }).catch(() => {});
+    }
+  } finally {
+    pruning = false;
+  }
+}
+
+/** One pass over the directory at startup: sizes and ages into the index, stale aliases out. */
+async function scanDisk(): Promise<void> {
   try {
     const names = await fs.readdir(DISK_DIR);
-    // aliases are tiny; drop ones older than 30 days (they re-create on demand)
-    const cutoff = Date.now() - 30 * 86400_000;
-    await Promise.all(
-      names
-        .filter((n) => n.endsWith('.alias'))
-        .map(async (n) => {
-          const f = path.join(DISK_DIR, n);
-          const st = await fs.stat(f).catch(() => null);
-          if (st && st.mtimeMs < cutoff) await fs.rm(f, { force: true }).catch(() => {});
+    const aliasCutoff = Date.now() - 30 * 86400_000;
+    const found: { base: string; size: number; mtime: number }[] = [];
+    for (let i = 0; i < names.length; i += 500) {
+      await Promise.all(
+        names.slice(i, i + 500).map(async (n) => {
+          const isBin = n.endsWith('.bin');
+          if (!isBin && !n.endsWith('.alias')) return;
+          const st = await fs.stat(path.join(DISK_DIR, n)).catch(() => null);
+          if (!st) return;
+          if (isBin) found.push({ base: n.slice(0, -4), size: st.size, mtime: st.mtimeMs });
+          else if (st.mtimeMs < aliasCutoff) await fs.rm(path.join(DISK_DIR, n), { force: true }).catch(() => {});
         }),
-    );
-    const files = names.filter((n) => n.endsWith('.bin'));
-    if (!files.length) return;
-    const entries = await Promise.all(
-      files.map(async (name) => {
-        try {
-          const st = await fs.stat(path.join(DISK_DIR, name));
-          return { name, size: st.size, mtime: st.mtimeMs };
-        } catch {
-          return null;
-        }
-      }),
-    );
-    const live = entries.filter((e): e is NonNullable<typeof e> => !!e);
-    let total = live.reduce((sum, e) => sum + e.size, 0);
-    if (total <= MAX_DISK_BYTES) {
-      stats.diskBytes = total;
-      return;
+      );
     }
-    live.sort((a, b) => a.mtime - b.mtime);
-    for (const file of live) {
-      if (total <= MAX_DISK_BYTES * 0.85) break;
-      const base = file.name.replace(/\.bin$/, '');
-      await fs.rm(path.join(DISK_DIR, file.name), { force: true }).catch(() => {});
-      await fs.rm(path.join(DISK_DIR, `${base}.json`), { force: true }).catch(() => {});
-      total -= file.size;
-    }
-    stats.diskBytes = total;
+    found.sort((a, b) => a.mtime - b.mtime);
+    // entries written while scanning are newer than anything found on disk
+    const written = [...diskIndex];
+    diskIndex.clear();
+    stats.diskBytes = 0;
+    for (const f of found) noteDisk(f.base, f.size);
+    for (const [base, bytes] of written) noteDisk(base, bytes);
   } catch {
-    // ignore
+    // no cache directory yet
   }
+  diskIndexReady = true;
+  if (stats.diskBytes > MAX_DISK_BYTES) await pruneDisk();
 }
 
 export function getProxyCacheStats() {
@@ -331,12 +357,15 @@ export function getProxyCacheStats() {
     rawEntries: rawCache.size,
     rawBytes: rawCachedBytes,
     aliases: aliases.size,
+    diskFiles: diskIndex.size,
+    diskBudget: MAX_DISK_BYTES,
+    warmQueue: warmQueue.length,
     ...stats,
   };
 }
 
-/** Warm the disk size counter in the background at module load. */
-void pruneDisk();
+/** Build the disk index in the background at module load. */
+void scanDisk();
 
 /* ------------------------------------------------------------------ */
 /* Relay + resize                                                      */
@@ -519,6 +548,7 @@ async function relay(
     if (aliased) {
       const hit = getCached(aliased) ?? (await readDisk(aliased));
       if (hit) {
+        touchDisk(aliased);
         putCached(aliased, hit);
         stats.diskHits++;
         return { ok: true, body: hit.body, type: hit.type, etag: hit.etag, cache: 'disk' };
@@ -593,4 +623,88 @@ export async function fetchAnyImage(
     cacheKey: variantKey(base, transform),
     transform,
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Pre-caching                                                         */
+/* ------------------------------------------------------------------ */
+
+const gridTransform = (width: number): ImageTransform => ({ width, quality: undefined, format: 'webp' });
+
+interface WarmJob {
+  url: string;
+  any: boolean;
+  width: number;
+  at: number;
+}
+
+const warmQueue: WarmJob[] = [];
+const warmQueued = new Set<string>();
+let warmActive = 0;
+const WARM_CONCURRENCY = 6;
+const WARM_QUEUE_MAX = 3000;
+const WARM_STALE_MS = 90_000;
+
+/**
+ * Fetch and resize images into the cache before the browser asks for them
+ * (search results below the fold, the next page). Newest requests go first:
+ * a fresh search matters more than the tail of an old one.
+ */
+export function prefetchImages(jobs: { url: string; any: boolean; width: number }[]) {
+  const now = Date.now();
+  const fresh: WarmJob[] = [];
+  for (const j of jobs) {
+    if (!j.url || !/^https?:/.test(j.url)) continue;
+    const id = `${j.any ? 1 : 0}:${j.width}:${j.url}`;
+    if (warmQueued.has(id)) continue;
+    warmQueued.add(id);
+    fresh.push({ ...j, at: now });
+  }
+  warmQueue.unshift(...fresh);
+  while (warmQueue.length > WARM_QUEUE_MAX) {
+    const old = warmQueue.pop()!;
+    warmQueued.delete(`${old.any ? 1 : 0}:${old.width}:${old.url}`);
+  }
+  pumpWarm();
+}
+
+function pumpWarm() {
+  while (warmActive < WARM_CONCURRENCY && warmQueue.length) {
+    const j = warmQueue.shift()!;
+    const id = `${j.any ? 1 : 0}:${j.width}:${j.url}`;
+    if (Date.now() - j.at > WARM_STALE_MS) {
+      warmQueued.delete(id);
+      continue;
+    }
+    warmActive++;
+    const t = gridTransform(j.width);
+    (j.any ? fetchAnyImage(j.url, undefined, t) : fetchProxiedImage(j.url, t))
+      .catch(() => null)
+      .finally(() => {
+        warmActive--;
+        warmQueued.delete(id);
+        stats.prefetched++;
+        pumpWarm();
+      });
+  }
+}
+
+/**
+ * Store a grid variant from bytes we already downloaded (the quality probe
+ * fetches every indexed picture once), under the exact key /api/img will look
+ * up for `url`. Skips when that variant is already cached.
+ */
+export async function seedVariant(url: string, any: boolean, buf: Buffer, type: string, width: number): Promise<boolean> {
+  const raw = stripTracking(url);
+  if (any ? !isAnyImageUrl(raw) : !isAllowedImageUrl(raw)) return false;
+  const transform = gridTransform(width);
+  const key = variantKey(any ? `any::${raw}` : raw, transform);
+  if (aliases.has(key) || (await readAlias(key))) return false;
+  const contentKey = variantKey(`c:${crypto.createHash('sha256').update(buf).digest('hex')}`, transform);
+  const shaped = await shapeImage(buf, type, transform);
+  const entry: CacheEntry = { body: shaped.body, type: shaped.type, bytes: shaped.body.byteLength, etag: makeEtag(contentKey) };
+  await writeDisk(contentKey, entry);
+  await writeAlias(key, contentKey);
+  stats.seeded++;
+  return true;
 }
