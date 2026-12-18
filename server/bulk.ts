@@ -1,7 +1,10 @@
 import type { WebImage, WebSourceId } from '../src/types';
 import { TOPICS, isSpam, isTextScreenshot } from '../src/lib/categories';
 import { indexStore } from './indexStore';
-import { getSourceInfos, runSources } from './sources';
+import { ARENA_CHANNELS, getSourceInfos, runSources } from './sources';
+import { ARENA_API, arenaHeaders, arenaImage, channelsIn, type V3Page } from './arena';
+import { classifyWebImageMature } from '../src/lib/webCrawl';
+import { fetchJson } from './util';
 import { bulkVocabulary } from './bulkVocab';
 import { textOf } from './relevance';
 
@@ -28,7 +31,8 @@ interface LaneDef {
 /** Keyword sources that paginate. Gaps sit well under each API's published limits. */
 const LANES: LaneDef[] = [
   { id: 'wikimedia', gap: 5000, pages: 12, perPage: 30 },
-  { id: 'openverse', gap: 5000, pages: 10, perPage: 20 },
+  // Openverse stops at 240 results a query: four pages of 50
+  { id: 'openverse', gap: 6000, pages: 4, perPage: 50 },
   { id: 'europeana', gap: 3000, pages: 10, perPage: 100 },
   { id: 'artic', gap: 1200, pages: 10, perPage: 100 },
   { id: 'cleveland', gap: 1200, pages: 10, perPage: 100 },
@@ -51,6 +55,11 @@ const SOCIAL: WebSourceId[] = ['mastodon', 'pixelfed', 'misskey', 'bluesky', 'le
 const SOCIAL_ROUND_MS = 30 * 60 * 1000;
 const MIN_SIDE = 500;
 
+/** Are.na channel walk: pages of 100 per channel, how deep to follow links, how big the to-do list may grow. */
+const ARENA_PAGES = 20;
+const ARENA_DEPTH = 5;
+const ARENA_QUEUE_MAX = 100_000;
+
 interface Cursor {
   qi: number;
   page: number;
@@ -67,6 +76,8 @@ interface LaneState {
   errors: number;
   backoffUntil: number;
   lastError?: string;
+  /** what the lane is reading now, when it isn't a vocabulary term */
+  current?: string;
   done: boolean;
 }
 
@@ -106,13 +117,13 @@ class BulkCrawler {
       etaHours: rate && rate > 0 ? Math.round(((this.target - size) / rate) * 10) / 10 : null,
       vocabulary: this.vocab.length,
       socialRounds: this.socialRounds,
-      lanes: [...this.lanes.values()].map((l) => ({ ...l, query: this.vocab[l.qi] ?? null })),
+      lanes: [...this.lanes.values()].map(({ current, ...l }) => ({ ...l, query: current ?? this.vocab[l.qi] ?? null })),
     };
   }
 
   start(opts: { target?: number } = {}): { ok: boolean; message?: string } {
     if (this.running) return { ok: false, message: 'Bulk crawl already running' };
-    this.target = Math.min(Math.max(Number(opts.target) || 1_000_000, 1000), 1_500_000);
+    this.target = Math.min(Math.max(Number(opts.target) || 1_000_000, 1000), 3_000_000);
     this.vocab = bulkVocabulary();
     this.running = true;
     this.stopRequested = false;
@@ -133,6 +144,7 @@ class BulkCrawler {
       void this.runLane(def, lane);
     }
     void this.runSocial();
+    void this.runArena();
     return { ok: true };
   }
 
@@ -164,6 +176,84 @@ class BulkCrawler {
     return indexStore.size >= this.target;
   }
 
+  /**
+   * Walk Are.na's channel graph: read each channel's images, queue the channels
+   * nested in it and the channels it is connected to (design-sounding names only),
+   * shallowest and biggest first. One request at a time, well under the API limit.
+   */
+  private async runArena() {
+    const counts = indexStore.queueCounts('arena');
+    const lane: LaneState = {
+      id: 'arena', label: 'Are.na channels', qi: counts.done, page: 1, requests: 0, found: 0, added: 0, errors: 0,
+      backoffUntil: 0, done: false,
+    };
+    this.lanes.set('arena', lane);
+    indexStore.queuePush(
+      'arena',
+      ARENA_CHANNELS.map((c) => ({ key: c.slug, title: c.slug.replace(/-/g, ' '), depth: 0, weight: 1_000_000 })),
+    );
+    const gap = process.env.ARENA_TOKEN ? 1500 : 5000;
+    while (!this.stopRequested && !this.full) {
+      await this.sleep(Math.max(gap, lane.backoffUntil - Date.now()));
+      if (this.stopRequested) break;
+      const ch = indexStore.queueNext('arena');
+      if (!ch) {
+        lane.done = true;
+        break;
+      }
+      lane.current = ch.page > 0 ? `${ch.title} · page ${ch.page}` : `${ch.title} · links`;
+      lane.page = Math.max(ch.page, 1);
+      lane.requests++;
+      const follow = (found: { slug: string; title: string; blocks: number }[]) => {
+        if (ch.depth + 1 > ARENA_DEPTH || indexStore.queueCounts('arena').todo > ARENA_QUEUE_MAX) return;
+        indexStore.queuePush(
+          'arena',
+          found.map((c) => ({ key: c.slug, title: c.title, depth: ch.depth + 1, weight: c.blocks })),
+        );
+      };
+      try {
+        if (ch.page > 0) {
+          const data = await fetchJson<V3Page>(
+            `${ARENA_API}/channels/${encodeURIComponent(ch.key)}/contents?per=100&page=${ch.page}`,
+            { timeout: 15_000, headers: arenaHeaders() },
+          );
+          const items: WebImage[] = [];
+          for (const b of data.data ?? []) {
+            const it = arenaImage(b, { slug: ch.key, title: ch.title }, ch.title);
+            if (it && !classifyWebImageMature(it)) items.push(it);
+          }
+          lane.found += items.length;
+          lane.added += this.ingest(items, ch.title, ch.page);
+          follow(channelsIn(data));
+          const more = data.meta?.has_more_pages && ch.page < ARENA_PAGES;
+          indexStore.queueUpdate('arena', ch.key, more ? ch.page + 1 : 0, false);
+        } else {
+          const data = await fetchJson<V3Page>(
+            `${ARENA_API}/channels/${encodeURIComponent(ch.key)}/connections?per=100`,
+            { timeout: 15_000, headers: arenaHeaders() },
+          );
+          follow(channelsIn(data));
+          indexStore.queueUpdate('arena', ch.key, 0, true);
+          lane.qi++;
+        }
+        lane.lastError = undefined;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'error';
+        lane.errors++;
+        lane.lastError = msg;
+        if (/HTTP (401|403|404|410)/.test(msg)) {
+          // gone or private: skip it
+          indexStore.queueUpdate('arena', ch.key, 0, true);
+          lane.qi++;
+        } else {
+          const wait = /HTTP 429/.test(msg) ? 5 * 60_000 : 60_000;
+          lane.backoffUntil = Date.now() + Math.min(wait * Math.min(lane.errors, 4), 30 * 60_000);
+        }
+      }
+    }
+    this.maybeFinish();
+  }
+
   private ingest(items: WebImage[], query: string, page: number): number {
     let added = 0;
     indexStore.transaction(() => {
@@ -180,6 +270,11 @@ class BulkCrawler {
       const wait = Math.max(def.gap, lane.backoffUntil - Date.now());
       await this.sleep(wait);
       if (this.stopRequested) break;
+      // a cursor saved under an older page size may point past the last page
+      if (lane.page > def.pages) {
+        lane.qi++;
+        lane.page = 1;
+      }
       const query = this.vocab[lane.qi];
       if (!query) {
         lane.done = true;

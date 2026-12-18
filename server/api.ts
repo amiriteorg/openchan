@@ -527,6 +527,11 @@ function configuredKeys(): { env: string; label: string; configured: boolean }[]
       configured: has('OPENVERSE_CLIENT_ID') && has('OPENVERSE_CLIENT_SECRET'),
     },
     {
+      env: 'ARENA_TOKEN',
+      label: 'Are.na personal token (faster channel crawl)',
+      configured: has('ARENA_TOKEN'),
+    },
+    {
       env: 'WALLHAVEN_API_KEY',
       label: 'Wallhaven (unlocks 18+ wallpapers)',
       configured: has('WALLHAVEN_API_KEY'),

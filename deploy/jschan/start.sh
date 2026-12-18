@@ -46,7 +46,9 @@ fi
 # The /feed/ studio (React + Node API) behind the gate, if it's deployed.
 STUDIO_DIR="${STUDIO_DIR:-/work/openchan}"
 if [ -d "$STUDIO_DIR/dist" ] && ! up "[v]ite.js preview --host 127.0.0.1 --port 4174"; then
-  (cd "$STUDIO_DIR" && OPENCHAN_BASE=/feed/ JSCHAN_URL=http://127.0.0.1:4180 \
+  # optional API keys for image sources (ARENA_TOKEN, OPENVERSE_CLIENT_ID, …), exported to the studio only
+  (if [ -f "$DATA/sources.env" ]; then set -a; . "$DATA/sources.env"; set +a; fi
+   cd "$STUDIO_DIR" && OPENCHAN_BASE=/feed/ JSCHAN_URL=http://127.0.0.1:4180 \
     nohup setsid node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 4174 --strictPort \
     >> "$DATA/logs/studio.log" 2>&1 < /dev/null &)
 fi

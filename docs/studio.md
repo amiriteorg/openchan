@@ -109,7 +109,7 @@ Everything else (Wikimedia, Europeana, museums, NASA, Open Library, TVMaze, Deez
 | **GIPHY** *(optional)* | GIFs & stickers | Yes (rating `r`) | Enable with `GIPHY_API_KEY`. |
 | **TMDB** *(optional)* | Movie posters & backdrops | Yes (adult titles) | Enable with `TMDB_API_KEY`. |
 
-Optional env keys: `OPENVERSE_CLIENT_ID` + `OPENVERSE_CLIENT_SECRET`, `WALLHAVEN_API_KEY`, `EUROPEANA_API_KEY`, `PEXELS_API_KEY`, `UNSPLASH_ACCESS_KEY`, `PIXABAY_API_KEY`, `GIPHY_API_KEY`, `TMDB_API_KEY`. The Index page and the Sources dialog show which are configured.
+Optional env keys: `ARENA_TOKEN` (Are.na personal token: 120 reads a minute for the channel crawl), `OPENVERSE_CLIENT_ID` + `OPENVERSE_CLIENT_SECRET` (50 results a page instead of 20), `WALLHAVEN_API_KEY`, `EUROPEANA_API_KEY`, `PEXELS_API_KEY`, `UNSPLASH_ACCESS_KEY`, `PIXABAY_API_KEY`, `GIPHY_API_KEY`, `TMDB_API_KEY`. The Index page and the Sources dialog show which are configured. On the server they live in `$DATA/sources.env`, which `deploy/jschan/start.sh` exports to the studio only.
 
 ---
 

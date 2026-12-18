@@ -39,7 +39,7 @@ function withTopics<T extends { title?: string; description?: string; tags?: str
   return add.length ? { ...it, tags: [...tags, ...add].slice(0, 24) } : it;
 }
 
-const MAX_ITEMS = Number(process.env.OPENCHAN_INDEX_MAX) || 1_500_000;
+const MAX_ITEMS = Number(process.env.OPENCHAN_INDEX_MAX) || 3_000_000;
 const MAX_QUERIES = 20_000;
 /** Tags that appear on nearly everything and add noise to the tag cloud. */
 const IGNORED_TOP_TAGS = new Set(['web crawl']);
@@ -99,6 +99,21 @@ function probeable(it: IndexedImage): number {
 }
 
 type Row = { rid: number; data: string };
+
+export interface QueueRow {
+  key: string;
+  title: string;
+  depth: number;
+  weight?: number;
+}
+
+export interface QueueEntry {
+  key: string;
+  title: string;
+  depth: number;
+  weight: number;
+  page: number;
+}
 
 export interface SearchParams {
   q?: string;
@@ -195,6 +210,12 @@ export class IndexStore {
       CREATE INDEX IF NOT EXISTS queries_at ON queries(at);
       CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS crawl_queue (
+        src TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, depth INTEGER NOT NULL,
+        weight INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, page INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (src, key)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS crawl_queue_next ON crawl_queue (src, state, depth, weight DESC);
       CREATE VIRTUAL TABLE IF NOT EXISTS fts_v USING fts5vocab(fts, 'row');
     `);
     if (file !== ':memory:') this.importLegacyJson();
@@ -247,6 +268,42 @@ export class IndexStore {
 
   setMeta(k: string, v: unknown) {
     this.st('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, JSON.stringify(v));
+  }
+
+  /* ---------------- crawl queue (graph crawlers such as Are.na channels) ---------------- */
+
+  /** Add places to visit; ones already queued (or visited) are left alone. Returns how many were new. */
+  queuePush(src: string, rows: QueueRow[]): number {
+    let added = 0;
+    const ins = this.st(
+      'INSERT OR IGNORE INTO crawl_queue (src, key, title, depth, weight) VALUES (?, ?, ?, ?, ?)',
+    );
+    this.transaction(() => {
+      for (const r of rows) added += Number(ins.run(src, r.key, r.title, r.depth, Math.round(r.weight ?? 0)).changes);
+    });
+    return added;
+  }
+
+  /** The next unvisited place: shallowest first, then the biggest. */
+  queueNext(src: string): QueueEntry | undefined {
+    return this.st(
+      'SELECT key, title, depth, weight, page FROM crawl_queue WHERE src = ? AND state = 0 ORDER BY depth, weight DESC LIMIT 1',
+    ).get(src) as QueueEntry | undefined;
+  }
+
+  queueUpdate(src: string, key: string, page: number, done: boolean) {
+    this.st('UPDATE crawl_queue SET page = ?, state = ? WHERE src = ? AND key = ?').run(page, done ? 1 : 0, src, key);
+  }
+
+  queueCounts(src: string): { todo: number; done: number } {
+    const rows = this.st('SELECT state, count(*) AS n FROM crawl_queue WHERE src = ? GROUP BY state').all(src) as {
+      state: number;
+      n: number;
+    }[];
+    return {
+      todo: rows.find((r) => r.state === 0)?.n ?? 0,
+      done: rows.find((r) => r.state === 1)?.n ?? 0,
+    };
   }
 
   /* ---------------- one-time import of data/index.json ---------------- */

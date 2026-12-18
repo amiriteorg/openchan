@@ -14,6 +14,7 @@ import {
   truncate,
   uniq,
 } from './util';
+import { ARENA_API, arenaHeaders, arenaImage, type V3Block, type V3Page } from './arena';
 
 export interface RunOpts {
   mature: boolean;
@@ -187,7 +188,7 @@ const bluesky: Adapter = async (query, page, opts) => {
 /* ------------------------------------------------------------------ */
 
 /** Public channels checked to exist; search needs auth, channels don't. */
-const ARENA_CHANNELS: { slug: string; topics: string[] }[] = [
+export const ARENA_CHANNELS: { slug: string; topics: string[] }[] = [
   { slug: 'moodboard', topics: ['moodboard', 'mood', 'inspiration', 'aesthetic'] },
   { slug: 'posters', topics: ['poster', 'posters', 'print', 'graphic design', 'gig poster'] },
   { slug: 'editorial-design', topics: ['editorial', 'magazine', 'layout', 'book design', 'typography'] },
@@ -210,35 +211,22 @@ const ARENA_CHANNELS: { slug: string; topics: string[] }[] = [
   { slug: 'materials', topics: ['material', 'materials', 'texture'] },
 ];
 
-interface ArenaBlock {
-  id: number;
-  class?: string;
-  title?: string | null;
-  generated_title?: string;
-  description?: string | null;
-  created_at?: string;
-  image?: { display?: { url?: string }; large?: { url?: string }; original?: { url?: string; file_size?: number } } | null;
-  source?: { url?: string } | null;
-  user?: { full_name?: string; slug?: string };
-}
+const arenaCache = new Map<string, { at: number; blocks: V3Block[] }>();
 
-const arenaCache = new Map<string, { at: number; blocks: ArenaBlock[] }>();
-
-async function arenaChannel(slug: string): Promise<ArenaBlock[]> {
+async function arenaChannel(slug: string): Promise<V3Block[]> {
   const hit = arenaCache.get(slug);
   if (hit && Date.now() - hit.at < 6 * 3600_000) return hit.blocks;
-  const blocks: ArenaBlock[] = [];
+  const blocks: V3Block[] = [];
   for (let page = 1; page <= 3; page++) {
-    // Are.na refuses browser-like agents on the API; a plain one is fine
-    const data = await fetchJson<{ contents?: ArenaBlock[] }>(
-      `https://api.are.na/v2/channels/${slug}/contents?per=100&page=${page}&direction=desc`,
-      { timeout: 8000, headers: { 'User-Agent': 'openchan-server' } },
-    ).catch(() => ({ contents: [] as ArenaBlock[] }));
-    const got = (data.contents ?? []).filter((b) => b.class === 'Image' && b.image?.display?.url);
-    blocks.push(...got);
-    if ((data.contents ?? []).length < 100) break;
+    const data = await fetchJson<V3Page>(`${ARENA_API}/channels/${slug}/contents?per=100&page=${page}`, {
+      timeout: 8000,
+      headers: arenaHeaders(),
+    }).catch(() => ({ data: [] }) as V3Page);
+    blocks.push(...(data.data ?? []).filter((b) => b.type === 'Image' && b.image?.src));
+    if (!data.meta?.has_more_pages) break;
   }
-  arenaCache.set(slug, { at: Date.now(), blocks });
+  // don't pin an outage for six hours
+  if (blocks.length) arenaCache.set(slug, { at: Date.now(), blocks });
   return blocks;
 }
 
@@ -255,27 +243,13 @@ const arena: Adapter = async (query, page, opts) => {
   const lists = await Promise.all(pool.map(async (c) => ({ c, blocks: await arenaChannel(c.slug) })));
   const items: WebImage[] = [];
   for (const { c, blocks } of lists) {
+    const label = { slug: c.slug, title: c.slug.replace(/-/g, ' ') };
     for (const b of blocks) {
-      const text = `${b.title ?? ''} ${b.generated_title ?? ''} ${b.description ?? ''}`.toLowerCase();
-      if (!channels.length && !tokens.some((t) => text.includes(t))) continue;
-      const img = b.image!;
-      items.push({
-        id: `arena:${b.id}`,
-        source: 'arena',
-        sourceName: 'Are.na',
-        via: `#${c.slug}`,
-        nativeId: String(b.id),
-        title: truncate(stripHtml(b.title || b.generated_title || `${titleCase(c.slug)} block`), 90),
-        creator: b.user?.full_name,
-        date: b.created_at,
-        license: 'Collected on Are.na — see original source',
-        pageUrl: b.source?.url || `https://www.are.na/block/${b.id}`,
-        thumbUrl: img.display?.url || '',
-        fullUrl: img.large?.url || img.original?.url || img.display?.url || '',
-        description: truncate(stripHtml(b.description ?? ''), 240) || undefined,
-        tags: cleanTags([c.slug.replace(/-/g, ' '), ...c.topics.slice(0, 2), 'design reference'], 6),
-        sourceQuery: query,
-      });
+      const it = arenaImage(b, label, query);
+      if (!it) continue;
+      if (!channels.length && !tokens.some((t) => `${it.title} ${it.description ?? ''}`.toLowerCase().includes(t))) continue;
+      it.tags = cleanTags([label.title, ...c.topics.slice(0, 2), 'design reference'], 6);
+      items.push(it);
     }
   }
   const per = 30;
@@ -616,7 +590,8 @@ const openverse: Adapter = async (query, page, opts) => {
   const params = new URLSearchParams({
     q: query,
     page: String(page),
-    page_size: '20',
+    // signed-in clients may ask for bigger pages
+    page_size: String(token ? per(opts, 20, 50) : 20),
     mature: String(opts.mature),
   });
   const headers: Record<string, string> = {};
