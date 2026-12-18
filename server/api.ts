@@ -16,7 +16,7 @@ import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sour
 import { analyze as analyzeQuality } from './quality';
 import { keysOf } from '../src/lib/dedupe';
 import { topicFor } from '../src/lib/categories';
-import { gate } from './relevance';
+import { gate, identityKeys } from './relevance';
 import { webCrawler } from './webCrawler';
 import { PublicStoreError, publicStore } from './publicStore';
 
@@ -126,12 +126,13 @@ function startPrewarm() {
   let i = 0;
   const tick = async () => {
     const topic = WARM_TOPICS[i++ % WARM_TOPICS.length];
-    const key = `${topic}::1::0::0`;
+    // the app hides AI images by default, so that's the variant to keep warm
+    const key = `${topic}::1::0::0::noai`;
     const entry = searchCache.get(key);
     // refresh when missing or older than ~25 min; nobody waits, so allow slow sources
     if (!entry || Date.now() - entry.at > 25 * 60 * 1000) {
       searchCache.delete(key);
-      await search(topic, 1, false, false, 9000).catch(() => {});
+      await search(topic, 1, false, false, 9000, true).catch(() => {});
     }
   };
   setTimeout(function loop() {
@@ -145,8 +146,9 @@ async function search(
   mature: boolean,
   indexOnly: boolean,
   deadlineMs = SEARCH_DEADLINE_MS,
+  hideAi = false,
 ): Promise<SearchResponse> {
-  const key = `${query.toLowerCase().replace(/\s+/g, ' ')}::${page}::${mature ? 1 : 0}::${indexOnly ? 1 : 0}`;
+  const key = `${query.toLowerCase().replace(/\s+/g, ' ')}::${page}::${mature ? 1 : 0}::${indexOnly ? 1 : 0}${hideAi ? '::noai' : ''}`;
   const cached = getSearch(key);
   if (cached) return cached;
   const pending = inflight.get(key);
@@ -207,21 +209,37 @@ async function search(
     }
 
     // relevance + quality bar (see server/relevance.ts)
-    const gated = gate(live, { topic, query });
+    const gated = gate(live, { topic, query, hideAi });
     let fresh = gated.kept;
     // later pages: drop anything already sent on earlier pages of this query
     // (several sources ignore paging and resend page one)
     if (page > 1) {
       const sent = new Set<string>();
       for (let p = 1; p < page; p++) {
-        const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0`);
-        for (const it of prev?.response.results ?? []) [it.id, ...keysOf(it)].forEach((k) => sent.add(k));
+        const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0${hideAi ? '::noai' : ''}`);
+        for (const it of prev?.response.results ?? []) identityKeys(it).forEach((k) => sent.add(k));
       }
-      if (sent.size) fresh = fresh.filter((it) => ![it.id, ...keysOf(it)].some((k) => sent.has(k)));
+      if (sent.size) fresh = fresh.filter((it) => !identityKeys(it).some((k) => sent.has(k)));
     }
     // keep first paint light: a page is at most 240 images
     let results: WebImage[] = fresh.slice(0, 240);
     let indexedCount = 0;
+    if (page > 1 && topic) {
+      // hashtag/channel sources only have one page: deeper topic pages come from the index
+      try {
+        const sent = new Set(results.flatMap((i) => identityKeys(i)));
+        for (let p = 1; p < page; p++) {
+          const prev = searchCache.get(`${query.toLowerCase().replace(/\s+/g, ' ')}::${p}::${mature ? 1 : 0}::0${hideAi ? '::noai' : ''}`);
+          for (const it of prev?.response.results ?? []) identityKeys(it).forEach((k) => sent.add(k));
+        }
+        const more = indexStore.search({ tag: topic.id, mature, minQuality: 55, sort: 'quality', limit: 120, offset: (page - 2) * 120 });
+        const extra = gate(more.items.filter((i) => !identityKeys(i).some((k) => sent.has(k))), { topic, query, hideAi }).kept.map((i) => ({ ...i, indexed: true }));
+        results = [...results, ...extra].slice(0, 240);
+        indexedCount = extra.length;
+      } catch {
+        /* ignore */
+      }
+    }
     if (page === 1) {
       try {
         // the local index (crawled galleries, earlier searches, probed quality) tops page one up;
@@ -229,10 +247,10 @@ async function search(
         const local = topic
           ? indexStore.search({ tag: topic.id, mature, minQuality: 55, sort: 'quality', limit: results.length < 80 ? 80 : 36 })
           : indexStore.search({ q: query, mature, limit: 36 });
-        const seen = new Set(results.flatMap((i) => [i.id, ...keysOf(i)]));
+        const seen = new Set(results.flatMap((i) => identityKeys(i)));
         const extra = gate(
-          local.items.filter((i) => ![i.id, ...keysOf(i)].some((k) => seen.has(k)) && (keysOf(i).forEach((k) => seen.add(k)), true)),
-          { topic, query },
+          local.items.filter((i) => !identityKeys(i).some((k) => seen.has(k)) && (identityKeys(i).forEach((k) => seen.add(k)), true)),
+          { topic, query, hideAi },
         ).kept.map((i) => ({ ...i, indexed: true }));
         if (extra.length) {
           results = [...results, ...extra].slice(0, 280);
@@ -480,7 +498,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       return true;
     }
     try {
-      const response = await search(q, page, mature, indexOnly);
+      const response = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide');
       sendJson(res, 200, response);
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : 'Search failed' });

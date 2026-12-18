@@ -20,7 +20,9 @@ It is built to stay out of the way: one search box, three tabs, nothing to sign 
 
 ## What it does
 
-**Feed.** One search across 26 sources: museums and archives, Are.na channels, Bluesky, Mastodon, Pixelfed, Lemmy, Misskey, stock and media libraries, and the boards themselves. Results are merged, de-duplicated across sources and pages, and filterable by resolution and shape.
+**Feed.** One search across 26 sources: museums and archives, Are.na channels, Bluesky, Mastodon, Pixelfed, Lemmy, Misskey, stock and media libraries, and the boards themselves. Results are merged and de-duplicated: the same picture, the same post, a post shared to several platforms, or a numbered series all show once. They are filterable by resolution and shape, and ranked by how clearly they match and how good they measurably are.
+
+**AI images, your call.** Images with evidence of AI generation are hidden by default and shown with a badge when you turn them on. The evidence comes from the file itself (C2PA and IPTC markers, generator names, Stable Diffusion prompt data), from what the poster or source says (#aiart, #midjourney, Danbooru's ai-generated tag), and, as a weak hint only, from typical generator image sizes. Camera metadata counts against.
 
 **Boards.** Anonymous threads with images, powered by [jschan](https://gitgud.io/fatchan/jschan). Signed-in users can open new boards. Moderation happens in the open: removals are logged publicly.
 

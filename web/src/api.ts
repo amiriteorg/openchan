@@ -21,6 +21,8 @@ export interface Pin {
   score?: number;
   /** canonical image identities (see src/lib/dedupe.ts) */
   keys?: string[];
+  /** 'ai' = evidence of AI generation, 'likely' = generator-sized only */
+  ai?: 'ai' | 'likely' | 'camera' | 'unknown';
 }
 
 export interface Collection {
@@ -83,6 +85,7 @@ interface WebImage {
   height?: number;
   mature?: boolean;
   quality?: { score: number; tier: string; dominant: string };
+  ai?: 'ai' | 'likely' | 'camera' | 'unknown';
 }
 
 /** Sources whose images live on arbitrary hosts (fediverse instances, crawls). */
@@ -118,6 +121,7 @@ function webPin(it: WebImage): Pin {
     color: it.quality?.dominant,
     score: it.quality?.score,
     keys: keysOf(it),
+    ai: it.ai,
   };
 }
 
@@ -140,9 +144,10 @@ export function postPins(post: ChanPost): Pin[] {
   }));
 }
 
-export async function search(q: string, page: number, mature: boolean): Promise<Pin[]> {
+export async function search(q: string, page: number, mature: boolean, showAi = false): Promise<Pin[]> {
   const p = new URLSearchParams({ q, page: String(page) });
   if (mature) p.set('mature', '1');
+  if (!showAi) p.set('ai', 'hide');
   const d = await json<{ results: WebImage[] }>(`/api/search?${p}`);
   return d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin);
 }

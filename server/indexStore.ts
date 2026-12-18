@@ -488,6 +488,11 @@ class IndexStore {
       if (!/^https?:/.test(it.fullUrl || it.thumbUrl || '')) continue;
       out.push(it);
     }
+    // second pass: items probed before AI evidence was collected
+    for (let i = all.length - 1; i >= 0 && out.length < n; i--) {
+      const it = all[i];
+      if (it.quality && !it.quality.ai && /^https?:/.test(it.fullUrl || it.thumbUrl || '')) out.push(it);
+    }
     return out;
   }
 

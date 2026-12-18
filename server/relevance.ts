@@ -1,4 +1,6 @@
 import type { WebImage, IndexedImage } from '../src/types';
+import { aiVerdict, type AiVerdict } from '../src/lib/ai';
+import { keysOf } from '../src/lib/dedupe';
 import { hasMediaIntent, isSpam, isTextScreenshot, MEDIA_SOURCES, topicScore, type Topic } from '../src/lib/categories';
 
 /**
@@ -10,7 +12,32 @@ import { hasMediaIntent, isSpam, isTextScreenshot, MEDIA_SOURCES, topicScore, ty
  *  - no source repeating the same caption more than twice (bot accounts)
  */
 
-export type DropReason = 'spam' | 'text-shot' | 'small' | 'low-quality' | 'off-topic' | 'repeat';
+export type DropReason = 'spam' | 'text-shot' | 'small' | 'low-quality' | 'off-topic' | 'repeat' | 'ai' | 'cross-post' | 'same-post' | 'series';
+
+/** Sources where one post can carry several images: the feed shows one tile per post. */
+const MULTI_IMAGE_POSTS = new Set(['mastodon', 'pixelfed', 'bluesky', 'misskey', 'lemmy']);
+
+/** Everything that makes two results "the same": id, image keys, and the post they came from. */
+/** Personal captions: a numbered series from one author shows once. Museums are excluded. */
+const SERIES_SOURCES = new Set([...MULTI_IMAGE_POSTS, 'arena', 'flickr']);
+export function seriesKey(it: WebImage): string | null {
+  if (!SERIES_SOURCES.has(it.source)) return null;
+  const norm = (it.title || '')
+    .toLowerCase()
+    .replace(/\.(jpe?g|png|gif|webp)$/, '')
+    .replace(/\b(part|pt|no|nr|vol|volume|of|#)\b/g, ' ')
+    .replace(/[\d#]+/g, ' ')
+    .replace(/[^\p{L}]+/gu, ' ')
+    .trim();
+  if (norm.length < 8) return null;
+  return `${it.source}|${it.via || it.creator || ''}|${norm.slice(0, 50)}`;
+}
+
+export function identityKeys(it: WebImage): string[] {
+  const keys = [it.id, ...keysOf(it)];
+  if (MULTI_IMAGE_POSTS.has(it.source) && it.pageUrl) keys.push(`post:${it.pageUrl}`);
+  return keys;
+}
 
 const KEYWORD_SOURCES_TRUSTED_FOR_VISUAL = new Set(['met', 'cleveland', 'artic', 'vam', 'europeana', 'wellcome', 'nasa', 'flickr', 'wikimedia', 'archive', 'wallhaven', 'polyhaven', 'openverse']);
 const STOP = new Set(['the', 'and', 'for', 'with', 'of', 'in', 'on', 'a', 'an', 'to', 'by', 'from', 'at']);
@@ -28,8 +55,26 @@ export function relevanceScore(it: WebImage, topic?: Topic): number {
   return topicScore(topic, textOf(it), hostOf(it));
 }
 
-export function gate(items: WebImage[], opts: { topic?: Topic; query: string }) {
-  const dropped: Record<DropReason, number> = { spam: 0, 'text-shot': 0, small: 0, 'low-quality': 0, 'off-topic': 0, repeat: 0 };
+/** File evidence (quality probe) + what the poster/source says + shape. */
+export function itemAi(it: WebImage): AiVerdict {
+  const q = (it as IndexedImage).quality;
+  const fromFile = q?.ai;
+  const v = aiVerdict({
+    text: textOf(it),
+    tags: it.tags,
+    bytesSignals: fromFile?.verdict === 'ai' ? fromFile.signals : [],
+    camera: fromFile?.verdict === 'camera',
+    width: Number(it.width) || undefined,
+    height: Number(it.height) || undefined,
+  });
+  return v.verdict;
+}
+
+export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hideAi?: boolean }) {
+  const dropped: Record<DropReason, number> = { spam: 0, 'text-shot': 0, small: 0, 'low-quality': 0, 'off-topic': 0, repeat: 0, ai: 0, 'cross-post': 0, 'same-post': 0, series: 0 };
+  const series = new Set<string>();
+  const crossPosts = new Set<string>();
+  const posts = new Set<string>();
   // content words only (decades/numbers alone don't make a match), plural-folded
   const stem = (w: string) => (w.length > 3 ? w.replace(/(es|s)$/, '') : w);
   const tokens = opts.query
@@ -85,11 +130,69 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string }) 
     const cap = `${it.source}|${(it.title || '').toLowerCase().replace(/\s+/g, ' ').slice(0, 60)}`;
     const n = (captions.get(cap) ?? 0) + 1;
     captions.set(cap, n);
-    if (n > 2 && (it.title || '').length > 12) {
+    // bot networks repeating one caption across accounts (social sources only;
+    // museums legitimately reuse titles like "Fashion plate")
+    if (n > 2 && (it.title || '').length > 12 && SERIES_SOURCES.has(it.source)) {
       dropped.repeat++;
       continue;
     }
-    kept.push(it);
+    // one tile per post: a 4-image post is one entry, not four
+    if (MULTI_IMAGE_POSTS.has(it.source) && it.pageUrl) {
+      if (posts.has(it.pageUrl)) {
+        dropped['same-post']++;
+        continue;
+      }
+      posts.add(it.pageUrl);
+    }
+    // a numbered series ("Part 2 of 3", "lettering_07") shows its first image only
+    const sk = seriesKey(it);
+    if (sk) {
+      if (series.has(sk)) {
+        dropped.series++;
+        continue;
+      }
+      series.add(sk);
+    }
+    // the same post shared to several platforms: same caption, same shape
+    const caption = (it.title || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const w = Number(it.width) || 0;
+    const h = Number(it.height) || 0;
+    if (caption.length >= 16 && w && h) {
+      const k = `${caption.slice(0, 60)}|${(w / h).toFixed(2)}`;
+      if (crossPosts.has(k)) {
+        dropped['cross-post']++;
+        continue;
+      }
+      crossPosts.add(k);
+    }
+    const ai = itemAi(it);
+    if (opts.hideAi && ai === 'ai') {
+      dropped.ai++;
+      continue;
+    }
+    kept.push(ai === 'unknown' ? it : { ...it, ai });
   }
-  return { kept, dropped };
+  return { kept: rank(kept, opts.topic, tokens), dropped };
+}
+
+/**
+ * Order by how strongly a result is on topic and how good it measurably is,
+ * without losing the source variety of the interleave: results fall into
+ * three tiers and keep their interleaved order inside each tier.
+ */
+export function rank(items: WebImage[], topic: Topic | undefined, tokens: string[]): WebImage[] {
+  const tiers: WebImage[][] = [[], [], []];
+  for (const it of items) {
+    const text = textOf(it).toLowerCase();
+    let s = topic
+      ? Math.min(3, topicScore(topic, text, hostOf(it))) + (it.source === 'arena' && topic.arena?.some((ch) => it.via === `#${ch}`) ? 2 : 0)
+      : tokens.filter((tok) => text.includes(tok)).length * 1.5;
+    const q = (it as IndexedImage).quality;
+    if (q) s += (q.score - 60) / 20;
+    const edge = Math.max(Number(it.width) || 0, Number(it.height) || 0);
+    if (edge >= 1600) s += 0.5;
+    if (it.ai === 'likely') s -= 0.5;
+    tiers[s >= 3 ? 0 : s >= 1.5 ? 1 : 2].push(it);
+  }
+  return tiers.flat();
 }

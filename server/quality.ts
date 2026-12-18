@@ -1,6 +1,7 @@
 import sharp from 'sharp';
 import type { ImageQuality, IndexedImage } from '../src/types';
 import { USER_AGENT, safeFetch } from './util';
+import { aiFromBytes, aiVerdict } from '../src/lib/ai';
 
 /**
  * Image quality probe for the local index.
@@ -153,8 +154,14 @@ export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 
   const score = Math.round(resScore + sharpScore + compScore);
   const tier = score >= 80 ? 'excellent' : score >= 62 ? 'good' : score >= 42 ? 'fair' : 'poor';
 
+  // AI evidence from the file itself (C2PA/IPTC/EXIF/PNG text), camera EXIF against
+  const exifAscii = meta.exif ? Buffer.from(meta.exif).toString('latin1') : undefined;
+  const evidence = aiFromBytes(buf, exifAscii);
+  const ai = aiVerdict({ bytesSignals: evidence.signals, camera: evidence.camera, width, height });
+
   const ar = width / height;
   const tags = [
+    ai.verdict === 'ai' ? 'ai-generated' : '',
     longEdge >= 3840 ? '4k' : longEdge >= 2560 ? '2k' : longEdge >= 1920 ? 'full hd' : longEdge >= 1200 ? 'hd' : 'low-res',
     graphic ? 'graphic' : 'photo',
     !graphic && sharpness < 40 ? 'blurry' : !graphic && sharpness > 600 ? 'sharp' : '',
@@ -181,6 +188,7 @@ export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 
     score,
     tier,
     tags,
+    ai,
     at: Date.now(),
   };
 }

@@ -14,9 +14,10 @@ import {
   type ChanPost,
   type Pin,
 } from './api';
-import { href, matureStore, savedStore, timeAgo, userStore, useStore } from './state';
+import { href, matureStore, savedStore, showAiStore, timeAgo, userStore, useStore } from './state';
 import { Empty, Masonry, pinAspect, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
+import { makeVisualDedupe } from './visualdup';
 
 /* ================================ Feed ================================ */
 
@@ -36,6 +37,7 @@ function passes(p: Pin, hd: boolean, shape: Shape) {
 
 export function Feed({ q }: { q?: string }) {
   const mature = useStore(matureStore);
+  const showAi = useStore(showAiStore);
   const [pins, setPins] = useState<Pin[]>([]);
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
@@ -62,7 +64,7 @@ export function Feed({ q }: { q?: string }) {
   useEffect(() => {
     const g = ++gen.current;
     // stale-while-revalidate: paint the last result for this query instantly
-    const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}`;
+    const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}`;
     let cached: Pin[] = [];
     try {
       cached = JSON.parse(sessionStorage.getItem(cacheKey) || localStorage.getItem(cacheKey) || '[]');
@@ -75,7 +77,7 @@ export function Feed({ q }: { q?: string }) {
     setError(null);
     setBusy(!cached.length);
     const chan = q ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
-    Promise.all([chan, search(query, 1, mature)])
+    Promise.all([chan, search(query, 1, mature, showAi)])
       .then(([c, s]) => {
         if (g !== gen.current) return;
         // board posts lead the home feed, then the open web
@@ -90,14 +92,14 @@ export function Feed({ q }: { q?: string }) {
       })
       .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
       .finally(() => g === gen.current && setBusy(false));
-  }, [query, q, mature]);
+  }, [query, q, mature, showAi]);
 
   const more = useCallback(() => {
     if (busy || done || page >= 8) return;
     const g = gen.current;
     const next = page + 1;
     setBusy(true);
-    search(query, next, mature)
+    search(query, next, mature, showAi)
       .then((s) => {
         if (g !== gen.current) return;
         if (!s.length) setDone(true);
@@ -106,12 +108,14 @@ export function Feed({ q }: { q?: string }) {
       })
       .catch(() => setDone(true))
       .finally(() => g === gen.current && setBusy(false));
-  }, [busy, done, page, query, mature]);
+  }, [busy, done, page, query, mature, showAi]);
 
   const [hd, setHd] = useState(false);
   const [shape, setShape] = useState<Shape>('any');
   const shown = useMemo(() => (hd || shape !== 'any' ? pins.filter((p) => passes(p, hd, shape)) : pins), [pins, hd, shape]);
   const { open, view } = useLightbox(shown);
+  // one visual-duplicate registry per feed (new query = fresh registry)
+  const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi]);
   return (
     <>
       <div className="chips scroll">
@@ -139,7 +143,7 @@ export function Feed({ q }: { q?: string }) {
       </div>
       {error && <Empty title={error} />}
       {!busy && !error && pins.length === 0 && <Empty title="Nothing found." />}
-      <Masonry items={shown} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} />} />
+      <Masonry items={shown} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} dedupe={dedupe} />} />
       {busy && <Spinner />}
       {!busy && pins.length > 0 && shown.length === 0 && <Empty title="Nothing matches these filters yet." />}
       <Sentinel onHit={more} active={!busy && !done && pins.length > 0} />

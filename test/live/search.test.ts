@@ -11,6 +11,7 @@
 import { execFileSync } from 'node:child_process';
 import { afterAll, describe, expect, it } from 'vitest';
 import { hasMediaIntent, isSpam, isTextScreenshot, MEDIA_SOURCES, topicFor, topicScore } from '../../src/lib/categories';
+import { aiFromText } from '../../src/lib/ai';
 import { keysOf } from '../../src/lib/dedupe';
 
 const BASE = (process.env.OPENCHAN_URL || 'https://openchan.app').replace(/\/+$/, '');
@@ -21,7 +22,7 @@ const KNOWN_BAD: Record<string, RegExp[]> = {
   ui: [/spider/i, /podcast/i, /for dummies/i, /^general wallpaper$/i],
 };
 
-type Item = { id: string; source: string; title?: string; description?: string; tags?: string[]; via?: string; creator?: string; width?: number; height?: number; thumbUrl?: string; fullUrl?: string; originalUrl?: string };
+type Item = { ai?: string; id: string; source: string; title?: string; description?: string; tags?: string[]; via?: string; creator?: string; width?: number; height?: number; thumbUrl?: string; fullUrl?: string; originalUrl?: string };
 type Res = { results: Item[]; sources: { id: string; count: number; error?: string }[]; topic?: string; filtered?: Record<string, number> };
 
 async function getJson(path: string): Promise<{ data: Res; ms: number }> {
@@ -50,7 +51,8 @@ describe.each(LABELS)('topic: %s', (label) => {
   let ms = 0;
 
   it('routes to the topic and answers in time', async () => {
-    ({ data: res, ms } = await getJson(`/api/search?q=${encodeURIComponent(label)}`));
+    // as the app asks by default: AI-generated images hidden
+    ({ data: res, ms } = await getJson(`/api/search?q=${encodeURIComponent(label)}&ai=hide`));
     expect(res.topic).toBe(topic.id);
     expect(ms).toBeLessThan(12_000);
   });
@@ -71,6 +73,12 @@ describe.each(LABELS)('topic: %s', (label) => {
     expect(dups.map((d) => d.title)).toEqual([]);
   });
 
+  it('shows each social post once, not once per image', () => {
+    const social = res.results.filter((r: any) => ['mastodon', 'pixelfed', 'bluesky', 'misskey', 'lemmy'].includes(r.source) && r.pageUrl);
+    const urls = social.map((r: any) => r.pageUrl);
+    expect(urls.length - new Set(urls).size).toBe(0);
+  });
+
   it('keeps music, podcast and book catalogues out unless the topic wants them', () => {
     const media = res.results.filter((r) => MEDIA_SOURCES.has(r.source) && !topic.sources.includes(r.source));
     expect(media.map((m) => `${m.source}: ${m.title}`)).toEqual([]);
@@ -79,6 +87,11 @@ describe.each(LABELS)('topic: %s', (label) => {
   it('has no spam, text screenshots or known-bad results', () => {
     const bad = res.results.filter((r) => isSpam(text(r)) || isTextScreenshot(text(r)) || (KNOWN_BAD[topic.id] ?? []).some((re) => re.test(r.title ?? '')));
     expect(bad.map((b) => `${b.source}: ${b.title}`)).toEqual([]);
+  });
+
+  it('hides AI-generated images (app default)', () => {
+    const ai = res.results.filter((r) => r.ai === 'ai' || aiFromText(text(r), r.tags).length);
+    expect(ai.map((a) => `${a.source}: ${a.title}`)).toEqual([]);
   });
 
   it('has nothing known to be small', () => {
@@ -123,5 +136,23 @@ describe.each([
     const words = q.toLowerCase().split(/\s+/).filter((w) => w.length > 2 && !/^\d+s?$/.test(w)).map(stem);
     const miss = res.results.filter((r) => !words.some((w) => text(r).toLowerCase().includes(w)));
     expect(miss.slice(0, 5).map((m) => `${m.source}: ${m.title}`)).toEqual([]);
+  });
+});
+
+describe('AI filter', () => {
+  it('shows AI images marked when asked, hides them by default', async () => {
+    const shown = (await getJson('/api/search?q=midjourney%20art')).data.results;
+    const hidden = (await getJson('/api/search?q=midjourney%20art&ai=hide')).data.results;
+    const flagged = shown.filter((r) => r.ai === 'ai');
+    expect(flagged.length).toBeGreaterThan(0);
+    expect(hidden.filter((r) => r.ai === 'ai' || aiFromText(text(r), r.tags).length)).toEqual([]);
+  });
+});
+
+describe('topic depth', () => {
+  it.each(['Web design', 'Typography', 'Architecture'])('%s keeps going past page one', async (label) => {
+    await getJson(`/api/search?q=${encodeURIComponent(label)}&ai=hide`);
+    const p2 = (await getJson(`/api/search?q=${encodeURIComponent(label)}&ai=hide&page=2`)).data.results;
+    expect(p2.length).toBeGreaterThan(0);
   });
 });

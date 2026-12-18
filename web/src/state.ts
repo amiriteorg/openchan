@@ -94,6 +94,8 @@ export const userStore = memory<Me | null | undefined>(undefined);
 
 export const savedStore = persisted<Pin[]>('oc.saved', []);
 export const matureStore = persisted<boolean>('oc.18', false);
+/** show images with evidence of AI generation (hidden by default) */
+export const showAiStore = persisted<boolean>('oc.ai', false);
 export const collectionsStore = persisted<Collection[]>('oc.collections', []);
 
 export function useStore<T>(s: { get: () => T; subscribe: (f: () => void) => () => void }): T {

@@ -3,7 +3,7 @@ import { gate } from '../server/relevance';
 import { topicFor } from '../src/lib/categories';
 
 // The relevance + quality bar every feed result must clear (server/relevance.ts).
-const ok = (cond: boolean, label: string, _extra = '') => it(label, () => expect(cond).toBe(true));
+const ok = (cond: boolean, label: string, extra = '') => it(label, () => expect(cond, extra).toBe(true));
 let n = 0;
 const item = (o: Record<string, unknown>) => ({ id: `t${n++}`, source: 'wikimedia', sourceName: 'Wikimedia', nativeId: 'x', title: '', license: '', pageUrl: '', thumbUrl: `https://x.org/${n}.jpg`, fullUrl: `https://x.org/${n}.jpg`, tags: [], width: 1600, height: 1200, ...o }) as any;
 const web = topicFor('Web design')!;
@@ -31,6 +31,7 @@ ok(keep(item({ title: 'Red bicycle by a canal', source: 'flickr' }), null, 'red 
 ok(!keep(item({ title: 'Blue car', source: 'flickr' }), null, 'red bicycle'), 'free text drops no-token match');
 ok(!keep(item({ title: 'Untitled', description: 'painted in the 1970s', source: 'artic' }), null, 'album covers 1970s'), 'a decade alone is not a match');
 ok(keep(item({ title: 'Cover Ethiopiques, vol. 5', source: 'wikimedia' }), null, 'album covers 1970s'), 'plural-folded match (covers → cover)');
-const reps = gate([1, 2, 3, 4].map(() => item({ title: 'Need responsive photo galleries for WordPress websites?', source: 'misskey' })), { topic: web, query: 'Web design' });
-ok(reps.kept.length === 2 && reps.dropped.repeat === 2, 'caps repeated captions per source at 2', JSON.stringify(reps.dropped));
+// a bot posting the same caption with different images (different shapes)
+const reps = gate([1, 2, 3, 4].map((k) => item({ title: 'Landing page templates, new drop every week', source: 'misskey', height: 900 + k * 100 })), { topic: web, query: 'Web design' });
+ok(reps.kept.length === 1 && reps.dropped.series + reps.dropped.repeat === 3, 'one bot account repeating a caption shows once', JSON.stringify(reps.dropped));
 

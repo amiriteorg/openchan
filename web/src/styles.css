@@ -544,3 +544,6 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 .sheet-bg { z-index: 86; }
 .lb { z-index: 90; }
 .lb-burst { z-index: 95; }
+
+.ai-badge { position: absolute; top: 8px; left: 8px; z-index: 2; padding: 2px 7px; border-radius: 999px; background: rgba(0,0,0,.62); color: #fff; font-size: 11px; font-weight: 750; letter-spacing: .02em; backdrop-filter: blur(6px); pointer-events: none; }
+.small { font-size: 12px; font-weight: 500; }

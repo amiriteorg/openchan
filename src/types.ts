@@ -64,6 +64,8 @@ export interface WebImage {
   indexed?: boolean;
   /** Page URL to send as Referer when relaying arbitrary web-crawled images. */
   referer?: string;
+  /** AI-generation verdict attached at search time ('ai' = strong evidence) */
+  ai?: 'ai' | 'likely' | 'camera' | 'unknown';
 }
 
 export type ColorFamily =
@@ -290,6 +292,8 @@ export interface ImageQuality {
   score: number;
   tier: 'excellent' | 'good' | 'fair' | 'poor';
   tags: string[];
+  /** AI-generation evidence found in the file itself (see src/lib/ai.ts) */
+  ai?: { verdict: 'ai' | 'likely' | 'camera' | 'unknown'; signals: string[] };
   at: number;
 }
 

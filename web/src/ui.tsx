@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
+import { hashImage } from './visualdup';
 import type { Pin } from './api';
 import { createPortal } from 'react-dom';
 import {
@@ -14,6 +15,7 @@ import {
   samePin,
   savedStore,
   searchSheetStore,
+  showAiStore,
   toggleSaved,
   userStore,
   useStore,
@@ -209,6 +211,7 @@ function AccountMenu() {
   const user = useStore(userStore);
   const mature = useStore(matureStore);
   const hand = useStore(handStore);
+  const showAi = useStore(showAiStore);
   const mobile = useMobile();
   const [open, setOpen] = useState(false);
   const [ask, setAsk] = useState(false);
@@ -279,6 +282,13 @@ function AccountMenu() {
           <span className={`switch${mature ? ' on' : ''}`} />
         </button>
       )}
+      <button className="menu-item switch-row" onClick={() => showAiStore.set(!showAi)} role="menuitemcheckbox" aria-checked={showAi}>
+        <span>
+          AI-generated images
+          <span className="dim small"> {showAi ? 'shown, marked' : 'hidden'}</span>
+        </span>
+        <span className={`switch${showAi ? ' on' : ''}`} />
+      </button>
       <div className="menu-sep" />
       <a className="menu-item" href="/boards.html">Classic boards</a>
       <a className="menu-item" href="/feed/">Studio (moodboards, crawler)</a>
@@ -355,7 +365,18 @@ export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : 1);
 
 /* ---------- pin tile ---------- */
 
-export function Tile({ pin, index, onOpen }: { pin: Pin; index: number; onOpen: () => void }) {
+export function Tile({
+  pin,
+  index,
+  onOpen,
+  dedupe,
+}: {
+  pin: Pin;
+  index: number;
+  onOpen: () => void;
+  /** visual near-duplicate check (feed only): true hides this tile */
+  dedupe?: (id: string, h: bigint | null) => boolean;
+}) {
   const saved = useStore(savedStore).some((p) => samePin(p, pin));
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -375,10 +396,18 @@ export function Tile({ pin, index, onOpen }: { pin: Pin; index: number; onOpen: 
           fetchPriority={index < 4 ? 'high' : 'auto'}
           decoding="async"
           className={loaded ? 'in' : ''}
-          onLoad={() => setLoaded(true)}
+          onLoad={(e) => {
+            if (dedupe && dedupe(pin.id, hashImage(e.currentTarget))) return setFailed(true);
+            setLoaded(true);
+          }}
           onError={() => setFailed(true)}
         />
       </button>
+      {pin.ai === 'ai' || pin.ai === 'likely' ? (
+        <span className="ai-badge" title={pin.ai === 'ai' ? 'Evidence of AI generation' : 'Sized like an AI generator output'}>
+          {pin.ai === 'ai' ? 'AI' : 'AI?'}
+        </span>
+      ) : null}
       <figcaption>
         <span className="src">
           {pin.thread && <MessageSquare size={12} />}

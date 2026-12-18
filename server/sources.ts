@@ -1817,6 +1817,7 @@ interface DanbooruPost {
   tag_string_artist?: string;
   tag_string_general?: string;
   tag_string_character?: string;
+  tag_string_meta?: string;
   tag_string_copyright?: string;
   source?: string;
   created_at?: string;
@@ -1845,6 +1846,8 @@ const danbooru: Adapter = async (query, page, opts) => {
       [
         ...(p.tag_string_general ?? '').split(/\s+/).slice(0, 14).map((t) => t.replace(/_/g, ' ')),
         ...(p.tag_string_character ?? '').split(/\s+/).slice(0, 3).map((t) => t.replace(/_/g, ' ')),
+        // meta tags carry ai-generated / ai-assisted
+        ...(p.tag_string_meta ?? '').split(/\s+/).filter((t) => /^ai[-_]/.test(t)),
         'illustration',
       ],
       8,
