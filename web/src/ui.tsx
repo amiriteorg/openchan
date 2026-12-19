@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ArrowUpRight, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowUpRight, Ban, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
+import { TakedownForm } from './admin';
 import { hashImage } from './visualdup';
 import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
@@ -469,6 +470,14 @@ function AccountMenu() {
         <span className={`switch${showAi ? ' on' : ''}`} />
       </button>
       <div className="menu-sep" />
+      {user?.admin && (
+        <a className="menu-item" href={href.admin()}>
+          Admin
+        </a>
+      )}
+      <a className="menu-item" href={href.log()}>
+        Moderation log
+      </a>
       <a className="menu-item" href="/boards.html">Classic boards</a>
     </div>
   );
@@ -805,6 +814,7 @@ function Lightbox({
 }) {
   const pin = pins[index];
   const saved = useIsSaved(pin);
+  const isAdmin = !!useStore(userStore)?.admin;
   const prev = () => index > 0 && onIndex(index - 1);
   const next = () => index < pins.length - 1 && onIndex(index + 1);
   const lbRef = useRef<HTMLDivElement>(null);
@@ -959,6 +969,7 @@ function Lightbox({
           </button>
           <CollectMenu pin={pin} />
           <DownloadButton key={pin.id} pin={pin} />
+          {isAdmin && !pin.thread && <TakedownButton pin={pin} onDone={onClose} />}
           {!pin.thread && (
             <a className="btn" href={href.feed(`like:${pin.id}`)} onClick={onClose} title="More like this">
               <Sparkles size={15} /> Similar
@@ -1119,6 +1130,29 @@ function CollectMenu({ pin }: { pin: Pin }) {
               <Plus size={17} />
             </button>
           </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Admins: take a picture down from the viewer (reason + public note), and drop it from the grid. */
+function TakedownButton({ pin, onDone }: { pin: Pin; onDone: () => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="collect">
+      <button className={`btn${open ? ' on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} title="Remove from openchan, with a public log entry">
+        <Ban size={15} /> Take down
+      </button>
+      {open && (
+        <div className="collect-pop takedown-pop" onClick={(e) => e.stopPropagation()}>
+          <TakedownForm
+            preset={{ target: pin.id, url: pin.orig ?? pin.full, pageUrl: pin.href }}
+            onDone={() => {
+              dispatchEvent(new CustomEvent('oc-removed', { detail: pin.id }));
+              onDone();
+            }}
+          />
         </div>
       )}
     </div>

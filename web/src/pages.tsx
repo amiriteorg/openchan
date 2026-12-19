@@ -19,7 +19,8 @@ import {
   type ChanPost,
   type Pin,
 } from './api';
-import { feedCache, href, matureStore, showAiStore, timeAgo, useStore } from './state';
+import { feedCache, href, matureStore, showAiStore, timeAgo, userStore, useStore } from './state';
+import { PostModMenu } from './moderation';
 import { cameBack, useBackClose } from './history';
 import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useDialogFocus, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
@@ -189,6 +190,15 @@ export function Feed({ q }: { q?: string }) {
   const viewable = useMemo(() => (gone.size ? shown.filter((p) => !gone.has(p.id)) : shown), [shown, gone]);
   const { open, view } = useLightbox(viewable, more);
   const hide = useCallback((id: string) => setGone((g) => (g.has(id) ? g : new Set(g).add(id))), []);
+  // taken down from the viewer: gone from this grid at once
+  useEffect(() => {
+    const on = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      setPins((cur) => cur.filter((p) => p.id !== id));
+    };
+    addEventListener('oc-removed', on);
+    return () => removeEventListener('oc-removed', on);
+  }, []);
   // one visual-duplicate registry per feed (new query = fresh registry)
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
   const end = done || page >= MAX_PAGES;
@@ -456,6 +466,7 @@ export function Thread({ board, id }: { board: string; id: number }) {
   }, [refresh]);
 
   const posts = useMemo(() => (op ? [op, ...(op.replies ?? [])] : []), [op]);
+  const isAdmin = !!useStore(userStore)?.admin;
   const pins = useMemo(() => posts.flatMap(postPins), [posts]);
   const { open, view } = useLightbox(pins);
 
@@ -480,7 +491,7 @@ export function Thread({ board, id }: { board: string; id: number }) {
       {posts.map((p) => {
         const start = pinIndex;
         pinIndex += p.files.length;
-        return <Post key={p.postId} p={p} isOp={p === op} onImage={(i) => open(start + i)} />;
+        return <Post key={p.postId} p={p} isOp={p === op} onImage={(i) => open(start + i)} admin={isAdmin} onModerated={() => void refresh()} />;
       })}
       {op.locked ? (
         <p className="sub center">
@@ -510,7 +521,7 @@ export function Thread({ board, id }: { board: string; id: number }) {
   );
 }
 
-function Post({ p, isOp, onImage }: { p: ChanPost; isOp: boolean; onImage: (i: number) => void }) {
+function Post({ p, isOp, onImage, admin, onModerated }: { p: ChanPost; isOp: boolean; onImage: (i: number) => void; admin?: boolean; onModerated?: () => void }) {
   return (
     <article id={`p${p.postId}`} className={`post${isOp ? ' op' : ''}`}>
       <header className="post-head">
@@ -523,6 +534,12 @@ function Post({ p, isOp, onImage }: { p: ChanPost; isOp: boolean; onImage: (i: n
           No. {p.postId}
         </button>
         <span className="dim">{timeAgo(p.date)}</span>
+        {admin && (
+          <PostModMenu
+            post={{ board: p.board, postId: p.postId, thread: isOp ? null : (p.thread ?? null), locked: !!p.locked, sticky: p.sticky, files: p.files.map((f) => ({ thumb: null, file: f.filename, spoiler: !!f.spoiler, type: f.mimetype ?? '' })) }}
+            onDone={() => onModerated?.()}
+          />
+        )}
       </header>
       {p.files.length > 0 && (
         <div className={`files n${Math.min(p.files.length, 4)}`}>

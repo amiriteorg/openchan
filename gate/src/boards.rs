@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -71,16 +71,13 @@ pub struct NewBoard {
     description: String,
 }
 
+/// application/x-www-form-urlencoded: everything but RFC 3986 unreserved characters.
+const FORM: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
 fn enc(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
-        .map(|(k, v)| {
-            format!(
-                "{}={}",
-                utf8_percent_encode(k, NON_ALPHANUMERIC),
-                utf8_percent_encode(v, NON_ALPHANUMERIC)
-            )
-        })
+        .map(|(k, v)| format!("{}={}", utf8_percent_encode(k, FORM), utf8_percent_encode(v, FORM)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -88,12 +85,17 @@ fn enc(pairs: &[(&str, &str)]) -> String {
 impl JschanAdmin {
     pub fn from_env(upstream: &str) -> Option<Self> {
         let password = std::env::var("JSCHAN_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty())?;
-        Some(JschanAdmin {
+        let user = std::env::var("JSCHAN_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+        Some(Self::new(upstream, &user, &password))
+    }
+
+    pub fn new(upstream: &str, user: &str, password: &str) -> Self {
+        JschanAdmin {
             upstream: upstream.to_string(),
-            user: std::env::var("JSCHAN_ADMIN_USER").unwrap_or_else(|_| "admin".into()),
-            password,
+            user: user.to_string(),
+            password: password.to_string(),
             session: Mutex::new(None),
-        })
+        }
     }
 
     async fn call(
@@ -111,6 +113,8 @@ impl JschanAdmin {
             .header(header::HOST, "openchan.app")
             .header(header::ACCEPT, "application/json")
             .header(header::REFERER, format!("https://openchan.app{referer}"))
+            // jschan answers form posts with JSON (not an HTML page) when this is set
+            .header("x-using-xhr", "1")
             .header("x-forwarded-proto", "https")
             .header("x-real-ip", "fd00::a")
             .header("x-country-code", "XX");
@@ -130,7 +134,11 @@ impl JschanAdmin {
             .map_err(|e| e.to_string())?;
         let status = res.status();
         let headers = res.headers().clone();
-        let bytes = res.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+        let bytes = tokio::time::timeout(Duration::from_secs(10), res.into_body().collect())
+            .await
+            .map_err(|_| "board service timed out".to_string())?
+            .map_err(|e| e.to_string())?
+            .to_bytes();
         let v = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         Ok((status, headers, v))
     }
@@ -160,6 +168,90 @@ impl JschanAdmin {
         v.get("token").and_then(|t| t.as_str()).map(str::to_string)
     }
 
+    /// The cached session on the first try, a fresh sign-in after that.
+    async fn sid(&self, client: &Client<HttpConnector, Body>, attempt: u8) -> Result<String, (StatusCode, String)> {
+        let cached = self.session.lock().unwrap().clone();
+        match cached {
+            Some(s) if attempt == 0 => Ok(s),
+            _ => self.login(client).await.map_err(|e| (StatusCode::BAD_GATEWAY, e)),
+        }
+    }
+
+    fn drop_session(&self) {
+        *self.session.lock().unwrap() = None;
+    }
+
+    #[cfg(test)]
+    pub fn set_session(&self, sid: &str) {
+        *self.session.lock().unwrap() = Some(sid.to_string());
+    }
+
+    /// GET a staff-only JSON page with the admin session.
+    pub async fn get_json(
+        &self,
+        client: &Client<HttpConnector, Body>,
+        path: &str,
+    ) -> Result<Value, (StatusCode, String)> {
+        for attempt in 0..2 {
+            let sid = self.sid(client, attempt).await?;
+            let (status, headers, v) = self
+                .call(client, Method::GET, path, None, Some(&sid), "/globalmanage/recent.html")
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+            if lapsed(status, &headers) {
+                self.drop_session();
+                continue;
+            }
+            if status.is_success() && !v.is_null() {
+                return Ok(v);
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Err((StatusCode::NOT_FOUND, "Not found.".into()));
+            }
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                message(&v).unwrap_or_else(|| "Board service error.".into()),
+            ));
+        }
+        Err((StatusCode::BAD_GATEWAY, "Board service unavailable.".into()))
+    }
+
+    /// GET a public JSON page (no session).
+    pub async fn get_public(&self, client: &Client<HttpConnector, Body>, path: &str) -> Option<Value> {
+        let (status, _, v) = self.call(client, Method::GET, path, None, None, "/").await.ok()?;
+        (status.is_success() && !v.is_null()).then_some(v)
+    }
+
+    /// POST a form with the admin session and a CSRF token. Returns jschan's
+    /// status and JSON body; a lapsed session is signed in again once.
+    pub async fn post_form(
+        &self,
+        client: &Client<HttpConnector, Body>,
+        path: &str,
+        fields: &[(&str, &str)],
+        referer: &str,
+    ) -> Result<(StatusCode, Value), (StatusCode, String)> {
+        for attempt in 0..2 {
+            let sid = self.sid(client, attempt).await?;
+            let Some(token) = self.csrf(client, &sid).await else {
+                self.drop_session();
+                continue;
+            };
+            let mut pairs = vec![("_csrf", token.as_str())];
+            pairs.extend_from_slice(fields);
+            let (status, headers, v) = self
+                .call(client, Method::POST, path, Some(enc(&pairs)), Some(&sid), referer)
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+            if lapsed(status, &headers) {
+                self.drop_session();
+                continue;
+            }
+            return Ok((status, v));
+        }
+        Err((StatusCode::BAD_GATEWAY, "Board service unavailable.".into()))
+    }
+
     /// Returns Ok(uri) or Err((status, message)).
     pub async fn create(
         &self,
@@ -181,58 +273,48 @@ impl JschanAdmin {
             return Err((StatusCode::BAD_REQUEST, "Give the board a name.".into()));
         }
         let description: String = nb.description.trim().chars().take(100).collect();
-
-        for attempt in 0..2 {
-            let cached = self.session.lock().unwrap().clone();
-            let sid = match cached {
-                Some(s) if attempt == 0 => s,
-                _ => self.login(client).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?,
-            };
-            let Some(token) = self.csrf(client, &sid).await else {
-                *self.session.lock().unwrap() = None;
-                continue;
-            };
-            let form = enc(&[
-                ("_csrf", &token),
-                ("uri", &uri),
-                ("name", &name),
-                ("description", &description),
-            ]);
-            let (status, headers, v) = self
-                .call(
-                    client,
-                    Method::POST,
-                    "/forms/create",
-                    Some(form),
-                    Some(&sid),
-                    "/create.html",
-                )
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-            let location = headers
-                .get(header::LOCATION)
-                .and_then(|l| l.to_str().ok())
-                .unwrap_or("");
-            if status.is_success() || (status.is_redirection() && !location.contains("login")) {
-                return Ok(uri);
-            }
-            if status == StatusCode::CONFLICT {
-                return Err((StatusCode::CONFLICT, "That board address is taken.".into()));
-            }
-            if status.is_redirection() || status == StatusCode::FORBIDDEN {
-                // session expired: sign in again once
-                *self.session.lock().unwrap() = None;
-                continue;
-            }
-            let msg = v
-                .get("message")
-                .and_then(|m| m.as_str())
-                .or_else(|| v.get("messages").and_then(|m| m.get(0)).and_then(|m| m.as_str()))
-                .unwrap_or("Could not create the board.");
-            return Err((StatusCode::BAD_REQUEST, msg.to_string()));
+        let form = [
+            ("uri", uri.as_str()),
+            ("name", name.as_str()),
+            ("description", description.as_str()),
+        ];
+        let (status, v) = self.post_form(client, "/forms/create", &form, "/create.html").await?;
+        // success is a redirect to the new board
+        if status.is_success() || status.is_redirection() {
+            return Ok(uri);
         }
-        Err((StatusCode::BAD_GATEWAY, "Board service unavailable.".into()))
+        if status == StatusCode::CONFLICT {
+            return Err((StatusCode::CONFLICT, "That board address is taken.".into()));
+        }
+        let msg = message(&v).unwrap_or_else(|| "Could not create the board.".into());
+        Err((StatusCode::BAD_REQUEST, msg))
     }
+}
+
+/// jschan sends a signed-out session to the login page, and a stale CSRF
+/// secret answers 403.
+fn lapsed(status: StatusCode, headers: &HeaderMap) -> bool {
+    let to_login = headers
+        .get(header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .is_some_and(|l| l.contains("login"));
+    status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || (status.is_redirection() && to_login)
+}
+
+/// The human message in a jschan JSON reply: `message`, `messages[]`, `errors[]` or `error`.
+pub fn message(v: &Value) -> Option<String> {
+    let list = |k: &str| {
+        v.get(k)
+            .and_then(|m| m.as_array())
+            .map(|a| a.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join("; "))
+    };
+    v.get("message")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        .or_else(|| list("messages"))
+        .or_else(|| list("errors"))
+        .or_else(|| v.get("error").and_then(|m| m.as_str()).map(str::to_string))
+        .filter(|m| !m.is_empty())
 }
 
 pub fn json_response(status: StatusCode, v: Value) -> axum::response::Response {

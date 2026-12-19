@@ -5,6 +5,8 @@ import { Boards, Feed, Thread } from './pages';
 import { Library } from './library';
 import { PostSheet } from './post';
 import { Account } from './account';
+import { Admin } from './admin';
+import { ModLog } from './log';
 import { href, loadSession, useRoute } from './state';
 import { TopBar } from './ui';
 import { installViewportVars } from './viewport';
@@ -21,6 +23,8 @@ function App() {
         {route.name === 'thread' && <Thread key={`${route.board}/${route.id}`} board={route.board} id={route.id} />}
         {route.name === 'saved' && <Library key={route.collection ?? ''} collection={route.collection} />}
         {route.name === 'account' && <Account />}
+        {route.name === 'admin' && <Admin key={route.tab ?? ''} tab={route.tab} />}
+        {route.name === 'log' && <ModLog />}
       </main>
       <PostSheet />
     </>

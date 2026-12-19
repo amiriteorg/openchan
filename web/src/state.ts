@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { auth, type Collection, type Me, type Pin } from './api';
+import type { AdminTab } from './admin';
 import { cameBack, restoreScroll, savedScroll } from './history';
 import { merge3 } from './merge';
 
@@ -10,6 +11,8 @@ export type Route =
   | { name: 'boards'; board?: string }
   | { name: 'thread'; board: string; id: number }
   | { name: 'saved'; collection?: string }
+  | { name: 'admin'; tab?: AdminTab }
+  | { name: 'log' }
   | { name: 'account' };
 
 export function parseRoute(hash = location.hash): Route {
@@ -25,6 +28,8 @@ export function parseRoute(hash = location.hash): Route {
   };
   const seg = path.split('/').filter(Boolean).map(dec);
   if (seg[0] === 'saved') return { name: 'saved', collection: seg[1] };
+  if (seg[0] === 'admin') return { name: 'admin', tab: seg[1] as AdminTab | undefined };
+  if (seg[0] === 'log') return { name: 'log' };
   if (seg[0] === 'boards') return { name: 'boards', board: seg[1] };
   if (seg[0] === 't' && seg[1] && seg[2]) return { name: 'thread', board: seg[1], id: Number(seg[2]) };
   const q = new URLSearchParams(qs || '').get('q') || undefined;
@@ -39,6 +44,8 @@ export const href = {
   saved: () => '/#/saved',
   collection: (id: string) => `/#/saved/${id}`,
   account: () => '/account',
+  admin: (tab?: AdminTab) => (tab && tab !== 'overview' ? `/#/admin/${tab}` : '/#/admin'),
+  log: () => '/#/log',
 };
 
 export function useRoute(): Route {

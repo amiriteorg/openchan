@@ -14,6 +14,7 @@
 mod auth;
 mod boards;
 mod ident;
+mod moderation;
 mod scan;
 
 use std::net::SocketAddr;
@@ -242,6 +243,10 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         r.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript"));
         return finish(r, Cache::Private);
+    }
+    if decoded.starts_with("/auth/admin/") {
+        let r = moderation::handle(&app.auth, app.jschan_admin.as_ref(), &app.client, req, &decoded).await;
+        return finish_web(r, Cache::Private);
     }
     if decoded == "/auth/boards" && req.method() == Method::POST {
         return finish_web(create_board(&app, req).await, Cache::Private);
@@ -1129,6 +1134,22 @@ mod tests {
         let (s, b) = health_of(&test_app(&jschan, None)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["api_up"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn admin_routes_are_gated_before_jschan() {
+        let jschan = mock_http("200 OK").await;
+        let app = test_app(&jschan, None);
+        for path in ["/auth/admin/reports", "/auth/admin/boards", "/auth/admin/nope"] {
+            let r = get(&app, path).await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+            assert!(r.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store"));
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            assert_eq!(&body[..], br#"{"error":"admin only"}"#);
+        }
     }
 
     #[test]

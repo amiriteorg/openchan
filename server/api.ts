@@ -17,6 +17,8 @@ import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, prefetchImages, s
 import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
+import { handleAdminApi, noteSourceOutcomes } from './admin';
+import { itemBlocked, urlBlocked } from './adminSettings';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
 import { analyze as analyzeQuality } from './quality';
 import { keysOf } from '../src/lib/dedupe';
@@ -355,7 +357,7 @@ async function search(
     if (query.startsWith('like:')) {
       const limit = 60;
       const r = indexStore.similar(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
-      const kept = gate(r.items, { query: '', hideAi, keepOrder: true }).kept.map((i) => ({ ...i, indexed: true }));
+      const kept = gate(r.items, { query: '', hideAi, keepOrder: true }).kept.filter((i) => !itemBlocked(i)).map((i) => ({ ...i, indexed: true }));
       const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms };
       putSearch(key, response);
       return response;
@@ -401,6 +403,7 @@ async function search(
       },
     });
     partial = outcomes.some((o) => o.error === 'still loading');
+    noteSourceOutcomes(outcomes.map((o) => ({ id: o.id, ms: o.ms, count: o.items.length, error: o.error })));
     const live = interleave(outcomes);
     const sources: SourceStat[] = outcomes.map((o) => ({
       id: o.id,
@@ -462,7 +465,9 @@ async function search(
     // keep first paint light: a page is at most 240 images
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
     // a last check at serving time: the classifier improves, and older index rows keep their old verdict
-    const safe = mature ? [...fresh, ...local] : [...fresh, ...local].filter((it) => !looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`));
+    const safe = [...fresh, ...local].filter(
+      (it) => !itemBlocked(it) && (mature || !looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`)),
+    );
     const results: WebImage[] = rerank(safe, { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
@@ -689,6 +694,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     return true;
   }
 
+  // admin panel (the gate lets only admins reach /api/admin/*) and the public takedown log
+  if (await handleAdminApi(req, res, path, { sendJson, readJsonBody })) return true;
+
   if (path === '/api/health') {
     sendJson(res, 200, {
       ok: true,
@@ -716,7 +724,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     }
     try {
       const fast = url.searchParams.get('fast') === '1';
-      const response = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide', parseFilters(url.searchParams), fast);
+      const found = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide', parseFilters(url.searchParams), fast);
+      // a takedown applies at once, even to pages still in the search cache
+      const response = found.results.some(itemBlocked) ? { ...found, results: found.results.filter((r) => !itemBlocked(r)) } : found;
       sendJson(res, 200, response);
       warmResultImages(response.results);
     } catch (err) {
@@ -957,6 +967,13 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           ? 'webp'
           : undefined;
     const transform = width || quality || format ? { width, quality, format } : undefined;
+    // taken down: gone, cached copy or not
+    if (urlBlocked(target)) {
+      res.statusCode = 410;
+      res.setHeader('Cache-Control', 'no-store');
+      res.end('Removed');
+      return true;
+    }
     const cell = clientCell(req);
     const result = any
       ? await fetchAnyImage(target, ref, transform, cell)

@@ -475,7 +475,35 @@ impl Auth {
             })
             .map(|rows| rows.filter_map(|r| r.ok()).collect())
             .unwrap_or_default();
-        json!({ "user": { "username": username, "created": created, "hasPassword": has_pw, "passkeys": keys } })
+        let admin = self.is_admin_name(&username);
+        json!({ "user": { "username": username, "created": created, "hasPassword": has_pw, "admin": admin, "passkeys": keys } })
+    }
+
+    /// CSRF rule for writes: a JSON body sent from one of our origins.
+    pub fn same_site_json(&self, headers: &HeaderMap) -> bool {
+        let origin_ok = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|o| self.allowed_origins.iter().any(|a| a == o));
+        let json_ok = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.starts_with("application/json"));
+        origin_ok && json_ok
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(admins: &[&str]) -> Arc<Self> {
+        let admins = admins.iter().map(|s| s.to_string()).collect();
+        Arc::new(Self::build(Connection::open_in_memory().unwrap(), &["openchan.app"], admins, true).unwrap())
+    }
+
+    /// Test helper: an account plus a session; returns the Cookie header value.
+    #[cfg(test)]
+    pub fn test_cookie(&self, username: &str) -> String {
+        let id = Uuid::new_v4().to_string();
+        self.create_user(&id, username, None).unwrap();
+        format!("{COOKIE}={}", self.new_session(&id))
     }
 }
 
@@ -521,15 +549,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
 
     if method != Method::GET {
         // CSRF: JSON only, and the Origin must be one of ours
-        let origin_ok = headers
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|o| auth.allowed_origins.iter().any(|a| a == o));
-        let json_ok = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|c| c.starts_with("application/json"));
-        if !origin_ok || !json_ok {
+        if !auth.same_site_json(&headers) {
             return fail(StatusCode::FORBIDDEN, "Cross-site request refused.");
         }
         if !auth.allow(&format!("cell:{cell}"), 40, Duration::from_secs(600)) {
@@ -1129,6 +1149,32 @@ mod tests {
             a.limits.lock().unwrap().get("pw-cell:fresh:victim").map_or(0, Vec::len),
             0
         );
+    }
+
+    #[test]
+    fn me_flags_admins() {
+        let a = test_auth(&["boss_x"], true);
+        a.create_user("u1", "alice", None).unwrap();
+        a.create_user("u2", "boss_x", None).unwrap();
+        assert_eq!(a.me_json("u1")["user"]["admin"], false);
+        assert_eq!(a.me_json("u2")["user"]["admin"], true);
+    }
+
+    #[tokio::test]
+    async fn auth_me_reports_admin() {
+        let a = Auth::for_tests(&["boss_x"]);
+        for (name, want) in [("alice", false), ("boss_x", true)] {
+            let req = Request::builder()
+                .uri("/auth/me")
+                .header(header::COOKIE, a.test_cookie(name))
+                .body(Body::empty())
+                .unwrap();
+            let r = handle(&a, req, "/auth/me", "openchan.app", "c1").await;
+            let v: Value =
+                serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap()).unwrap();
+            assert_eq!(v["user"]["username"], name);
+            assert_eq!(v["user"]["admin"], want);
+        }
     }
 
     #[test]

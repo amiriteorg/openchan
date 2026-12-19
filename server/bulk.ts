@@ -10,6 +10,7 @@ import { fetchJson, withDeadline } from './util';
 const LANE_DEADLINE_MS = 90_000;
 import { bulkVocabulary } from './bulkVocab';
 import { textOf } from './relevance';
+import { adminSettings, extraInstances, lanePaused } from './adminSettings';
 
 /**
  * Bulk crawler: fills the index from every keyword source, one lane per source.
@@ -78,6 +79,8 @@ interface LaneState {
   added: number;
   errors: number;
   backoffUntil: number;
+  /** held in the admin panel */
+  paused?: boolean;
   /** set while a request is out: a stuck lane shows how long it's been waiting */
   inflightSince?: number;
   lastError?: string;
@@ -129,7 +132,7 @@ class BulkCrawler {
   start(opts: { target?: number } = {}): { ok: boolean; message?: string } {
     if (this.running) return { ok: false, message: 'Bulk crawl already running' };
     this.target = Math.min(Math.max(Number(opts.target) || 1_000_000, 1000), 3_000_000);
-    this.vocab = bulkVocabulary();
+    this.vocab = this.fullVocab();
     this.running = true;
     this.stopRequested = false;
     this.startedAt = Date.now();
@@ -151,6 +154,31 @@ class BulkCrawler {
     void this.runSocial();
     void this.runArena();
     return { ok: true };
+  }
+
+  /** The built-in vocabulary, then the admin's own terms (appended, so cursors stay put). */
+  private fullVocab(): string[] {
+    const base = bulkVocabulary();
+    const seen = new Set(base.map((q) => q.toLowerCase()));
+    return [...base, ...adminSettings().vocab.filter((q) => !seen.has(q.toLowerCase()) && (seen.add(q.toLowerCase()), true))];
+  }
+
+  /** New terms from the admin panel: lanes that had finished pick them up at once. */
+  extendVocab() {
+    if (!this.running) return;
+    this.vocab = this.fullVocab();
+    for (const def of LANES) {
+      const lane = this.lanes.get(def.id);
+      if (lane?.done && lane.qi < this.vocab.length) {
+        lane.done = false;
+        void this.runLane(def, lane);
+      }
+    }
+  }
+
+  /** New Are.na channels from the admin panel: to the front of the walk. */
+  addArenaChannels(slugs: string[]) {
+    indexStore.queuePush('arena', slugs.map((slug) => ({ key: slug, title: slug.replace(/-/g, ' '), depth: 0, weight: 2_000_000 })));
   }
 
   stop() {
@@ -195,7 +223,10 @@ class BulkCrawler {
     this.lanes.set('arena', lane);
     indexStore.queuePush(
       'arena',
-      ARENA_CHANNELS.map((c) => ({ key: c.slug, title: c.slug.replace(/-/g, ' '), depth: 0, weight: 1_000_000 })),
+      [
+        ...ARENA_CHANNELS.map((c) => ({ key: c.slug, title: c.slug.replace(/-/g, ' '), depth: 0, weight: 1_000_000 })),
+        ...extraInstances('arena').map((slug) => ({ key: slug, title: slug.replace(/-/g, ' '), depth: 0, weight: 2_000_000 })),
+      ],
     );
     const gap = process.env.ARENA_TOKEN ? 1500 : 5000;
     let failing = { key: '', n: 0 };
@@ -285,6 +316,12 @@ class BulkCrawler {
       const wait = Math.max(def.gap, lane.backoffUntil - Date.now());
       await this.sleep(wait);
       if (this.stopRequested) break;
+      // paused in the admin panel: hold the cursor, check again shortly
+      lane.paused = lanePaused(def.id);
+      if (lane.paused) {
+        await this.sleep(5000);
+        continue;
+      }
       // a cursor saved under an older page size may point past the last page
       if (lane.page > def.pages) {
         lane.qi++;

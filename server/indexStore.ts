@@ -13,6 +13,7 @@ import type {
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
 import { imageKey, keysOf } from '../src/lib/dedupe';
+import { itemBlocked } from './adminSettings';
 import { categorizeItem, TOPICS } from '../src/lib/categories';
 import { itemAi } from './relevance';
 
@@ -539,6 +540,8 @@ export class IndexStore {
   add(item: WebImage, query: string, page = 1): boolean {
     this.ensureLoaded();
     if (!item || typeof item.id !== 'string' || !item.thumbUrl) return false;
+    // taken down: never (re)indexed
+    if (itemBlocked(item)) return false;
     if (item.mature !== true && classifyWebImageMature(item)) {
       const tags = item.tags ?? [];
       item = { ...item, mature: true, tags: tags.includes('nsfw') ? tags : [...tags, 'nsfw', 'adult'] };
@@ -1110,6 +1113,55 @@ export class IndexStore {
     } catch {
       // ignore
     }
+  }
+
+  /** By index id, or by any of its image addresses. */
+  lookup(q: string): IndexedImage | undefined {
+    if (!q) return undefined;
+    return this.get(q) ?? (/^https?:/.test(q) ? this.findByKeys({ originalUrl: q, fullUrl: q, thumbUrl: q })?.item : undefined);
+  }
+
+  /** Takedowns: one row by id; returns whether it existed. */
+  removeById(id: string): boolean {
+    const r = this.st('SELECT rid FROM items WHERE id = ?').get(id) as { rid: number } | undefined;
+    if (!r) return false;
+    this.remove(r.rid);
+    return true;
+  }
+
+  /** Takedowns: the row holding this image URL (any of its sizes). */
+  removeByUrl(url: string): number {
+    const hit = this.findByKeys({ originalUrl: url, fullUrl: url, thumbUrl: url });
+    if (!hit) return 0;
+    this.remove(hit.rid);
+    return 1;
+  }
+
+  /**
+   * Takedowns of a whole host: walk the table in small chunks (yielding between
+   * them, so searches keep flowing) and remove every row that matches.
+   */
+  async sweepRemove(match: (it: IndexedImage) => boolean, onProgress?: (removed: number) => void): Promise<number> {
+    let last = 0;
+    let removed = 0;
+    for (;;) {
+      const rows = this.st('SELECT rid, data FROM items WHERE rid > ? ORDER BY rid LIMIT 2000').all(last) as { rid: number; data: string }[];
+      if (!rows.length) break;
+      for (const r of rows) {
+        last = r.rid;
+        try {
+          if (match(JSON.parse(r.data) as IndexedImage)) {
+            this.remove(r.rid);
+            removed++;
+          }
+        } catch {
+          /* unreadable row: leave it */
+        }
+      }
+      onProgress?.(removed);
+      await new Promise((res) => setImmediate(res));
+    }
+    return removed;
   }
 
   /** Is this picture (by any of its URLs) in the index? */

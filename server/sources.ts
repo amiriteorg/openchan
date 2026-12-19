@@ -1,6 +1,7 @@
 import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { fromContentWarning, fromLabels } from '../src/lib/warnings';
+import { extraInstances, sourceDisabled } from './adminSettings';
 import { keysOf } from '../src/lib/dedupe';
 import { hasMediaIntent, MEDIA_SOURCES, type Topic } from '../src/lib/categories';
 import {
@@ -417,6 +418,8 @@ const mastodon: Adapter = async (query, page, opts) => {
   // big instances × first two hashtags, plus the topic's specialist instances
   const jobs: [string, string][] = [];
   for (const host of MASTODON_INSTANCES.slice(0, 2)) for (const tag of tags) jobs.push([host, tag]);
+  // instances added in the admin panel: one tag each, so they never crowd out the big ones
+  for (const host of extraInstances('mastodon').slice(0, 6)) jobs.push([host, tags[0]]);
   for (const host of opts.topic?.instances ?? []) jobs.push([host, tags[0]]);
   if (!opts.topic) jobs.push([MASTODON_INSTANCES[2], tags[0]]);
   const lists = await Promise.all(
@@ -441,11 +444,16 @@ const pixelfed: Adapter = async (query, page, opts) => {
   if (page > 1) return { items: [] };
   const tag = opts.topic ? opts.topic.tags[0] : hashtagOf(query);
   if (!tag) return { items: [] };
-  const data = await fetchJson<{ tags?: { status?: MastoStatus }[] }>(
-    `https://pixelfed.social/api/pixelfed/v2/discover/tag?hashtag=${encodeURIComponent(tag)}`,
-    { timeout: 5000 },
+  // pixelfed.social plus any instances added in the admin panel; a slow or broken one is skipped
+  const hosts = ['pixelfed.social', ...extraInstances('pixelfed').slice(0, 4)];
+  const pages = await Promise.allSettled(
+    hosts.map((h) =>
+      fetchJson<{ tags?: { status?: MastoStatus }[] }>(`https://${h}/api/pixelfed/v2/discover/tag?hashtag=${encodeURIComponent(tag)}`, { timeout: 5000 }),
+    ),
   );
-  const statuses = (data.tags ?? []).map((x) => x.status).filter((s): s is MastoStatus => !!s);
+  const ok = pages.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+  if (!ok.length) throw (pages[0] as PromiseRejectedResult).reason;
+  const statuses = ok.flatMap((d) => (d.tags ?? []).map((x) => x.status)).filter((s): s is MastoStatus => !!s);
   return { items: mastoItems('pixelfed', 'Pixelfed', statuses, query, opts.mature) };
 };
 
@@ -459,7 +467,13 @@ const IMAGE_URL = /\.(jpe?g|png|webp|gif|avif)(\?|$)|\/pictrs\/image\//i;
 
 const lemmy: Adapter = async (query, page, opts) => {
   const params = new URLSearchParams({ q: query, type_: 'Posts', sort: 'TopAll', limit: String(per(opts, 40, 50)), page: String(page) });
-  const data = await fetchJson<{ posts?: LemmyPostView[] }>(`https://lemmy.ml/api/v3/search?${params.toString()}`, { timeout: 5000 });
+  const hosts = ['lemmy.ml', ...extraInstances('lemmy').slice(0, 4)];
+  const pages = await Promise.allSettled(
+    hosts.map((h) => fetchJson<{ posts?: LemmyPostView[] }>(`https://${h}/api/v3/search?${params.toString()}`, { timeout: 5000 })),
+  );
+  const ok = pages.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+  if (!ok.length) throw (pages[0] as PromiseRejectedResult).reason;
+  const data = { posts: ok.flatMap((d) => d.posts ?? []) };
   const items: WebImage[] = [];
   for (const v of data.posts ?? []) {
     const p = v.post;
@@ -2405,7 +2419,7 @@ const SOURCE_DEFS: SourceDef[] = [
 ];
 
 export function isSourceEnabled(def: SourceDef): boolean {
-  return !def.requiresKey || !!process.env[def.requiresKey];
+  return !sourceDisabled(def.id) && (!def.requiresKey || !!process.env[def.requiresKey]);
 }
 
 export function getSourceInfos(): SourceInfo[] {

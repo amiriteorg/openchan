@@ -301,6 +301,8 @@ export async function submitPost(board: string, form: FormData): Promise<PostRes
 
 export interface Me {
   username: string;
+  /** an openchan admin (the gate decides) */
+  admin?: boolean;
   created: number;
   hasPassword: boolean;
   passkeys: { id: number; name: string; created: number; lastUsed: number | null }[];
