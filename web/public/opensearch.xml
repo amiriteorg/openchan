@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>openchan</ShortName>
+  <Description>Search pictures on openchan</Description>
+  <InputEncoding>UTF-8</InputEncoding>
+  <Image width="16" height="16" type="image/svg+xml">https://openchan.app/_/favicon.svg</Image>
+  <Url type="text/html" method="get" template="https://openchan.app/?q={searchTerms}"/>
+  <Url type="application/x-suggestions+json" method="get" template="https://openchan.app/api/suggest?q={searchTerms}&amp;format=opensearch"/>
+</OpenSearchDescription>

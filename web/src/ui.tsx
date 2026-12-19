@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
 import { hashImage } from './visualdup';
-import type { Pin } from './api';
+import { suggest, type Pin } from './api';
 import { createPortal } from 'react-dom';
 import {
   collectionsStore,
@@ -82,22 +82,7 @@ export function TopBar({ route }: { route: Route }) {
           <Mark />
           openchan
         </a>
-        <form
-          className="search"
-          onSubmit={(e) => {
-            e.preventDefault();
-            rememberSearch(q);
-            location.href = href.feed(q.trim() || undefined);
-          }}
-        >
-          <Search size={16} />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search images" enterKeyHint="search" />
-          {q && (
-            <button type="button" className="icon ghost" onClick={() => setQ('')} aria-label="Clear">
-              <X size={15} />
-            </button>
-          )}
-        </form>
+        <SearchBox q={q} setQ={setQ} />
         <nav className="tabs">
           {tab('feed', 'Feed', href.feed())}
           {tab('boards', 'Boards', href.boards())}
@@ -146,10 +131,143 @@ export function Mark({ size = 22 }: { size?: number }) {
   );
 }
 
+/** Suggestions for what's being typed: index tags and earlier searches, fetched after a short pause. */
+function useSuggestions(q: string, enabled = true): string[] {
+  const [list, setList] = useState<string[]>([]);
+  useEffect(() => {
+    if (!enabled || q.trim().length < 2) {
+      setList([]);
+      return;
+    }
+    let live = true;
+    const t = setTimeout(() => suggest(q).then((s) => live && setList(s.filter((x) => x !== q.trim().toLowerCase()).slice(0, 7))), 110);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [q, enabled]);
+  return list;
+}
+
+/** The typed part in normal weight, the completion in bold (reads like a finished thought). */
+function Completion({ text, typed }: { text: string; typed: string }) {
+  const t = typed.trim().toLowerCase();
+  return text.startsWith(t) && t ? (
+    <>
+      <span className="typed">{text.slice(0, t.length)}</span>
+      {text.slice(t.length)}
+    </>
+  ) : (
+    <>{text}</>
+  );
+}
+
+/** Desktop search: suggestions drop down as you type; arrows to move, Enter to go, Esc to close. */
+function SearchBox({ q, setQ }: { q: string; setQ: (v: string) => void }) {
+  const [focused, setFocused] = useState(false);
+  const [typing, setTyping] = useState(false);
+  const [active, setActive] = useState(-1);
+  const list = useSuggestions(q, focused && typing);
+  const open = focused && typing && list.length > 0;
+  useEffect(() => setActive(-1), [list]);
+  const input = useRef<HTMLInputElement>(null);
+  // "/" jumps to search from anywhere (unless already typing somewhere)
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || t?.closest('input, textarea, [contenteditable]')) return;
+      e.preventDefault();
+      input.current?.focus();
+      input.current?.select();
+    };
+    addEventListener('keydown', k);
+    return () => removeEventListener('keydown', k);
+  }, []);
+  const go = (s: string) => {
+    const v = s.trim();
+    rememberSearch(v);
+    setTyping(false);
+    setQ(v);
+    (document.activeElement as HTMLElement | null)?.blur();
+    location.href = href.feed(v || undefined);
+  };
+  return (
+    <form
+      className={`search${open ? ' open' : ''}`}
+      role="search"
+      onSubmit={(e) => {
+        e.preventDefault();
+        go(active >= 0 && open ? list[active] : q);
+      }}
+    >
+      <Search size={16} />
+      <input
+        ref={input}
+        value={q}
+        onChange={(e) => {
+          setQ(e.target.value);
+          setTyping(true);
+        }}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onKeyDown={(e) => {
+          if (!open) return;
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setActive((a) => (a + 1) % list.length);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setActive((a) => (a <= 0 ? list.length - 1 : a - 1));
+          } else if (e.key === 'Escape') {
+            setTyping(false);
+          }
+        }}
+        placeholder="Search images"
+        title="Search (press / )"
+        enterKeyHint="search"
+        role="combobox"
+        aria-expanded={open}
+        aria-controls="search-suggest"
+        aria-autocomplete="list"
+        aria-activedescendant={active >= 0 ? `sg-${active}` : undefined}
+      />
+      {q && (
+        <button type="button" className="icon ghost" onClick={() => setQ('')} aria-label="Clear">
+          <X size={15} />
+        </button>
+      )}
+      {open && (
+        <ul className="suggest" id="search-suggest" role="listbox">
+          {list.map((s, i) => (
+            <li
+              key={s}
+              id={`sg-${i}`}
+              role="option"
+              aria-selected={i === active}
+              className={i === active ? 'on' : ''}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                go(s);
+              }}
+              onMouseEnter={() => setActive(i)}
+            >
+              <Search size={14} />
+              <span>
+                <Completion text={s} typed={q} />
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </form>
+  );
+}
+
 /** Phone search: a bottom sheet whose input sits mid-screen, above the keyboard. */
 function SearchSheet({ initial }: { initial: string }) {
   const [q, setQ] = useState(initial);
   const recent = useStore(recentStore);
+  const suggestions = useSuggestions(q, q !== initial);
   const close = () => searchSheetStore.set(false);
   const go = (s?: string) => {
     if (s) rememberSearch(s);
@@ -179,7 +297,22 @@ function SearchSheet({ initial }: { initial: string }) {
             </button>
           )}
         </form>
-        {recent.length > 0 && (
+        {suggestions.length > 0 && (
+          <ul className="sheet-suggest" role="listbox" aria-label="Suggestions">
+            {suggestions.map((s) => (
+              <li key={s} role="option" aria-selected={false}>
+                <button onClick={() => go(s)}>
+                  <Search size={16} />
+                  <span>
+                    <Completion text={s} typed={q} />
+                  </span>
+                  <ArrowUpRight size={16} className="fill-in" onClick={(e) => (e.stopPropagation(), setQ(`${s} `))} aria-label={`Use ${s}`} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {suggestions.length === 0 && recent.length > 0 && (
           <>
             <p className="sheet-label">
               Recent
@@ -566,8 +699,21 @@ function Lightbox({
       )}
       <div className="lb-bar">
         <div className="lb-meta">
-          <strong>{pin.title}</strong>
-          <span>{pin.source}</span>
+          <strong title={pin.title}>{pin.title}</strong>
+          <span>
+            {[pin.source, pin.creator && pin.creator !== pin.source ? pin.creator : '', pin.w && pin.h ? `${pin.w} × ${pin.h}` : '']
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+          {pin.tags && (
+            <div className="lb-tags">
+              {pin.tags.map((t) => (
+                <a key={t} href={href.feed(t)} onClick={onClose}>
+                  {t}
+                </a>
+              ))}
+            </div>
+          )}
         </div>
         <div className="lb-actions">
           <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)}>

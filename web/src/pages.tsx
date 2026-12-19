@@ -8,7 +8,9 @@ import {
   isImage,
   postPins,
   search,
+  searchPage,
   submitPost,
+  type Related,
   COLOURS,
   filtersKey,
   type Filters,
@@ -56,6 +58,7 @@ export function Feed({ q }: { q?: string }) {
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [related, setRelated] = useState<Related[]>([]);
   const query = q || HOME_TOPIC;
   const gen = useRef(0);
 
@@ -88,6 +91,7 @@ export function Feed({ q }: { q?: string }) {
     setPage(1);
     setDone(false);
     setError(null);
+    setRelated([]);
     setBusy(!cached.length);
     const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
     // searches paint the index half at once; live sources' pictures join at the end when they arrive
@@ -101,10 +105,11 @@ export function Feed({ q }: { q?: string }) {
         })
         .catch(() => {});
     }
-    Promise.all([chan, search(query, 1, mature, showAi, filters)])
-      .then(([c, s]) => {
+    Promise.all([chan, searchPage(query, 1, mature, showAi, filters)])
+      .then(([c, { pins: s, related: rel }]) => {
         full = true;
         if (g !== gen.current) return;
+        setRelated(q && !similar && !TOPICS.includes(q) ? rel : []);
         // board posts lead the home feed, then the open web
         const fresh = [...c.slice(0, 12), ...s];
         addPins(fresh);
@@ -193,8 +198,17 @@ export function Feed({ q }: { q?: string }) {
           )}
         </div>
       </div>
+      {related.length > 0 && (
+        <nav className="chips scroll related" aria-label="Related searches">
+          {related.map((r) => (
+            <a key={r.q} className="chip ghost" href={href.feed(r.q)}>
+              {r.q.length > r.label.length ? `+ ${r.label}` : r.label}
+            </a>
+          ))}
+        </nav>
+      )}
       {error && <Empty title={error} />}
-      {!busy && !error && pins.length === 0 && <Empty title="Nothing found." />}
+      {!busy && !error && pins.length === 0 && <Empty title={q ? `Nothing for “${q}” yet. Try fewer words, or a related one.` : 'Nothing found.'} />}
       <Masonry items={shown} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} dedupe={dedupe} />} />
       {busy && <Spinner />}
       {!busy && pins.length > 0 && shown.length === 0 && <Empty title="Nothing matches these filters yet." />}

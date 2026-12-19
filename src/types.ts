@@ -230,6 +230,8 @@ export interface SearchResponse {
   sources: SourceStat[];
   indexedCount?: number;
   mature?: boolean;
+  /** tags that recur across the results: one tap narrows the search */
+  related?: { label: string; q: string }[];
 }
 
 export interface SourceInfo {

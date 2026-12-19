@@ -21,7 +21,7 @@ const MAX_BYTES = 30 * 1024 * 1024;
 async function download(url: string, referer?: string): Promise<Buffer> {
   const res = await safeFetch(url, {
     headers: { 'User-Agent': USER_AGENT, Accept: 'image/avif,image/webp,image/*,*/*;q=0.5', ...(referer ? { Referer: referer } : {}) },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(12000),
   });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
   const len = Number(res.headers.get('content-length') || 0);

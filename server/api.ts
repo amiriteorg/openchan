@@ -20,6 +20,10 @@ import { analyze as analyzeQuality } from './quality';
 import { keysOf } from '../src/lib/dedupe';
 import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
+import { rerank } from './rerank';
+import { readableTag, relatedTerms } from './suggest';
+
+const webHost = (it: WebImage) => (it.source === 'web' ? (it.sourceName || '').toLowerCase().replace(/^www\./, '') : undefined);
 import { webCrawler } from './webCrawler';
 import { PublicStoreError, publicStore } from './publicStore';
 
@@ -70,10 +74,15 @@ const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
 function startQualityWorker() {
   if (qualityStarted || process.env.OPENCHAN_QUALITY === '0') return;
   qualityStarted = true;
-  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 8, 1), 16);
+  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 16, 1), 24);
   const HOST_GAP = 350;
-  const busyHosts = new Set<string>();
+  // big image CDNs take a few requests at once; everyone else gets one at a time
+  const CDN = /(^|\.)(staticflickr\.com|cloudfront\.net|are\.na|archive\.org|wikimedia\.org|europeana\.eu|artic\.edu|clevelandart\.org|vam\.ac\.uk|wellcomecollection\.org|nasa\.gov|wallhaven\.cc|bsky\.app|cdn\.bsky\.app|metmuseum\.org)$/;
+  const hostCap = (h: string) => (CDN.test(h) ? 4 : 1);
+  const busyHosts = new Map<string, number>();
   const hostFreeAt = new Map<string, number>();
+  // a host that keeps failing (403s, timeouts) rests for a while instead of tying up lanes
+  const hostFails = new Map<string, number>();
   const inFlight = new Set<string>();
   let queue: IndexedImage[] = [];
   const hostOf = (it: IndexedImage) => {
@@ -90,11 +99,20 @@ function startQualityWorker() {
     const now = Date.now();
     const i = queue.findIndex((it) => {
       const h = hostOf(it);
-      return h && !busyHosts.has(h) && (hostFreeAt.get(h) ?? 0) <= now;
+      return h && (busyHosts.get(h) ?? 0) < hostCap(h) && (hostFreeAt.get(h) ?? 0) <= now;
     });
     if (i < 0) {
-      // every queued host is busy: drop unparseable entries so they don't clog the queue
-      queue = queue.filter((it) => hostOf(it));
+      // every queued host is busy: drop unparseable entries, and resting hosts' pictures
+      // (they retry next week), so they don't clog the queue
+      queue = queue.filter((it) => {
+        const h = hostOf(it);
+        if (!h) return false;
+        if ((hostFails.get(h) ?? 0) >= 5 && (hostFreeAt.get(h) ?? 0) > now) {
+          indexStore.applyQuality(it.id, null);
+          return false;
+        }
+        return true;
+      });
       return undefined;
     }
     return queue.splice(i, 1)[0];
@@ -107,19 +125,31 @@ function startQualityWorker() {
         continue;
       }
       const host = hostOf(it);
-      busyHosts.add(host);
+      busyHosts.set(host, (busyHosts.get(host) ?? 0) + 1);
       inFlight.add(it.id);
       qualityState.running = true;
       try {
         indexStore.applyQuality(it.id, await analyzeQuality(it));
         qualityState.done++;
+        hostFails.delete(host);
       } catch {
         indexStore.applyQuality(it.id, null);
         qualityState.failed++;
+        const f = (hostFails.get(host) ?? 0) + 1;
+        hostFails.set(host, f);
+        if (hostFails.size > 5000) hostFails.clear();
+        if (f === 5) {
+          // its queued pictures wait for the weekly retry rather than block the queue
+          for (const q of queue) if (hostOf(q) === host) indexStore.applyQuality(q.id, null);
+          queue = queue.filter((q) => hostOf(q) !== host);
+        }
       } finally {
-        busyHosts.delete(host);
+        const left = (busyHosts.get(host) ?? 1) - 1;
+        if (left > 0) busyHosts.set(host, left);
+        else busyHosts.delete(host);
         inFlight.delete(it.id);
-        hostFreeAt.set(host, Date.now() + HOST_GAP);
+        const fails = hostFails.get(host) ?? 0;
+        hostFreeAt.set(host, Date.now() + (fails >= 5 ? 10 * 60_000 : hostCap(host) > 1 ? 60 : HOST_GAP));
         if (hostFreeAt.size > 5000) hostFreeAt.clear();
         qualityState.lastAt = Date.now();
       }
@@ -223,15 +253,6 @@ export function passesFilters(it: WebImage, f: Filters): boolean {
 }
 
 /** Alternate two ranked lists (live first) so neither crowds the other out. */
-function mix<T>(a: T[], b: T[]): T[] {
-  const out: T[] = [];
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    if (i < a.length) out.push(a[i]);
-    if (i < b.length) out.push(b[i]);
-  }
-  return out;
-}
-
 const PAGE_FROM_INDEX = 120;
 
 /** Free-text matches from the index: every word first, then pictures that share most of them. */
@@ -366,7 +387,7 @@ async function search(
     const anyFilter = !!filterKey(filters);
 
     // relevance + quality bar (see server/relevance.ts)
-    const gated = gate(live, { topic, query, hideAi });
+    const gated = gate(live, { topic, query, hideAi, keepOrder: true });
     const fresh = gated.kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
 
     // the local index (a million crawled pictures, probed for quality) is searched alongside
@@ -387,14 +408,15 @@ async function search(
       const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
       local = gate(
         raw.filter((i) => unseen(i) && !identityKeys(i).some((k) => liveKeys.has(k)) && (identityKeys(i).forEach((k) => liveKeys.add(k)), true)),
-        { topic, query, hideAi },
+        { topic, query, hideAi, keepOrder: true },
       ).kept.map((i) => ({ ...i, indexed: true }));
     } catch {
       // ignore index errors
     }
 
     // keep first paint light: a page is at most 240 images
-    const results: WebImage[] = mix(fresh, local).slice(0, 240);
+    // one ordering for live and indexed alike: on-query first, good pictures first, spread out
+    const results: WebImage[] = rerank([...fresh, ...local], { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
     const response: SearchResponse = {
@@ -403,6 +425,7 @@ async function search(
       topic: topic?.id,
       filtered: gated.dropped,
       results,
+      related: page === 1 && !topic ? relatedTerms(results, query) : undefined,
       sources,
       indexedCount,
       mature,
@@ -665,6 +688,20 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
 
   if (path === '/api/index/quality') {
     sendJson(res, 200, { ...indexStore.qualityStats(), dedupe: indexStore.dedupeStats(), worker: qualityState, proxy: getProxyCacheStats() });
+    return true;
+  }
+
+  if (path === '/api/suggest') {
+    const q = (url.searchParams.get('q') || '').slice(0, 60);
+    try {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      const suggestions = indexStore.suggest(q, readableTag, 8);
+      // browsers' search-engine suggestions use the OpenSearch shape: [query, [completions]]
+      if (url.searchParams.get('format') === 'opensearch') sendJson(res, 200, [q, suggestions.map((x) => x.q)]);
+      else sendJson(res, 200, { q, suggestions });
+    } catch {
+      sendJson(res, 200, { q, suggestions: [] });
+    }
     return true;
   }
 

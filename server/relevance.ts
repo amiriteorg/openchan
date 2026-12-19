@@ -1,6 +1,7 @@
 import type { WebImage, IndexedImage } from '../src/types';
 import { aiVerdict, type AiVerdict } from '../src/lib/ai';
 import { keysOf } from '../src/lib/dedupe';
+import { queryTerms, termIn, wordsOf } from './rerank';
 import { hasMediaIntent, isSpam, isTextScreenshot, itemTopicScore, MEDIA_SOURCES, topicScore, type Topic } from '../src/lib/categories';
 
 /**
@@ -76,12 +77,7 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
   const crossPosts = new Set<string>();
   const posts = new Set<string>();
   // content words only (decades/numbers alone don't make a match), plural-folded
-  const stem = (w: string) => (w.length > 3 ? w.replace(/(es|s)$/, '') : w);
-  const tokens = opts.query
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((t) => t.length > 1 && !STOP.has(t) && !/^\d+s?$/.test(t))
-    .map(stem);
+  const tokens = queryTerms(opts.query).filter((t) => !STOP.has(t) && !/^\d+s?$/.test(t));
   const captions = new Map<string, number>();
   const kept: WebImage[] = [];
   for (const it of items) {
@@ -122,8 +118,10 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
         continue;
       }
     } else if (tokens.length) {
-      const low = text.toLowerCase();
-      if (!tokens.some((tok) => low.includes(tok))) {
+      // whole words (and their plurals), so "red" doesn't match "Redlands"
+      const words = new Set(wordsOf(text));
+      const glued = tokens.length > 1 && text.toLowerCase().includes(tokens.join(''));
+      if (!glued && !tokens.some((tok) => termIn(tok, words))) {
         dropped['off-topic']++;
         continue;
       }
@@ -187,7 +185,7 @@ export function rank(items: WebImage[], topic: Topic | undefined, tokens: string
     const text = textOf(it).toLowerCase();
     let s = topic
       ? Math.min(3, topicScore(topic, text, hostOf(it))) + (it.source === 'arena' && topic.arena?.some((ch) => it.via === `#${ch}`) ? 2 : 0)
-      : tokens.filter((tok) => text.includes(tok)).length * 1.5;
+      : tokens.filter((tok) => termIn(tok, wordsOf(text))).length * 1.5;
     const q = (it as IndexedImage).quality;
     if (q) s += (q.score - 60) / 20;
     const edge = Math.max(Number(it.width) || 0, Number(it.height) || 0);

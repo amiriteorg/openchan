@@ -1,3 +1,4 @@
+import { queryTerms, termForms } from './rerank';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -56,11 +57,26 @@ function normalizeQueryKey(q: string): string {
 }
 
 function tokenize(q: string): string[] {
-  return q
+  const all = q
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter((t) => t.length > 1)
     .slice(0, 8);
+  // "art of the poster": the little words would have to match too
+  const content = queryTerms(q);
+  return content.length ? content : all;
+}
+
+/**
+ * One query word as an FTS5 expression: the word and its plural/singular, and
+ * for long words a prefix ("brutalist" finds "brutalism") — but never a bare
+ * prefix on short words, so "red" doesn't find "Redlands".
+ */
+export function ftsTerm(token: string): string {
+  const f = termForms(token.replace(/"/g, ''));
+  const parts = f.exact.map((w) => `"${w}"`);
+  if (f.prefix) parts.push(`"${f.prefix}"*`);
+  return parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`;
 }
 
 function bands(hex: string): number[] {
@@ -117,6 +133,8 @@ export interface QueueEntry {
 
 export interface SearchParams {
   q?: string;
+  /** match every word as a prefix (the fallback when the precise words find nothing) */
+  prefix?: boolean;
   mature?: boolean;
   source?: string;
   tag?: string;
@@ -723,7 +741,8 @@ export class IndexStore {
       // every token must match (prefix), weighted by column; quality nudges the order
       from = 'fts JOIN items i ON i.rid = fts.rowid';
       where.unshift('fts MATCH ?');
-      fromArgs.push(tokens.map((t) => `"${t.replace(/"/g, '')}"*`).join(params.any ? ' OR ' : ' '));
+      // precise words first; a half-typed word ("typo") falls back to a prefix match below
+      fromArgs.push((params.prefix ? tokens.map((t) => `"${t.replace(/"/g, '')}"*`) : tokens.map(ftsTerm)).join(params.any ? ' OR ' : ' AND '));
       if (tag) {
         where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
         args.push(tag);
@@ -763,10 +782,42 @@ export class IndexStore {
     } catch {
       return { items: [], total: 0 };
     }
+    if (!rows.length && tokens.length && !params.prefix && offset === 0) return this.search({ ...params, prefix: true });
     return {
       items: rows.map((r) => ({ ...(JSON.parse(r.data) as IndexedImage), indexed: true })),
       total: Math.max(total, offset + rows.length),
     };
+  }
+
+  /**
+   * Search-box suggestions for what's been typed: tags in the index that start
+   * with it (most pictures first), then earlier searches that start with it.
+   */
+  suggest(prefix: string, clean: (t: string) => string | null, limit = 8): { q: string; n: number }[] {
+    this.ensureLoaded();
+    const p = prefix.toLowerCase().replace(/\s+/g, ' ').trimStart();
+    if (p.trim().length < 2) return [];
+    const hi = `${p}\uffff`;
+    const tags = this.st('SELECT tag, n FROM tag_counts WHERE tag >= ? AND tag < ? AND n >= 3 LIMIT 4000').all(p, hi) as { tag: string; n: number }[];
+    const out = new Map<string, number>();
+    for (const r of tags.sort((a, b) => b.n - a.n)) {
+      const t = clean(r.tag);
+      if (t && !out.has(t)) out.set(t, r.n);
+      if (out.size >= limit * 2) break;
+    }
+    const key = normalizeQueryKey(p);
+    const qs = this.st('SELECT query, count FROM queries WHERE qkey >= ? AND qkey < ? AND count > 0 ORDER BY count DESC LIMIT 20').all(key, `${key}\uffff`) as { query: string; count: number }[];
+    for (const r of qs) {
+      const q = r.query.toLowerCase().trim();
+      if (q.length <= 40 && !q.startsWith('like:') && !out.has(q) && clean(q.split(' ').slice(0, 3).join(' '))) out.set(q, r.count);
+    }
+    // "japanesegarden" is "japanese garden" glued: keep the spaced one
+    const spaced = new Set([...out.keys()].filter((k) => k.includes(' ')).map((k) => k.replace(/\s+/g, '')));
+    return [...out.entries()]
+      .filter(([q]) => q.includes(' ') || !spaced.has(q))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([q, n]) => ({ q, n }));
   }
 
   /** How many items contain each word (from the full-text index itself). */

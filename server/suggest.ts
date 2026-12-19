@@ -1,0 +1,95 @@
+import type { WebImage } from '../src/types';
+import { queryTerms, termIn, wordsOf } from './rerank';
+
+/**
+ * Words worth offering back to a person searching: search suggestions as they
+ * type, and "related" refinements under a results page. Both come from tags,
+ * which are noisy (licence marks, upload categories, glued hashtags), so only
+ * short, readable tags pass.
+ */
+
+const NOISE = /^(pd|cc|uploads?|files?|licen[cs]e|category|categories|photos?|images?|media|flickr|wikimedia|commons|museum|archive|fediverse|forum|social|pics|general|wallpaper|design reference|metropolitan museum|europeana|openverse|bluesky|mastodon|pixelfed|lemmy|misskey|self-published|own work|unknown|untitled|public domain|no known|nara|loc|smithsonian)\b/;
+const DERIVED = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'wide', 'high-res']);
+
+const INSTITUTION = /\b(museum|museu|library|archives?|institute|centre|center|collection|aggregator|university|repository|foundation|heritage|national)\b/;
+
+export function readableTag(raw: string): string | null {
+  const t = raw.toLowerCase().trim().replace(/\s+/g, ' ');
+  if (t.length < 3 || t.length > 28) return null;
+  if (/[:_/=|#@\\[\]{}()<>'"]/.test(t)) return null;
+  if (NOISE.test(t) || DERIVED.has(t) || INSTITUTION.test(t)) return null;
+  const words = t.split(' ');
+  if (words.length > 3) return null;
+  // glued hashtags ("architecturephotography") read badly
+  if (words.length === 1 && t.length > 16) return null;
+  // numbers only as decades or the usual design shorthands
+  for (const w of words) if (/\d/.test(w) && !/^(1[5-9]|20)\d0s$|^(3d|2d|y2k|35mm|120mm)$/.test(w)) return null;
+  if (!/\p{L}/u.test(t)) return null;
+  return t;
+}
+
+/**
+ * Tags that recur across a page of results and aren't the query itself:
+ * "mid century chair" → eames, teak, danish modern, upholstery…
+ */
+/** Too broad to narrow anything, or the name of who holds the picture rather than what it shows. */
+const BROAD = new Set([
+  'art', 'design', 'photo', 'photography', 'image', 'picture', 'vintage', 'film', 'print', 'prints', 'textures', 'texture', 'nature',
+  'architecture', 'illustration', 'graphic', 'graphics', 'color', 'colour', 'dark', 'space', 'posters', 'poster', 'interiors', 'fashion',
+  'typography', 'branding', 'packaging', 'streetwear', 'ui', 'web design', '3d', 'beautiful', 'cool', 'new', 'old', 'love', 'instagood',
+  'photooftheday', 'picoftheday', 'artwork', 'artist', 'drawing', 'painting', 'prints and drawing', 'prints and drawings', 'paper fiber product',
+  'united states', 'great britain', 'england', 'europe', 'america', 'american', 'north and central america', 'object', 'objects', 'item',
+]);
+const WORDISH = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'are', 'was', 'his', 'her', 'its', 'our', 'your', 'my', 'me', 'one', 'two', 'aug', 'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'sep', 'oct', 'nov', 'dec', 'img', 'dsc', 'sony', 'canon', 'nikon', 'fuji', 'iphone']);
+const COLOURS = new Set(['black', 'white', 'grey', 'gray', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'blackandwhite', 'black and white', 'bw', 'monochrome']);
+
+/** Some sources "tag" a post with the words of its caption: those tags say nothing new. */
+function captionTags(it: WebImage): boolean {
+  const tags = (it.tags ?? []).slice(0, 4).map((t) => t.toLowerCase());
+  if (tags.length < 3) return false;
+  const words = new Set(wordsOf(it.title || ''));
+  return tags.every((t) => words.has(t));
+}
+
+export function relatedTerms(results: WebImage[], query: string, max = 10): { label: string; q: string }[] {
+  const terms = queryTerms(query);
+  const latin = !/[^\p{Script=Latin}\d\s'&.,-]/u.test(query);
+  // a tag counts once per author: forty uploads from one account are one opinion
+  const voices = new Map<string, Set<string>>();
+  for (const it of results.slice(0, 160)) {
+    if (captionTags(it)) continue;
+    const who = `${it.source}|${(it.creator || it.via || it.id).toLowerCase()}`;
+    for (const raw of it.tags ?? []) {
+      const t = readableTag(raw);
+      if (!t || BROAD.has(t) || COLOURS.has(t) || WORDISH.has(t) || INSTITUTION.test(t)) continue;
+      if (latin && /[^\p{Script=Latin}\d\s'&.,-]/u.test(t)) continue;
+      let set = voices.get(t);
+      if (!set) voices.set(t, (set = new Set()));
+      set.add(who);
+    }
+  }
+  const counts = new Map([...voices.entries()].map(([t, v]) => [t, v.size]));
+  const out: string[] = [];
+  const taken = new Set<string>();
+  for (const [t, n] of [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    if (n < 3) break;
+    const words = wordsOf(t);
+    // the query itself, or only its words
+    if (words.every((w) => terms.some((q) => termIn(q, [w])))) continue;
+    // one spelling per word ("chair" / "chairs")
+    const key = words.map((w) => w.replace(/(es|s)$/, '')).join(' ');
+    if (taken.has(key)) continue;
+    taken.add(key);
+    out.push(t);
+    if (out.length >= max) break;
+  }
+  return out.map((label) => ({ label, q: refine(query, label) }));
+}
+
+/** What a refinement chip searches for: the tag on its own if it already carries the query's words, else the query narrowed by it. */
+export function refine(query: string, tag: string): string {
+  const terms = queryTerms(query);
+  const words = wordsOf(tag);
+  if (terms.length && terms.some((q) => termIn(q, words))) return tag;
+  return `${query.trim()} ${tag}`;
+}

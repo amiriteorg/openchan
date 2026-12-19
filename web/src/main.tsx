@@ -5,7 +5,7 @@ import { Boards, Feed, Thread } from './pages';
 import { Library } from './library';
 import { PostSheet } from './post';
 import { Account } from './account';
-import { loadSession, useRoute } from './state';
+import { href, loadSession, useRoute } from './state';
 import { TopBar } from './ui';
 
 function App() {
@@ -26,6 +26,12 @@ function App() {
 }
 
 loadSession();
+
+// openchan.app/?q=… (browser search engines, shared links) opens that search
+{
+  const dq = new URLSearchParams(location.search).get('q');
+  if (dq && location.pathname === '/' && !location.hash.replace(/^#\/?/, '')) history.replaceState(null, '', href.feed(dq));
+}
 
 createRoot(document.getElementById('app')!).render(
   <StrictMode>

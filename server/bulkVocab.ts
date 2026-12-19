@@ -123,6 +123,48 @@ const TRADES = [
   'stoneware', 'earthenware', 'tile design', 'azulejo', 'majolica', 'delftware', 'celadon', 'raku', 'studio pottery', 'model making',
 ];
 
+/** Second trade list (2026-12): movements, makers, materials and techniques designers search by. Append only. */
+const MAKERS = [
+  // graphic design & type
+  'swiss style', 'international typographic style', 'modernist graphic design', 'constructivist poster', 'polish poster', 'japanese poster',
+  'cuban poster', 'psychedelic poster', 'punk flyer', 'zine', 'fanzine', 'gig poster', 'exhibition poster', 'olympic pictograms',
+  'corporate identity', 'logo mark', 'wordmark', 'type foundry', 'specimen book', 'wood type', 'metal type', 'grotesque typeface',
+  'serif typeface', 'art deco lettering', 'victorian typography', 'sign painting', 'ghost sign', 'hand lettering', 'mural lettering',
+  'cassandre', 'mucha', 'toulouse-lautrec', 'jules cheret', 'aubrey beardsley', 'william morris', 'el lissitzky', 'rodchenko',
+  'herbert bayer', 'jan tschichold', 'lucian bernhard', 'ludwig hohlwein', 'edward mcknight kauffer', 'abram games', 'paul rand',
+  'saul bass', 'otl aicher', 'josef muller-brockmann', 'wim crouwel', 'massimo vignelli', 'alvin lustig', 'push pin studios',
+  // architecture & interiors
+  'bauhaus building', 'beaux-arts', 'gothic revival', 'victorian house', 'georgian architecture', 'tudor house', 'art deco building',
+  'streamline moderne', 'international style', 'metabolism architecture', 'postmodern architecture', 'deconstructivism', 'parametric architecture',
+  'vernacular architecture', 'adobe', 'timber frame', 'rammed earth', 'glass house', 'a-frame house', 'modernist villa', 'social housing',
+  'housing estate', 'cooperative housing', 'concrete church', 'modernist church', 'stairwell', 'skylight', 'clerestory', 'cantilever',
+  'colonnade', 'arcade', 'cloister', 'vaulted ceiling', 'coffered ceiling', 'mosaic floor', 'zellige', 'japanese interior', 'tatami',
+  'scandinavian interior', 'mid-century interior', 'kitchen design', 'bathroom tiles', 'reading room', 'concert hall', 'swimming pool',
+  'frank lloyd wright', 'le corbusier', 'mies van der rohe', 'alvar aalto', 'gaudi', 'louis kahn', 'oscar niemeyer', 'luis barragan',
+  'carlo scarpa', 'eileen gray', 'charles rennie mackintosh', 'otto wagner', 'victor horta', 'adolf loos', 'eero saarinen',
+  // furniture & objects
+  'bentwood chair', 'windsor chair', 'thonet', 'eames chair', 'wishbone chair', 'cantilever chair', 'stool', 'daybed', 'chaise longue',
+  'sideboard', 'credenza', 'chest of drawers', 'wardrobe', 'secretary desk', 'folding screen', 'pendant lamp', 'desk lamp', 'floor lamp',
+  'table lamp', 'sconce', 'vase design', 'bowl', 'jug', 'pitcher', 'goblet', 'decanter', 'carafe', 'ashtray', 'radio cabinet', 'gramophone',
+  'record player', 'sewing machine', 'calculator', 'wristwatch', 'pocket watch', 'fountain pen', 'pocket knife', 'tool design', 'scissors',
+  // fashion & textile
+  'haute couture gown', 'couture house', 'worth gown', 'poiret', 'fortuny', 'schiaparelli', 'chanel suit', 'dior new look', 'balenciaga',
+  'flapper dress', 'tea gown', 'kimono pattern', 'hanbok', 'sari', 'kaftan', 'djellaba', 'poncho', 'embroidered jacket', 'kantha', 'suzani',
+  'shibori', 'indigo dye', 'tie dye', 'resist dye', 'printed cotton', 'calico', 'wax print', 'kente cloth', 'mudcloth', 'tapa cloth',
+  'woven textile', 'tapestry weaving', 'bauhaus textile', 'marimekko', 'liberty print', 'william morris pattern', 'arts and crafts',
+  'costume design', 'theatre costume', 'millinery', 'hat design', 'shoe', 'boot design', 'glove', 'fan design', 'fashion magazine',
+  'vogue cover', 'harper bazaar', 'pattern book', 'knitting pattern',
+  // photography & image-making
+  'platinum print', 'albumen print', 'gelatin silver print', 'salt print', 'photogram', 'autochrome', 'kodachrome', 'chromolithograph',
+  'mezzotint', 'aquatint', 'drypoint', 'wood engraving', 'silkscreen', 'stencil', 'pochoir', 'gold leaf', 'ink wash', 'sumi-e',
+  'botanical print', 'herbarium', 'natural history plate', 'ornithology plate', 'shell illustration', 'mineral specimen', 'scientific diagram',
+  'anatomy plate', 'astronomical chart', 'star map', 'celestial atlas', 'nautical chart', 'city map', 'bird eye view map', 'panorama map',
+  // nature & material reference
+  'lichen', 'bark texture', 'sand texture', 'water texture', 'ice texture', 'cloud texture', 'concrete texture', 'plaster texture',
+  'terracotta', 'patina', 'verdigris', 'copper', 'brass', 'gold', 'silver', 'chrome', 'aluminium', 'steel', 'glass texture', 'resin',
+  'leather texture', 'felt', 'wool', 'cork', 'bamboo', 'rattan', 'wicker', 'stone wall', 'cobblestone', 'slate', 'granite', 'travertine',
+];
+
 export function bulkVocabulary(): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -140,5 +182,6 @@ export function bulkVocabulary(): string[] {
   for (const c of COLORS) for (const s of COLOR_SUBJECTS) push(`${c} ${s}`);
   for (const e of ERAS) for (const s of ERA_SUBJECTS) push(`${e} ${s}`);
   for (const q of TRADES) push(q);
+  for (const q of MAKERS) push(q);
   return out;
 }

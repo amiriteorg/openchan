@@ -24,6 +24,9 @@ export interface Pin {
   keys?: string[];
   /** 'ai' = evidence of AI generation, 'likely' = generator-sized only */
   ai?: 'ai' | 'likely' | 'camera' | 'unknown';
+  /** a few readable subject tags (each one a search) and who made it */
+  tags?: string[];
+  creator?: string;
 }
 
 export interface Collection {
@@ -85,8 +88,10 @@ interface WebImage {
   width?: number;
   height?: number;
   mature?: boolean;
-  quality?: { score: number; tier: string; dominant: string };
+  quality?: { score: number; tier: string; dominant: string; width?: number; height?: number };
   ai?: 'ai' | 'likely' | 'camera' | 'unknown';
+  tags?: string[];
+  creator?: string;
 }
 
 /** Sources whose images live on arbitrary hosts (fediverse instances, crawls). */
@@ -99,6 +104,23 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 
+const TAG_NOISE = /^(fediverse|forum|social|pics|design reference|museum|archive|general|wallpaper|photo|photography|image|art|design|2k|4k|hd|full hd|low-res|sharp|graphic|blurry|vivid|monochrome|dark|light|landscape|portrait|square|tall|wide|panorama)$|^(pd|cc)[- ]|[:_/=|#]|\d{3,}/;
+
+/** Subject tags worth showing in the viewer: not licence marks, not the caption's own words. */
+function pinTags(it: WebImage): string[] | undefined {
+  const tags = (it.tags ?? []).map((t) => t.toLowerCase().trim());
+  const words = new Set((it.title || '').toLowerCase().split(/[^\p{L}\p{N}]+/u));
+  // some sources "tag" a post with its caption's words
+  if (tags.length >= 3 && tags.slice(0, 4).every((t) => words.has(t))) return undefined;
+  const out: string[] = [];
+  for (const t of tags) {
+    if (t.length < 3 || t.length > 26 || TAG_NOISE.test(t) || out.includes(t)) continue;
+    out.push(t);
+    if (out.length >= 6) break;
+  }
+  return out.length ? out : undefined;
+}
+
 function webPin(it: WebImage): Pin {
   const local = it.thumbUrl.startsWith('/');
   const chan = it.source === 'openchan' ? it.pageUrl.match(/^\/(\w+)\/thread\/(\d+)\.html/) : null;
@@ -110,9 +132,12 @@ function webPin(it: WebImage): Pin {
     thumb: local ? it.thumbUrl : proxyPath(grid.url, GRID_WIDTH, grid.any),
     srcset: local ? undefined : GRID_WIDTHS.map((w) => `${proxyPath(grid.url, w, grid.any)} ${w}w`).join(', '),
     full: it.fullUrl.startsWith('/') ? it.fullUrl : proxyPath(big.url, FULL_WIDTH, big.any),
-    w: it.width,
-    h: it.height,
+    // the probe measured the real file; metadata sizes are sometimes a preview's
+    w: it.quality?.width || it.width,
+    h: it.quality?.height || it.height,
     title: it.title,
+    tags: pinTags(it),
+    creator: it.creator || undefined,
     source: it.sourceName,
     href: chan ? undefined : it.pageUrl,
     thread: chan ? { board: chan[1], id: Number(chan[2]) } : undefined,
@@ -158,7 +183,24 @@ export const COLOURS: { id: string; hex: string }[] = [
 
 export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind].filter(Boolean).join('|');
 
+export interface Related {
+  label: string;
+  q: string;
+}
+
 export async function search(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}, fast = false): Promise<Pin[]> {
+  return (await searchPage(q, page, mature, showAi, f, fast)).pins;
+}
+
+/** A results page plus the refinements the server found in it. */
+export async function searchPage(
+  q: string,
+  page: number,
+  mature: boolean,
+  showAi = false,
+  f: Filters = {},
+  fast = false,
+): Promise<{ pins: Pin[]; related: Related[] }> {
   const p = new URLSearchParams({ q, page: String(page) });
   // fast: the index half of the page only (~0.1 s), painted while live sources answer
   if (fast) p.set('fast', '1');
@@ -168,8 +210,24 @@ export async function search(q: string, page: number, mature: boolean, showAi = 
   if (f.shape) p.set('shape', f.shape);
   if (f.hd) p.set('hd', '1');
   if (f.kind) p.set('kind', f.kind);
-  const d = await json<{ results: WebImage[] }>(`/api/search?${p}`);
-  return d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin);
+  const d = await json<{ results: WebImage[]; related?: Related[] }>(`/api/search?${p}`);
+  return { pins: d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin), related: d.related ?? [] };
+}
+
+/** Search-box suggestions (tags and earlier searches that start with what's typed). */
+const suggestCache = new Map<string, Promise<string[]>>();
+export function suggest(q: string): Promise<string[]> {
+  const k = q.toLowerCase().replace(/\s+/g, ' ').trimStart();
+  if (k.trim().length < 2) return Promise.resolve([]);
+  let p = suggestCache.get(k);
+  if (!p) {
+    p = json<{ suggestions: { q: string }[] }>(`/api/suggest?q=${encodeURIComponent(k)}`)
+      .then((d) => d.suggestions.map((s) => s.q))
+      .catch(() => []);
+    suggestCache.set(k, p);
+    if (suggestCache.size > 300) suggestCache.delete(suggestCache.keys().next().value!);
+  }
+  return p;
 }
 
 let boardsCache: Promise<Board[]> | null = null;
