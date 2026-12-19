@@ -205,23 +205,33 @@ export function Feed({ q }: { q?: string }) {
   // one visual-duplicate registry per feed (new query = fresh registry)
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
   const end = done || page >= MAX_PAGES;
+  // the page has a title row (a search): the filters button sits there; otherwise at the end of the topics
+  const titled = !!similar || (!!q && !TOPICS.includes(q));
+  const filtersToggle = (
+    <button className={`chip filters-toggle${filtersOpen || fk ? ' on' : ''}`} onClick={() => setFiltersOpen(!filtersOpen)} aria-expanded={filtersOpen || !!fk} aria-label="Filters">
+      <SlidersHorizontal size={14} />
+      <span className="ft-label">Filters</span>
+      {fk ? ` · ${fk.split('|').length}` : ''}
+    </button>
+  );
   return (
     <>
-      <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
-        <a className={`chip${!q ? ' on' : ''}`} href={href.feed()}>
-          For you
-        </a>
-        {TOPICS.map((t) => (
-          <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)}>
-            {t}
+<div className={`topics-bar${titled ? '' : ' with-toggle'}`}>
+              <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
+          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()}>
+            For you
           </a>
-        ))}
-      </ScrollRow>
+          {TOPICS.map((t) => (
+            <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)}>
+              {t}
+            </a>
+          ))}
+        </ScrollRow>
+        {!titled && filtersToggle}
+      </div>
       <div className={`filters${filtersOpen || fk ? ' open' : ''}`}>
         {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
-        <button className={`chip filters-toggle${filtersOpen || fk ? ' on' : ''}`} onClick={() => setFiltersOpen(!filtersOpen)} aria-expanded={filtersOpen || !!fk}>
-          <SlidersHorizontal size={14} /> Filters{fk ? ` · ${fk.split('|').length}` : ''}
-        </button>
+        {titled && filtersToggle}
         <ScrollRow className="filter-row scroll" label="Filters">
           <div className="seg-mini" role="group" aria-label="Size and shape">
             <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
