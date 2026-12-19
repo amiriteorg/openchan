@@ -216,6 +216,9 @@ function Canvases() {
         <button className="chip ghost" onClick={() => void openNewCanvas('Untitled canvas', []).catch((e: Error) => alert(e.message))}>
           <Plus size={14} /> New canvas
         </button>
+        <a className="chip ghost" href={href.canvases()}>
+          Public canvases
+        </a>
       </div>
     </>
   );

@@ -380,3 +380,51 @@ describe('canvas order keys', () => {
     expect(long.ok && long.el.index).toBe('b00V');
   });
 });
+
+describe('who can see and edit a canvas', () => {
+  let store: CanvasStore;
+  beforeEach(() => {
+    store = new CanvasStore(':memory:');
+  });
+  afterEach(() => store.close());
+
+  it('private by default: the key draws, everyone else looks, and it is not listed', () => {
+    const { id, editKey } = store.create('personal', 'Mine');
+    store.applyOps(id, { elements: [rect()] }, true);
+    expect(store.meta(id)!.visibility).toBe('link');
+    expect(store.canEdit(id, undefined, false)).toBe(false);
+    expect(store.canEdit(id, editKey, false)).toBe(true);
+    expect(store.listPublic().map((c) => c.id)).not.toContain(id);
+  });
+
+  it('"anyone can edit" opens drawing to all and lists it with a cover', () => {
+    const { id } = store.create('personal', 'Zine covers');
+    store.applyOps(id, { elements: [rect()], files: { f1: FILE } }, true);
+    store.setVisibility(id, 'edit');
+    expect(store.canEdit(id, undefined, false)).toBe(true);
+    const listed = store.listPublic().find((c) => c.id === id)!;
+    expect(listed.visibility).toBe('edit');
+    expect(listed.cover).toEqual([FILE]);
+  });
+
+  it('"anyone can view" is listed but drawing still needs the key; locked canvases drop out', () => {
+    const { id } = store.create('personal', 'Lookbook');
+    store.applyOps(id, { elements: [rect()] }, true);
+    store.setVisibility(id, 'view');
+    expect(store.canEdit(id, undefined, false)).toBe(false);
+    expect(store.listPublic().map((c) => c.id)).toContain(id);
+    store.setLocked(id, true);
+    expect(store.listPublic().map((c) => c.id)).not.toContain(id);
+  });
+
+  it('empty canvases are not listed; thread canvases are once something is on them', () => {
+    const { id } = store.create('personal', 'Empty');
+    store.setVisibility(id, 'edit');
+    expect(store.listPublic().map((c) => c.id)).not.toContain(id);
+    const t = store.ensureThread('t-art-7')!;
+    expect(store.listPublic().map((c) => c.id)).not.toContain(t.id);
+    store.applyOps(t.id, { elements: [rect()] }, true);
+    expect(store.listPublic().map((c) => c.id)).toContain(t.id);
+    expect(() => store.setVisibility(t.id, 'link')).toThrow(/thread/);
+  });
+});

@@ -18,7 +18,7 @@ import type { AppState, BinaryFileData, ExcalidrawImperativeAPI, ExcalidrawIniti
 import type { ClipboardData } from '@excalidraw/excalidraw/clipboard';
 import type { RemoteExcalidrawElement } from '@excalidraw/excalidraw/data/reconcile';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CanvasHttpError, getCanvas, sendOps, type CanvasImage, type CanvasState } from './client';
+import { CanvasHttpError, getCanvas, sendOps, sendPresence, sessionId, type CanvasImage, type CanvasState } from './client';
 import { fileIdFor, loadImage, masonry, openchanSrc, openchanSrcFromHtml } from './images';
 import { isValidOrderKey } from '../../../src/lib/orderKey';
 
@@ -35,6 +35,11 @@ export interface CanvasEditorProps {
   onRequestImages?: () => Promise<CanvasImage[]>;
   /** "Post to a board": the canvas as a PNG, sized for posting */
   onPost?: (png: File) => void;
+  /** your name on other people's screens (signed-in username), otherwise "Guest" */
+  me?: string;
+  /** the Share button: its label, and what it opens (a button on wide screens, a menu item on phones) */
+  shareLabel?: string;
+  onShare?: () => void;
 }
 
 type Status = 'loading' | 'saved' | 'saving' | 'offline' | 'readonly' | 'paused';
@@ -115,7 +120,34 @@ function fromServer(elements: Record<string, unknown>[]) {
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'canvas';
 
-export default function CanvasEditor({ canvasId, editKey, readOnly = false, title, seedPins, onClose, onRequestImages, onPost }: CanvasEditorProps) {
+/** A colour per person, steady for the tab's session. */
+const PRESENCE_COLORS = ['#e5484d', '#f76b15', '#e2a336', '#30a46c', '#12a594', '#3b6bff', '#8e4ec6', '#d6409f'];
+const colorFor = (sid: string) => PRESENCE_COLORS[parseInt(sid.slice(0, 6), 16) % PRESENCE_COLORS.length];
+
+export default function CanvasEditor({ canvasId, editKey, readOnly = false, title, seedPins, onClose, onRequestImages, onPost, me, shareLabel, onShare }: CanvasEditorProps) {
+  /* ---------- presence: other people's cursors, and how many are here ---------- */
+  const [others, setOthers] = useState(0);
+  const othersRef = useRef(0);
+  const myName = useMemo(() => me || `Guest ${sessionId().slice(0, 3).toUpperCase()}`, [me]);
+  const myColor = useMemo(() => colorFor(sessionId()), []);
+  const presencePointer = useRef<{ x: number; y: number; tool?: string; at: number } | null>(null);
+  const lastSent = useRef(0);
+  const pushPresence = useCallback(
+    (force = false) => {
+      const p = presencePointer.current;
+      if (!p || document.hidden) return;
+      const now = Date.now();
+      if (!force && now - lastSent.current < 250) return;
+      lastSent.current = now;
+      void sendPresence(canvasId, { x: p.x, y: p.y, tool: p.tool, name: myName, color: myColor });
+    },
+    [canvasId, myName, myColor],
+  );
+  useEffect(() => {
+    // still here while not moving: a heartbeat so you keep counting as present
+    const iv = setInterval(() => pushPresence(true), 4000);
+    return () => clearInterval(iv);
+  }, [pushPresence]);
   const cssReady = useStylesheets([excalidrawCss, canvasCss]);
   const theme = useColorScheme();
 
@@ -281,6 +313,17 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
       const api = apiRef.current;
       if (!api) return;
       since.current = st.version;
+      if (st.presence) {
+        othersRef.current = st.presence.length;
+        setOthers(st.presence.length);
+        const collaborators = new Map(
+          st.presence.map((p) => [
+            p.sid,
+            { pointer: { x: p.x, y: p.y, tool: p.tool === 'laser' ? 'laser' : 'pointer' }, username: p.name, color: { background: p.color, stroke: p.color }, id: p.sid },
+          ]),
+        );
+        api.updateScene({ collaborators: collaborators as never, captureUpdate: CaptureUpdateAction.NEVER });
+      }
       setEditable(st.canEdit);
       if (st.title) setName((n) => n || st.title);
       ensureFiles(st.files);
@@ -373,7 +416,8 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let ctl: AbortController | null = null;
 
-    const schedulePoll = (ms = document.hidden ? POLL_HIDDEN_MS : POLL_VISIBLE_MS) => {
+    // someone else is here: cursors and edits every 0.7 s instead of every 2 s
+    const schedulePoll = (ms = document.hidden ? POLL_HIDDEN_MS : othersRef.current > 0 ? 700 : POLL_VISIBLE_MS) => {
       if (pollTimer) clearTimeout(pollTimer);
       if (alive.current) pollTimer = setTimeout(poll, ms);
     };
@@ -482,6 +526,15 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
     seeded.current = true;
     void addImages(seedPins, { x: 0, y: 0 }, true);
   }, [apiReady, canEdit, seedPins, addImages]);
+
+  // an existing canvas opens with everything on it in view (phones especially: 100% shows a corner)
+  const fitted = useRef(false);
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!apiReady || !api || fitted.current || initialLive.current <= 0) return;
+    fitted.current = true;
+    requestAnimationFrame(() => api.scrollToContent(undefined, { fitToViewport: true, viewportZoomFactor: 0.9, animate: false }));
+  }, [apiReady]);
 
   /* ---------- paste / drop: openchan pictures only ---------- */
 
@@ -659,10 +712,21 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
     // phones: the shape toolbar shares this row, so only a small close button (the rest is in the menu)
     (isMobile: boolean) => (
       <div className={`occ-top${isMobile ? ' occ-top--mobile' : ''}`}>
+        {others > 0 && (
+          <span className="occ-here" title={`${others + 1} people on this canvas`}>
+            <span className="occ-here-dot" aria-hidden="true" />
+            {isMobile ? others + 1 : `${others + 1} here`}
+          </span>
+        )}
         {!isMobile && (
           <span className={`occ-status occ-status--${status}`} role="status" aria-live="polite">
             {statusText[status]}
           </span>
+        )}
+        {!isMobile && onShare && (
+          <button type="button" className="occ-btn" onClick={onShare}>
+            {shareLabel ?? 'Share'}
+          </button>
         )}
         {!isMobile && canEdit && onRequestImages && (
           <button type="button" className="occ-btn" onClick={requestImages}>
@@ -679,7 +743,7 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
       </div>
     ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [status, canEdit, onRequestImages, onClose, requestImages, close],
+    [status, canEdit, onRequestImages, onClose, requestImages, close, others, onShare, shareLabel],
   );
 
   return (
@@ -727,9 +791,14 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
             },
             tools: { image: false },
           }}
+          onPointerUpdate={({ pointer }) => {
+            presencePointer.current = { x: pointer.x, y: pointer.y, tool: pointer.tool, at: Date.now() };
+            pushPresence();
+          }}
           renderTopRightUI={renderTopRightUI}
         >
           <MainMenu>
+            {onShare && <MainMenu.Item onSelect={onShare}>{shareLabel === 'Shared' ? 'About this canvas' : 'Share and visibility'}</MainMenu.Item>}
             {onPost && <MainMenu.Item onSelect={postPng}>Post to a board</MainMenu.Item>}
             <MainMenu.Item onSelect={exportPng}>Export PNG</MainMenu.Item>
             <MainMenu.Item onSelect={exportSvg}>Export SVG</MainMenu.Item>

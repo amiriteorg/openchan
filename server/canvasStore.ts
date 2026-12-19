@@ -69,10 +69,30 @@ const FILE_SRC_RE = /^\/file\/(thumb\/)?[a-f0-9]{64}\.[a-z0-9]+$/;
 const THREAD_ID_RE = /^t-([a-z0-9]{1,32})-(\d{1,12})$/;
 const PERSONAL_ID_RE = /^p-[A-Za-z0-9_-]{16}$/;
 
+/**
+ * Who sees a personal canvas: 'link' (private: viewable by link, edited with
+ * the key), 'view' (listed for everyone, edited with the key), 'edit' (listed,
+ * anyone can draw). Thread canvases are always open to the thread.
+ */
+export type CanvasVisibility = 'link' | 'view' | 'edit';
+export const VISIBILITIES: CanvasVisibility[] = ['link', 'view', 'edit'];
+
+export interface CanvasListing {
+  id: string;
+  kind: CanvasKind;
+  title: string;
+  visibility: CanvasVisibility;
+  updated: number;
+  elementCount: number;
+  /** up to four picture sources on it, for a cover */
+  cover: string[];
+}
+
 export interface CanvasMeta {
   id: string;
   kind: CanvasKind;
   title: string;
+  visibility: CanvasVisibility;
   locked: boolean;
   version: number;
   created: number;
@@ -332,6 +352,10 @@ export class CanvasStore {
         PRIMARY KEY (canvas_id, version)
       ) WITHOUT ROWID;
     `);
+    // added later: who can see / edit a personal canvas
+    const cols = (db.prepare('PRAGMA table_info(canvases)').all() as { name: string }[]).map((c) => c.name);
+    if (!cols.includes('visibility')) db.exec(`ALTER TABLE canvases ADD COLUMN visibility TEXT NOT NULL DEFAULT 'link'`);
+    db.exec('CREATE INDEX IF NOT EXISTS canvases_public ON canvases(visibility, updated)');
     return db;
   }
 
@@ -407,14 +431,15 @@ export class CanvasStore {
   }
 
   meta(id: string): CanvasMeta | null {
-    const r = this.st('SELECT id, kind, title, locked, version, created, updated, element_count FROM canvases WHERE id = ?').get(id) as
-      | { id: string; kind: CanvasKind; title: string; locked: number; version: number; created: number; updated: number; element_count: number }
+    const r = this.st('SELECT id, kind, title, visibility, locked, version, created, updated, element_count FROM canvases WHERE id = ?').get(id) as
+      | { id: string; kind: CanvasKind; title: string; visibility: CanvasVisibility; locked: number; version: number; created: number; updated: number; element_count: number }
       | undefined;
     if (!r) return null;
     return {
       id: r.id,
       kind: r.kind,
       title: r.title,
+      visibility: r.kind === 'thread' ? 'edit' : r.visibility,
       locked: !!r.locked,
       version: r.version,
       created: r.created,
@@ -433,13 +458,48 @@ export class CanvasStore {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
-  /** Personal: the edit key. Thread: anyone. Locked: admins only. */
+  /** Personal: the edit key, or anyone when it's open to all. Thread: anyone. Locked: admins only. */
   canEdit(id: string, key: string | null | undefined, isAdmin: boolean): boolean {
     const m = this.meta(id);
     if (!m) return false;
     if (isAdmin) return true;
     if (m.locked) return false;
-    return m.kind === 'thread' ? true : this.checkKey(id, key);
+    return m.kind === 'thread' || m.visibility === 'edit' ? true : this.checkKey(id, key);
+  }
+
+  /** The owner (edit key) or an admin decides who sees and edits a personal canvas, and its name. */
+  setVisibility(id: string, v: CanvasVisibility): CanvasMeta {
+    if (!VISIBILITIES.includes(v)) throw new CanvasError(400, 'visibility must be link, view or edit');
+    const m = this.meta(id);
+    if (!m) throw new CanvasError(404, 'no such canvas');
+    if (m.kind !== 'personal') throw new CanvasError(400, 'thread canvases are always open to the thread');
+    this.st('UPDATE canvases SET visibility = ?, updated = ? WHERE id = ?').run(v, Date.now(), id);
+    return this.meta(id)!;
+  }
+
+  setTitle(id: string, title: string): CanvasMeta {
+    const m = this.meta(id);
+    if (!m) throw new CanvasError(404, 'no such canvas');
+    this.st('UPDATE canvases SET title = ? WHERE id = ?').run(String(title).replace(/\s+/g, ' ').trim().slice(0, CANVAS_LIMITS.titleChars), id);
+    return this.meta(id)!;
+  }
+
+  /** Canvases open to everyone, most recently worked on first (thread canvases with something on them too). */
+  listPublic(limit = 60): CanvasListing[] {
+    const rows = this.st(
+      `SELECT id, kind, title, visibility, updated, element_count FROM canvases
+       WHERE element_count > 0 AND locked = 0 AND (visibility IN ('view', 'edit') OR kind = 'thread')
+       ORDER BY updated DESC LIMIT ?`,
+    ).all(Math.min(Math.max(limit, 1), 200)) as { id: string; kind: CanvasKind; title: string; visibility: CanvasVisibility; updated: number; element_count: number }[];
+    return rows.map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      title: r.title,
+      visibility: r.kind === 'thread' ? 'edit' : r.visibility,
+      updated: r.updated,
+      elementCount: r.element_count,
+      cover: (this.st('SELECT src FROM files WHERE canvas_id = ? ORDER BY seq LIMIT 4').all(r.id) as { src: string }[]).map((f) => f.src),
+    }));
   }
 
   /**

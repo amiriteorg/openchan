@@ -436,6 +436,7 @@ fn public_api_read(path: &str) -> bool {
         path,
         "/api/search" | "/api/suggest" | "/api/img" | "/api/sources" | "/api/health"
     ) || path.starts_with("/api/public/")
+        || path == "/api/canvas"
         || path.starts_with("/api/canvas/")
 }
 
@@ -447,7 +448,8 @@ fn public_api_write(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/canvas/") else {
         return false;
     };
-    matches!(rest.split_once('/'), Some((id, "ops")) if !id.is_empty() && !id.contains('/'))
+    // drawing, presence and (owner-checked) settings; /admin stays admin-only
+    matches!(rest.split_once('/'), Some((id, "ops" | "presence" | "settings")) if !id.is_empty() && !id.contains('/'))
 }
 
 /// Turn a decoded URL path into a safe relative path (no `..`, no root escape).
@@ -1001,6 +1003,9 @@ mod tests {
         assert!(public_api_write("/api/canvas"));
         assert!(public_api_write("/api/canvas/t-art-12/ops"));
         assert!(!public_api_write("/api/canvas/t-art-12/admin"));
+        assert!(public_api_write("/api/canvas/p-abc/presence"));
+        assert!(public_api_write("/api/canvas/p-abc/settings"));
+        assert!(public_api_read("/api/canvas"));
         assert!(!public_api_write("/api/canvas/a/b/ops"));
         assert!(!public_api_write("/api/canvas//ops"));
         assert!(!public_api_write("/api/admin/takedown"));

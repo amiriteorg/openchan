@@ -340,6 +340,9 @@ export function Boards({ board }: { board?: string }) {
         <a className={`chip${!board ? ' on' : ''}`} href={href.boards()}>
           All
         </a>
+        <a className="chip" href={href.canvases()}>
+          <PenTool size={13} /> Canvases
+        </a>
         {list.map((b) => (
           <a key={b._id} className={`chip${board === b._id ? ' on' : ''}`} href={href.boards(b._id)} title={b.settings.description}>
             /{b._id}/ <span className="dim">{b.settings.name}</span>

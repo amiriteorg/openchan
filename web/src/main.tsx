@@ -8,6 +8,7 @@ import { Account } from './account';
 import { Admin } from './admin';
 import { ModLog } from './log';
 import { CanvasPage } from './canvasPage';
+import { Canvases } from './canvases';
 import { href, loadSession, useRoute } from './state';
 import { TopBar } from './ui';
 import { installViewportVars } from './viewport';
@@ -28,6 +29,7 @@ function App() {
         {route.name === 'account' && <Account />}
         {route.name === 'admin' && <Admin key={route.tab ?? ''} tab={route.tab} />}
         {route.name === 'log' && <ModLog />}
+        {route.name === 'canvases' && <Canvases />}
       </main>
       <PostSheet />
     </>

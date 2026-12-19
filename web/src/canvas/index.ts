@@ -9,6 +9,9 @@ export type { CanvasEditorProps } from './CanvasEditor';
 export {
   canvasAdmin,
   canvasHref,
+  canvasSettings,
+  listCanvases,
+  sessionId,
   canvasKey,
   createCanvas,
   forgetCanvas,
@@ -18,6 +21,8 @@ export {
   rememberCanvas,
   threadCanvasId,
   type CanvasAdminAction,
+  type CanvasListing,
+  type CanvasVisibility,
   type CanvasImage,
   type CanvasState,
   type MyCanvas,

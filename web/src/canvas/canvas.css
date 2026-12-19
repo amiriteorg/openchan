@@ -132,3 +132,11 @@
   pointer-events: none;
 }
 @media (min-width: 731px) { .occ-badge { display: none; } }
+
+/* who's here: a quiet live dot and a count */
+.occ-here { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface, #fff); color: var(--text, #0f0f10); box-shadow: 0 0 0 1px var(--line, rgba(0, 0, 0, 0.08)); }
+.occ-here-dot { width: 7px; height: 7px; border-radius: 50%; background: #30a46c; box-shadow: 0 0 0 3px rgba(48, 164, 108, 0.18); }
+.occ-top--mobile .occ-here { height: 28px; padding: 0 8px; }
+.occ-btn, .occ-here, .occ-status { white-space: nowrap; }
+/* Excalidraw's own avatar strip repeats the "N here" count: one indicator is enough */
+.occ .excalidraw .UserList, .occ .excalidraw .UserList__wrapper { display: none !important; }

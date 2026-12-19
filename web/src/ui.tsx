@@ -79,11 +79,11 @@ export function TopBar({ route }: { route: Route }) {
     else openPost({ pins: [], board: inBoard });
   };
   const tab = (name: Route['name'], label: string, to: string) => (
-    <a className={`tab${route.name === name || (name === 'boards' && route.name === 'thread') ? ' on' : ''}`} href={to}>
+    <a className={`tab${route.name === name || (name === 'boards' && (route.name === 'thread' || route.name === 'canvases')) ? ' on' : ''}`} href={to}>
       {label}
     </a>
   );
-  const on = (name: Route['name']) => route.name === name || (name === 'boards' && route.name === 'thread');
+  const on = (name: Route['name']) => route.name === name || (name === 'boards' && (route.name === 'thread' || route.name === 'canvases'));
   return (
     <>
       <header className={`bar${hidden ? ' hide' : ''}`}>

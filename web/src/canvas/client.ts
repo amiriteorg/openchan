@@ -16,6 +16,43 @@ export interface CanvasState {
   files: Record<string, string>;
   partial: boolean;
   canEdit: boolean;
+  /** link: private · view: listed, edited with the key · edit: listed, anyone draws */
+  visibility: CanvasVisibility;
+  /** this browser holds the edit key (can change visibility and title) */
+  isOwner?: boolean;
+  /** everyone else here right now */
+  presence?: CanvasPresence[];
+}
+
+export type CanvasVisibility = 'link' | 'view' | 'edit';
+export interface CanvasPresence {
+  sid: string;
+  x: number;
+  y: number;
+  name: string;
+  color: string;
+  tool?: string;
+}
+export interface CanvasListing {
+  id: string;
+  kind: 'personal' | 'thread';
+  title: string;
+  visibility: CanvasVisibility;
+  updated: number;
+  elementCount: number;
+  cover: string[];
+  here: number;
+}
+
+/** One id per tab, so the server can tell you apart from the others on a canvas. */
+export function sessionId(): string {
+  try {
+    let s = sessionStorage.getItem('oc.csid');
+    if (!s) sessionStorage.setItem('oc.csid', (s = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('')));
+    return s;
+  } catch {
+    return 'anon00000000';
+  }
 }
 
 export interface OpsResult {
@@ -55,15 +92,27 @@ async function call<T>(path: string, init: RequestInit = {}, key?: string): Prom
 }
 
 /** New personal canvas. Keep the editKey: it is the only way to edit it later. */
-export async function createCanvas(title = ''): Promise<{ id: string; editKey: string; title: string }> {
-  const out = await call<{ id: string; editKey: string; title: string }>('/api/canvas', { method: 'POST', body: JSON.stringify({ title }) });
+export async function createCanvas(title = '', visibility: CanvasVisibility = 'link'): Promise<{ id: string; editKey: string; title: string }> {
+  const out = await call<{ id: string; editKey: string; title: string }>('/api/canvas', { method: 'POST', body: JSON.stringify({ title, visibility }) });
   rememberCanvas(out.id, out.editKey, out.title);
   return out;
 }
 
 export function getCanvas(id: string, key?: string, since?: number, signal?: AbortSignal): Promise<CanvasState> {
   const q = since !== undefined ? `?since=${since}` : '';
-  return call<CanvasState>(`/api/canvas/${encodeURIComponent(id)}${q}`, { signal }, key);
+  return call<CanvasState>(`/api/canvas/${encodeURIComponent(id)}${q}`, { signal, headers: { 'X-Canvas-Session': sessionId() } }, key);
+}
+
+export function sendPresence(id: string, p: { x: number; y: number; name: string; color: string; tool?: string }): Promise<unknown> {
+  return call(`/api/canvas/${encodeURIComponent(id)}/presence`, { method: 'POST', body: JSON.stringify({ sid: sessionId(), ...p }) }).catch(() => null);
+}
+
+export function canvasSettings(id: string, key: string | undefined, s: { visibility?: CanvasVisibility; title?: string }): Promise<CanvasState> {
+  return call<CanvasState>(`/api/canvas/${encodeURIComponent(id)}/settings`, { method: 'POST', body: JSON.stringify(s) }, key);
+}
+
+export function listCanvases(): Promise<CanvasListing[]> {
+  return call<{ canvases: CanvasListing[] }>('/api/canvas').then((d) => d.canvases);
 }
 
 export function sendOps(id: string, key: string | undefined, elements: unknown[], files: Record<string, string>, keepalive = false): Promise<OpsResult> {

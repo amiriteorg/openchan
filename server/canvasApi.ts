@@ -54,6 +54,58 @@ export const CANVAS_RATES = {
   adminPerMinute: 60,
 };
 
+/* ---------------- presence: who's on a canvas right now (memory only) ---------------- */
+
+interface Presence {
+  sid: string;
+  x: number;
+  y: number;
+  name: string;
+  color: string;
+  tool?: string;
+  at: number;
+}
+const PRESENCE_TTL = 9_000;
+const presence = new Map<string, Map<string, Presence>>();
+
+function livePresence(id: string): Map<string, Presence> | undefined {
+  const m = presence.get(id);
+  if (!m) return undefined;
+  const cutoff = Date.now() - PRESENCE_TTL;
+  for (const [k, v] of m) if (v.at < cutoff) m.delete(k);
+  if (!m.size) presence.delete(id);
+  return m.size ? m : undefined;
+}
+
+function notePresence(id: string, b: Record<string, unknown>) {
+  const sid = typeof b.sid === 'string' && /^[a-z0-9]{8,32}$/i.test(b.sid) ? b.sid : null;
+  const x = Number(b.x), y = Number(b.y);
+  if (!sid || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  let m = presence.get(id);
+  if (!m) {
+    if (presence.size > 5000) return;
+    presence.set(id, (m = new Map()));
+  }
+  if (!m.has(sid) && m.size >= 50) return;
+  m.set(sid, {
+    sid,
+    x: Math.round(x * 10) / 10,
+    y: Math.round(y * 10) / 10,
+    name: (typeof b.name === 'string' ? b.name : 'anon').replace(/[^\p{L}\p{N} _.-]/gu, '').slice(0, 24) || 'anon',
+    color: typeof b.color === 'string' && /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#3b6bff',
+    tool: typeof b.tool === 'string' ? b.tool.slice(0, 16) : undefined,
+    at: Date.now(),
+  });
+}
+
+/** Everyone else on the canvas (not the asker). */
+function presenceOf(id: string, sid: string | null): Omit<Presence, 'at'>[] {
+  const m = livePresence(id);
+  if (!m) return [];
+  return [...m.values()].filter((p) => p.sid !== sid).map(({ at: _at, ...p }) => p);
+}
+const presenceCount = (id: string) => livePresence(id)?.size ?? 0;
+
 /** Tests: forget every bucket. */
 export function resetCanvasRateLimits() {
   buckets.clear();
@@ -164,6 +216,12 @@ export async function handleCanvasApi(req: IncomingMessage, res: ServerResponse,
   try {
     // POST /api/canvas → new personal canvas
     if (p === '/api/canvas' || p === '/api/canvas/') {
+      // the public gallery: canvases open to everyone, most recently worked on first
+      if (method === 'GET' || method === 'HEAD') {
+        if (!spend(`read:${cell}`, CANVAS_RATES.readsPerMinute, 60_000)) return fail(res, 429, 'Slow down.'), true;
+        const list = store.listPublic(Number(url.searchParams.get('limit')) || 60).map((c) => ({ ...c, here: presenceCount(c.id) }));
+        return sendJson(res, 200, { canvases: list }), true;
+      }
       if (method !== 'POST') return fail(res, 405, 'method not allowed'), true;
       const bad = writeAllowed(req);
       if (bad) return fail(res, 403, bad), true;
@@ -171,10 +229,11 @@ export async function handleCanvasApi(req: IncomingMessage, res: ServerResponse,
         return fail(res, 429, 'Too many new canvases from your network. Try again later.'), true;
       const body = await readBody(req, 8_000);
       const out = store.create('personal', typeof body.title === 'string' ? body.title : '');
+      if (body.visibility === 'view' || body.visibility === 'edit') store.setVisibility(out.id, body.visibility);
       return sendJson(res, 201, { ...out, ...store.meta(out.id) }), true;
     }
 
-    const m = /^\/api\/canvas\/([^/]+)(?:\/(ops|admin))?\/?$/.exec(p);
+    const m = /^\/api\/canvas\/([^/]+)(?:\/(ops|admin|settings|presence))?\/?$/.exec(p);
     if (!m) return fail(res, 404, 'not found'), true;
     const id = decodeURIComponent(m[1]);
     const action = m[2];
@@ -189,12 +248,36 @@ export async function handleCanvasApi(req: IncomingMessage, res: ServerResponse,
       const since = sinceRaw !== null && /^\d{1,15}$/.test(sinceRaw) ? Number(sinceRaw) : undefined;
       const state = store.get(id, since);
       if (!state) return fail(res, 404, 'no such canvas'), true;
-      return sendJson(res, 200, { ...state, canEdit: store.canEdit(id, key, ctx.isAdmin) }), true;
+      const sid = header(req, 'x-canvas-session');
+      return sendJson(res, 200, {
+        ...state,
+        canEdit: store.canEdit(id, key, ctx.isAdmin),
+        // the owner (edit key holder) can change who sees and edits it
+        isOwner: state.kind === 'personal' && store.checkKey(id, key),
+        presence: presenceOf(id, sid ?? null),
+      }), true;
     }
 
     if (method !== 'POST') return fail(res, 405, 'method not allowed'), true;
     const bad = writeAllowed(req);
     if (bad) return fail(res, 403, bad), true;
+
+    if (action === 'presence') {
+      if (!spend(`presence:${cell}`, 240, 60_000)) return fail(res, 429, 'Slow down.'), true;
+      const body = await readBody(req, 2_000);
+      notePresence(id, body);
+      return sendJson(res, 200, { here: presenceCount(id) }), true;
+    }
+
+    if (action === 'settings') {
+      if (!store.meta(id)) return fail(res, 404, 'no such canvas'), true;
+      if (!ctx.isAdmin && !store.checkKey(id, key)) return fail(res, 403, 'Only the canvas’s owner can change this.'), true;
+      const body = await readBody(req, 4_000);
+      let meta = store.meta(id)!;
+      if (typeof body.visibility === 'string') meta = store.setVisibility(id, body.visibility as never);
+      if (typeof body.title === 'string') meta = store.setTitle(id, body.title);
+      return sendJson(res, 200, meta), true;
+    }
 
     if (action === 'ops') {
       if (!ctx.isAdmin && !spend(`ops:${cell}`, CANVAS_RATES.opsPerMinute, 60_000)) return fail(res, 429, 'Slow down.'), true;

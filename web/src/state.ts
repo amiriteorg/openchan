@@ -24,6 +24,7 @@ export type Route =
   | { name: 'admin'; tab?: AdminTab }
   | { name: 'log' }
   | { name: 'canvas'; id: string; key?: string }
+  | { name: 'canvases' }
   | { name: 'account' };
 
 export function parseRoute(hash = location.hash): Route {
@@ -41,6 +42,7 @@ export function parseRoute(hash = location.hash): Route {
   if (seg[0] === 'saved') return { name: 'saved', collection: seg[1] };
   if (seg[0] === 'admin') return { name: 'admin', tab: seg[1] as AdminTab | undefined };
   if (seg[0] === 'log') return { name: 'log' };
+  if (seg[0] === 'canvases') return { name: 'canvases' };
   if (seg[0] === 'canvas' && seg[1]) return { name: 'canvas', id: seg[1], key: new URLSearchParams(qs || '').get('key') || canvasKeyFor(seg[1]) };
   if (seg[0] === 'boards') return { name: 'boards', board: seg[1] };
   if (seg[0] === 't' && seg[1] && seg[2]) return { name: 'thread', board: seg[1], id: Number(seg[2]) };
@@ -58,6 +60,7 @@ export const href = {
   account: () => '/account',
   admin: (tab?: AdminTab) => (tab && tab !== 'overview' ? `/#/admin/${tab}` : '/#/admin'),
   log: () => '/#/log',
+  canvases: () => '/#/canvases',
 };
 
 export function useRoute(): Route {
