@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, ImagePlus, Lock, MessageSquare, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowLeft, ImagePlus, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
+import { openThreadCanvas, pinImage } from './canvasPage';
 import {
   allCatalogs,
   boards as loadBoards,
@@ -502,7 +503,16 @@ export function Thread({ board, id }: { board: string; id: number }) {
       <a className="back" href={href.boards(board)}>
         <ArrowLeft size={15} /> /{board}/
       </a>
-      <h1 className="title">{op.subject || `Thread No. ${op.postId}`}</h1>
+      <div className="thread-head">
+        <h1 className="title">{op.subject || `Thread No. ${op.postId}`}</h1>
+        <button
+          className="btn"
+          onClick={() => openThreadCanvas(board, id, pins.filter((p) => !/spoiler/.test(p.thumb)).map(pinImage))}
+          title="A shared canvas for this thread: anyone here can arrange, draw and annotate"
+        >
+          <PenTool size={15} /> Canvas
+        </button>
+      </div>
       {posts.map((p) => {
         const start = pinIndex;
         pinIndex += p.files.length;

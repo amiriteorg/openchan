@@ -1,0 +1,134 @@
+/* openchan canvas — loaded as its own stylesheet by CanvasEditor (lazy chunk). */
+.occ {
+  position: fixed;
+  inset: 0;
+  top: var(--vv-top, 0px);
+  height: var(--vvh, 100dvh);
+  z-index: 80;
+  background: var(--bg, #fafafa);
+  color: var(--text, #0f0f10);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  overscroll-behavior: none;
+  touch-action: none;
+}
+.occ > .excalidraw-container,
+.occ .excalidraw-wrapper { height: 100%; }
+.occ .excalidraw {
+  --ui-font: var(--font, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+  --color-primary: #3b6bff;
+  --color-primary-darker: #2f58d6;
+  --color-primary-darkest: #2647b0;
+  --color-primary-hover: #2f58d6;
+  --color-primary-light: rgba(59, 107, 255, 0.12);
+  --color-primary-light-darker: rgba(59, 107, 255, 0.2);
+  --color-selection: #3b6bff;
+  --select-highlight-color: #3b6bff;
+  --focus-highlight-color: rgba(59, 107, 255, 0.35);
+  --island-bg-color: var(--surface, #fff);
+  --border-radius-lg: var(--r, 12px);
+  --border-radius-md: 10px;
+  --shadow-island: 0 0 0 1px var(--line, rgba(0, 0, 0, 0.08)), 0 6px 20px -12px rgba(0, 0, 0, 0.25);
+}
+.occ .excalidraw.theme--dark {
+  --color-primary: #6d8bff;
+  --color-primary-darker: #8aa2ff;
+  --color-primary-darkest: #a3b6ff;
+  --color-primary-hover: #8aa2ff;
+  --color-primary-light: rgba(109, 139, 255, 0.16);
+  --color-primary-light-darker: rgba(109, 139, 255, 0.26);
+  --color-selection: #6d8bff;
+  --island-bg-color: var(--surface, #141415);
+}
+
+/* clutter: library, help, socials, theme/background pickers */
+.occ .excalidraw .default-sidebar-trigger,
+.occ .excalidraw .sidebar-trigger,
+.occ .excalidraw .help-icon,
+.occ .excalidraw [data-testid="toolbar-embeddable"],
+.occ .excalidraw .welcome-screen-center,
+.occ .excalidraw .welcome-screen-decor { display: none !important; }
+
+/* top-right: status + actions */
+.occ-top { display: flex; align-items: center; gap: 6px; pointer-events: auto; }
+.occ-status {
+  font: 500 12px/1 var(--font, sans-serif);
+  color: var(--muted, #6e6e73);
+  padding: 0 6px;
+  white-space: nowrap;
+  user-select: none;
+}
+.occ-status--saving { color: var(--muted, #6e6e73); }
+.occ-status--offline, .occ-status--paused { color: var(--danger, #e5484d); }
+.occ-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--island-bg-color, var(--surface, #fff));
+  box-shadow: 0 0 0 1px var(--line, rgba(0, 0, 0, 0.08));
+  color: var(--text, #0f0f10);
+  font: 600 13px/1 var(--font, sans-serif);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.occ-btn:hover { background: var(--raised, #f1f1f2); }
+.occ-btn--icon { width: 36px; padding: 0; }
+
+.occ-empty {
+  height: 100%;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  color: var(--muted, #6e6e73);
+  font: 14px/1.45 var(--font, sans-serif);
+  text-align: center;
+  padding: 24px;
+}
+.occ-empty p { margin: 0; }
+.occ-spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid var(--line, rgba(0, 0, 0, 0.08));
+  border-top-color: var(--text, #0f0f10);
+  animation: occ-spin 0.8s linear infinite;
+}
+@keyframes occ-spin { to { transform: rotate(360deg); } }
+
+.occ-toast {
+  position: absolute;
+  left: 50%;
+  bottom: calc(env(safe-area-inset-bottom) + 84px);
+  transform: translateX(-50%);
+  z-index: 10;
+  max-width: min(92vw, 420px);
+  padding: 10px 14px;
+  border-radius: var(--r, 12px);
+  background: var(--primary, #0f0f10);
+  color: var(--on-primary, #fff);
+  font: 500 13px/1.35 var(--font, sans-serif);
+  box-shadow: var(--shadow, 0 8px 30px -12px rgba(0, 0, 0, 0.25));
+  pointer-events: none;
+}
+
+
+.occ-top--mobile .occ-btn--icon { width: 32px; height: 32px; }
+/* connection trouble, visible on every layout */
+.occ-badge {
+  position: absolute;
+  top: calc(env(safe-area-inset-top) + 64px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--danger, #e5484d);
+  color: #fff;
+  font: 600 12px/1.4 var(--font, sans-serif);
+  pointer-events: none;
+}
+@media (min-width: 731px) { .occ-badge { display: none; } }

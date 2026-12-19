@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Download, Plus, Send, Trash2 } from 'lucide-react';
+import { ArrowLeft, Download, PenTool, Plus, Send, Trash2 } from 'lucide-react';
+import { canvasHref, myCanvases } from './canvas';
+import { openNewCanvas } from './canvasPage';
 import type { Collection } from './api';
 import { createCollection, deleteCollection, exportCollage, paletteOf, updateCollection } from './collections';
 import { collectionsStore, href, openPost, savedStore, userStore, useStore } from './state';
@@ -63,6 +65,8 @@ function Overview({ collections }: { collections: Collection[] }) {
         )}
       </div>
 
+      <Canvases />
+
       <h2 className="h2">Saved · {saved.length}</h2>
       {saved.length === 0 ? (
         <Empty title="Nothing saved yet.">
@@ -81,6 +85,7 @@ function CollectionView({ c }: { c: Collection }) {
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [canvasErr, setCanvasErr] = useState<string | null>(null);
   const { open, view } = useLightbox(c.pins);
   const key = c.pins.map((p) => p.id).join(',');
   useEffect(() => {
@@ -127,10 +132,25 @@ function CollectionView({ c }: { c: Collection }) {
           />
         </div>
         <div className="row wrap">
+          <button
+            className="btn primary"
+            onClick={async () => {
+              if (c.canvas) return void (location.href = canvasHref(c.canvas.id, c.canvas.key));
+              try {
+                const made = await openNewCanvas(c.name, c.pins);
+                updateCollection(c.id, (x) => ({ ...x, canvas: made }));
+              } catch (e) {
+                setCanvasErr((e as Error).message || 'The canvas couldn’t be created.');
+              }
+            }}
+            title="Lay this collection out on a canvas: arrange, draw, annotate, share"
+          >
+            <PenTool size={16} /> {c.canvas ? 'Open canvas' : 'Canvas'}
+          </button>
           <button className="btn" onClick={download} disabled={busy || !c.pins.length}>
             <Download size={16} /> {busy ? 'Exporting…' : 'Export PNG'}
           </button>
-          <button className="btn primary" disabled={!c.pins.length} onClick={() => openPost({ pins: c.pins, subject: c.name, message: c.note })}>
+          <button className="btn" disabled={!c.pins.length} onClick={() => openPost({ pins: c.pins, subject: c.name, message: c.note })}>
             <Send size={16} /> Post to a board
           </button>
           {confirm ? (
@@ -150,6 +170,7 @@ function CollectionView({ c }: { c: Collection }) {
           )}
         </div>
       </div>
+      {canvasErr && <p className="err">{canvasErr}</p>}
       {palette.length > 0 && (
         <div className="palette">
           {palette.map((col) => (
@@ -176,6 +197,26 @@ function CollectionView({ c }: { c: Collection }) {
         <Masonry items={c.pins} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} />} />
       )}
       {view}
+    </>
+  );
+}
+
+/** Canvases this browser can edit: moodboards made here or opened from an edit link. */
+function Canvases() {
+  const list = myCanvases().filter((c) => !c.id.startsWith('t-'));
+  return (
+    <>
+      <h2 className="h2">Canvases</h2>
+      <div className="row wrap canvas-list">
+        {list.map((c) => (
+          <a key={c.id} className="chip" href={canvasHref(c.id, c.key)}>
+            <PenTool size={13} /> {c.title || 'Untitled canvas'}
+          </a>
+        ))}
+        <button className="chip ghost" onClick={() => void openNewCanvas('Untitled canvas', []).catch((e: Error) => alert(e.message))}>
+          <Plus size={14} /> New canvas
+        </button>
+      </div>
     </>
   );
 }

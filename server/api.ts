@@ -18,6 +18,7 @@ import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
 import { handleAdminApi, noteSourceOutcomes } from './admin';
+import { handleCanvasApi } from './canvasApi';
 import { itemBlocked, urlBlocked } from './adminSettings';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
 import { analyze as analyzeQuality } from './quality';
@@ -693,6 +694,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     res.end();
     return true;
   }
+
+  // canvases: moodboards and shared thread canvases (the gate sets x-openchan-admin for admins)
+  if (path.startsWith('/api/canvas'))
+    if (await handleCanvasApi(req, res, url, { cell: clientCell(req), isAdmin: req.headers['x-openchan-admin'] === '1' })) return true;
 
   // admin panel (the gate lets only admins reach /api/admin/*) and the public takedown log
   if (await handleAdminApi(req, res, path, { sendJson, readJsonBody })) return true;

@@ -7,6 +7,7 @@ import { PostSheet } from './post';
 import { Account } from './account';
 import { Admin } from './admin';
 import { ModLog } from './log';
+import { CanvasPage } from './canvasPage';
 import { href, loadSession, useRoute } from './state';
 import { TopBar } from './ui';
 import { installViewportVars } from './viewport';
@@ -14,6 +15,8 @@ import { installHistory } from './history';
 
 function App() {
   const route = useRoute();
+  // a canvas takes the whole screen: no bars, no dock
+  if (route.name === 'canvas') return <CanvasPage key={route.id} id={route.id} editKey={route.key} />;
   return (
     <>
       <TopBar route={route} />

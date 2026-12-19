@@ -1,6 +1,16 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { auth, type Collection, type Me, type Pin } from './api';
 import type { AdminTab } from './admin';
+
+/** the edit key this browser holds for a canvas (see canvas/client.ts: oc.canvases) */
+function canvasKeyFor(id: string): string | undefined {
+  try {
+    const list = JSON.parse(localStorage.getItem('oc.canvases') || '[]') as { id: string; key: string }[];
+    return list.find((c) => c.id === id)?.key;
+  } catch {
+    return undefined;
+  }
+}
 import { cameBack, restoreScroll, savedScroll } from './history';
 import { merge3 } from './merge';
 
@@ -13,6 +23,7 @@ export type Route =
   | { name: 'saved'; collection?: string }
   | { name: 'admin'; tab?: AdminTab }
   | { name: 'log' }
+  | { name: 'canvas'; id: string; key?: string }
   | { name: 'account' };
 
 export function parseRoute(hash = location.hash): Route {
@@ -30,6 +41,7 @@ export function parseRoute(hash = location.hash): Route {
   if (seg[0] === 'saved') return { name: 'saved', collection: seg[1] };
   if (seg[0] === 'admin') return { name: 'admin', tab: seg[1] as AdminTab | undefined };
   if (seg[0] === 'log') return { name: 'log' };
+  if (seg[0] === 'canvas' && seg[1]) return { name: 'canvas', id: seg[1], key: new URLSearchParams(qs || '').get('key') || canvasKeyFor(seg[1]) };
   if (seg[0] === 'boards') return { name: 'boards', board: seg[1] };
   if (seg[0] === 't' && seg[1] && seg[2]) return { name: 'thread', board: seg[1], id: Number(seg[2]) };
   const q = new URLSearchParams(qs || '').get('q') || undefined;

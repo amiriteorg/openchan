@@ -36,6 +36,8 @@ export interface Pin {
 export interface Collection {
   id: string;
   name: string;
+  /** its canvas, once opened as one (personal: the edit key travels with your synced collections) */
+  canvas?: { id: string; key: string };
   note?: string;
   pins: Pin[];
   created: number;

@@ -297,7 +297,11 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         // makes. Writes (crawl, clear, retag…) and heavy or private reads (backup,
         // index status with recent searches, raw index queries) need an admin.
         let is_read = req.method() == Method::GET || req.method() == Method::HEAD;
-        if decoded.starts_with("/api/") && !(is_read && public_api_read(&decoded)) && !app.auth.is_admin(req.headers())
+        let admin = app.auth.is_admin(req.headers());
+        if decoded.starts_with("/api/")
+            && !(is_read && public_api_read(&decoded))
+            && !(req.method() == Method::POST && public_api_write(&decoded))
+            && !admin
         {
             let mut r = (StatusCode::FORBIDDEN, r#"{"error":"admin only"}"#).into_response();
             r.headers_mut()
@@ -305,6 +309,14 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             return finish(r, Cache::Private);
         }
         if decoded.starts_with("/feed/") || decoded.starts_with("/api/") {
+            // the API trusts this header for admin-only actions inside public routes
+            // (canvas lock/clear): set it here, never pass a client's copy through
+            let mut req = req;
+            req.headers_mut().remove("x-openchan-admin");
+            if admin {
+                req.headers_mut()
+                    .insert("x-openchan-admin", HeaderValue::from_static("1"));
+            }
             let cache = if decoded.starts_with("/feed/assets/") {
                 Cache::Forever
             } else {
@@ -412,6 +424,18 @@ fn public_api_read(path: &str) -> bool {
         path,
         "/api/search" | "/api/suggest" | "/api/img" | "/api/sources" | "/api/health"
     ) || path.starts_with("/api/public/")
+        || path.starts_with("/api/canvas/")
+}
+
+/** The writes anyone may make: creating a canvas and drawing on one (rate-limited by the API). */
+fn public_api_write(path: &str) -> bool {
+    if path == "/api/canvas" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/canvas/") else {
+        return false;
+    };
+    matches!(rest.split_once('/'), Some((id, "ops")) if !id.is_empty() && !id.contains('/'))
 }
 
 /// Turn a decoded URL path into a safe relative path (no `..`, no root escape).
@@ -959,6 +983,18 @@ async fn proxy_to(app: &App, mut req: Request, upstream: &str, studio: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_api_writes_are_canvas_only() {
+        assert!(public_api_write("/api/canvas"));
+        assert!(public_api_write("/api/canvas/t-art-12/ops"));
+        assert!(!public_api_write("/api/canvas/t-art-12/admin"));
+        assert!(!public_api_write("/api/canvas/a/b/ops"));
+        assert!(!public_api_write("/api/canvas//ops"));
+        assert!(!public_api_write("/api/admin/takedown"));
+        assert!(!public_api_write("/api/index/start"));
+        assert!(public_api_read("/api/canvas/t-art-12"));
+    }
 
     #[test]
     fn public_api_reads() {

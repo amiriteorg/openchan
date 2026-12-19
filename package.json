@@ -22,6 +22,7 @@
     "@capacitor/android": "^9.2.0",
     "@capacitor/cli": "^9.2.0",
     "@capacitor/core": "^9.2.0",
+    "@excalidraw/excalidraw": "^0.18.1",
     "@fontsource-variable/caveat": "^5.2.5",
     "@fontsource-variable/inter": "^5.2.5",
     "@fontsource-variable/jetbrains-mono": "^5.2.5",
