@@ -3,8 +3,8 @@ import { Check, Lock, RotateCcw, Trash2, Unlock } from 'lucide-react';
 import { CanvasEditor, canvasAdmin, createCanvas, getCanvas, rememberCanvas, threadCanvasId, type CanvasImage } from './canvas';
 import { canvasHref } from './canvas';
 import type { Pin } from './api';
-import { collectionsStore, href, savedStore, userStore, useStore } from './state';
-import { Modal } from './pages';
+import { collectionsStore, href, openPost, savedStore, userStore, useStore } from './state';
+import { addReplyFiles, Modal } from './pages';
 import { Empty, Spinner } from './ui';
 
 /*
@@ -67,6 +67,17 @@ export function CanvasPage({ id, editKey }: { id: string; editKey?: string }) {
           seedPins={seeds.get(id)}
           onClose={back}
           onRequestImages={() => new Promise<CanvasImage[]>((resolve) => setPicking(() => resolve))}
+          onPost={(png) => {
+            if (thread) {
+              // into this thread's reply box, ready to send
+              addReplyFiles(thread[1], Number(thread[2]), [png]);
+              location.href = href.thread(thread[1], Number(thread[2]));
+              setTimeout(() => dispatchEvent(new CustomEvent('oc-reply')), 600);
+            } else {
+              location.href = href.boards();
+              setTimeout(() => openPost({ pins: [], files: [png], subject: meta.title.slice(0, 100) }), 50);
+            }
+          }}
         />
       </Suspense>
       {isAdmin && thread && <CanvasAdminBar id={id} locked={meta.locked} onChange={(locked) => setMeta({ ...meta, locked })} />}

@@ -244,6 +244,18 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript"));
         return finish(r, Cache::Private);
     }
+    // anyone can report a post from the app (no captcha: the gate files it as staff,
+    // limited per network); reports land in the admins' moderation queue
+    if decoded == "/auth/report" && req.method() == Method::POST {
+        let cell = req
+            .headers()
+            .get("x-client-cell")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none")
+            .to_string();
+        let r = moderation::report(&app.auth, app.jschan_admin.as_ref(), &app.client, req, &cell).await;
+        return finish_web(r, Cache::Private);
+    }
     if decoded.starts_with("/auth/admin/") {
         let r = moderation::handle(&app.auth, app.jschan_admin.as_ref(), &app.client, req, &decoded).await;
         return finish_web(r, Cache::Private);

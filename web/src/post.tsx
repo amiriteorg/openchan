@@ -15,7 +15,8 @@ export function PostSheet() {
     if (!draft) return;
     if (draft.board) setBoard(draft.board);
     setFiles(null);
-    pinsToFiles(draft.pins).then(setFiles);
+    if (draft.files?.length) setFiles(draft.files.slice(0, 4));
+    else pinsToFiles(draft.pins).then(setFiles);
   }, [draft]);
 
   if (!draft) return null;

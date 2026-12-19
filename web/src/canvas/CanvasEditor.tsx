@@ -33,6 +33,8 @@ export interface CanvasEditorProps {
   onClose?: () => void;
   /** "Add images" button: resolve with openchan pictures (search, saved, boards) */
   onRequestImages?: () => Promise<CanvasImage[]>;
+  /** "Post to a board": the canvas as a PNG, sized for posting */
+  onPost?: (png: File) => void;
 }
 
 type Status = 'loading' | 'saved' | 'saving' | 'offline' | 'readonly' | 'paused';
@@ -113,7 +115,7 @@ function fromServer(elements: Record<string, unknown>[]) {
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'canvas';
 
-export default function CanvasEditor({ canvasId, editKey, readOnly = false, title, seedPins, onClose, onRequestImages }: CanvasEditorProps) {
+export default function CanvasEditor({ canvasId, editKey, readOnly = false, title, seedPins, onClose, onRequestImages, onPost }: CanvasEditorProps) {
   const cssReady = useStylesheets([excalidrawCss, canvasCss]);
   const theme = useColorScheme();
 
@@ -584,6 +586,29 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
     }
   }, [name, showToast]);
 
+  // the same picture as Export PNG, kept to a size a board accepts (long side ≤ 4000 px)
+  const postPng = useCallback(async () => {
+    const api = apiRef.current;
+    if (!api || !onPost) return;
+    if (!api.getSceneElements().length) return showToast('Nothing to post yet');
+    try {
+      const blob = await exportToBlob({
+        elements: api.getSceneElements(),
+        appState: { ...api.getAppState(), exportBackground: true, exportWithDarkMode: false },
+        files: api.getFiles(),
+        mimeType: 'image/png',
+        exportPadding: 32,
+        getDimensions: (w: number, h: number) => {
+          const scale = Math.max(0.1, Math.min(2, 4000 / Math.max(w, h)));
+          return { width: w * scale, height: h * scale, scale };
+        },
+      });
+      onPost(new File([blob], `${slug(name)}.png`, { type: 'image/png' }));
+    } catch (err) {
+      showToast(`Couldn’t make the picture: ${(err as Error).message}`);
+    }
+  }, [name, onPost, showToast]);
+
   const exportSvg = useCallback(async () => {
     const api = apiRef.current;
     if (!api || !api.getSceneElements().length) return showToast('Nothing to export yet');
@@ -705,6 +730,7 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
           renderTopRightUI={renderTopRightUI}
         >
           <MainMenu>
+            {onPost && <MainMenu.Item onSelect={postPng}>Post to a board</MainMenu.Item>}
             <MainMenu.Item onSelect={exportPng}>Export PNG</MainMenu.Item>
             <MainMenu.Item onSelect={exportSvg}>Export SVG</MainMenu.Item>
             {canEdit && onRequestImages && <MainMenu.Item onSelect={requestImages}>Add images</MainMenu.Item>}

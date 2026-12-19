@@ -880,3 +880,17 @@ html.on-canvas .main { padding: 0; max-width: none; }
 .picker-foot { justify-content: space-between; margin-top: 12px; gap: 10px; }
 .canvas-list .chip { gap: 6px; }
 .on-canvas .modal-bg { z-index: 95; }
+
+/* ---------- threads ---------- */
+.thread-head > div { min-width: 0; }
+.thread-meta { margin: 4px 0 0; font-size: 13px; }
+@media (max-width: 760px) {
+  .thread .title { font-size: 22px; line-height: 1.2; }
+}
+/* composer: on phones the name gets its own row instead of being squeezed */
+@media (max-width: 760px) {
+  .composer-row { flex-wrap: wrap; }
+  .composer-row .field.name { order: -1; flex: 1 1 100%; }
+}
+.report-form form { display: grid; gap: 8px; }
+.report-form .fine { text-align: left; margin: 0; }

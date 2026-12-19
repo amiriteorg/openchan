@@ -356,6 +356,8 @@ export function loadSession() {
 
 export interface PostDraft {
   pins: Pin[];
+  /** files ready to attach (e.g. a canvas exported as a picture) */
+  files?: File[];
   /** preselect this board (e.g. when posting from inside it) */
   board?: string;
   subject?: string;

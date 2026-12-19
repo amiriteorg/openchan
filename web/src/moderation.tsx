@@ -210,3 +210,66 @@ export function PostModMenu({ post, onDone }: { post: Pick<ModPost, 'board' | 'p
     </>
   );
 }
+
+const REPORT_REASONS = ['Spam', 'Illegal content', 'Harassment', 'Personal information', 'Off-topic'];
+
+/** Everyone: report a post. It goes to the moderators' queue; the gate files it and limits it per network. */
+export function PostReportMenu({ board, postId }: { board: string; postId: number }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState('');
+  const [state, setState] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <button className="icon ghost mod-toggle" onClick={() => setOpen(!open)} aria-expanded={open} aria-label="Report this post" title="Report">
+        <MoreHorizontal size={15} />
+      </button>
+      {open && (
+        <div className="mod-inline report-form">
+          {state?.ok ? (
+            <p className="small dim">{state.text}</p>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!reason.trim()) return;
+                setBusy(true);
+                try {
+                  const res = await fetch('/auth/report', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify({ board, postId, reason: reason.trim() }),
+                  });
+                  const d = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+                  setState(res.ok ? { ok: true, text: d.message || 'Reported.' } : { ok: false, text: d.error || 'The report didn’t go through.' });
+                } catch {
+                  setState({ ok: false, text: 'Network error. Try again.' });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <span className="small strong">Report this post</span>
+              <div className="chips wrap">
+                {REPORT_REASONS.map((r) => (
+                  <button type="button" key={r} className={`chip${reason === r ? ' on' : ''}`} onClick={() => setReason(r)}>
+                    {r}
+                  </button>
+                ))}
+              </div>
+              <div className="row">
+                <input className="field small grow" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={100} placeholder="Or say what’s wrong" aria-label="Reason" />
+                <button className="btn small primary" disabled={busy || !reason.trim()}>
+                  {busy ? 'Sending…' : 'Report'}
+                </button>
+              </div>
+              {state && !state.ok && <p className="err small">{state.text}</p>}
+              <p className="fine">Reports go to the moderators. Removals and their reasons are public in the moderation log.</p>
+            </form>
+          )}
+        </div>
+      )}
+    </>
+  );
+}

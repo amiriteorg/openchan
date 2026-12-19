@@ -21,7 +21,7 @@ import {
   type Pin,
 } from './api';
 import { feedCache, href, matureStore, showAiStore, timeAgo, userStore, useStore } from './state';
-import { PostModMenu } from './moderation';
+import { PostModMenu, PostReportMenu } from './moderation';
 import { cameBack, useBackClose } from './history';
 import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useDialogFocus, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
@@ -504,7 +504,13 @@ export function Thread({ board, id }: { board: string; id: number }) {
         <ArrowLeft size={15} /> /{board}/
       </a>
       <div className="thread-head">
-        <h1 className="title">{op.subject || `Thread No. ${op.postId}`}</h1>
+        <div>
+          <h1 className="title">{op.subject || `Thread No. ${op.postId}`}</h1>
+          <p className="sub thread-meta">
+            {posts.length - 1} {posts.length === 2 ? 'reply' : 'replies'} · {pins.length} {pins.length === 1 ? 'image' : 'images'} · started {timeAgo(op.date)}
+            {op.locked ? ' · locked' : ''}
+          </p>
+        </div>
         <button
           className="btn"
           onClick={() => openThreadCanvas(board, id, pins.filter((p) => !/spoiler/.test(p.thumb)).map(pinImage))}
@@ -539,7 +545,7 @@ export function Thread({ board, id }: { board: string; id: number }) {
         </div>
       )}
       <p className="fine">
-        <a href={`/${board}/thread/${id}.html`}>Classic view</a> · report and moderation tools live there.
+        <a href={`/${board}/thread/${id}.html`}>Classic view</a>
       </p>
       {view}
     </div>
@@ -565,6 +571,7 @@ function Post({ p, isOp, onImage, admin, onModerated }: { p: ChanPost; isOp: boo
             onDone={() => onModerated?.()}
           />
         )}
+        {!admin && <PostReportMenu board={p.board} postId={p.postId} />}
       </header>
       {p.files.length > 0 && (
         <div className={`files n${Math.min(p.files.length, 4)}`}>
@@ -621,6 +628,13 @@ const draftText = (key: string): Pick<Draft, 'message' | 'subject'> | null => {
     return null;
   }
 };
+/** Put files into a reply box's draft (a canvas posted to its thread). */
+export function addReplyFiles(board: string, thread: number, files: File[]) {
+  const key = `r:${board}:${thread}`;
+  const cur = drafts.get(key) ?? { ...(draftText(key) ?? { message: '', subject: '' }), files: [] };
+  keepDraft(key, { ...cur, files: [...cur.files, ...files].slice(0, 4) });
+}
+
 function keepDraft(key: string, d: Draft) {
   const empty = !d.message.trim() && !d.subject.trim() && !d.files.length;
   if (empty) drafts.delete(key);

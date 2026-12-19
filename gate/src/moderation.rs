@@ -8,6 +8,8 @@
 //!   GET  /auth/admin/boards?page=&search=&sort=activity
 //!   POST /auth/admin/action {board, postIds, action, reason?, banDays?, logMessage?}
 
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
@@ -28,6 +30,83 @@ const MAX_TEXT: usize = 500;
 /// jschan's default limit for ban_reason and log_message.
 const MAX_REASON: usize = 100;
 const MAX_BAN_DAYS: f64 = 3650.0;
+
+#[derive(Deserialize)]
+struct ReportReq {
+    board: String,
+    #[serde(rename = "postId")]
+    post_id: u64,
+    reason: String,
+}
+
+/// POST /auth/report {board, postId, reason}: a report from anyone, filed with
+/// jschan through the staff session (so no captcha), at most 6 an hour and 30
+/// a day per network. The reason is the reporter's own words, trimmed.
+pub async fn report(
+    auth: &Auth,
+    admin: Option<&JschanAdmin>,
+    client: &HttpClient,
+    req: Request,
+    cell: &str,
+) -> Response {
+    if !auth.same_site_json(req.headers()) {
+        return err(StatusCode::FORBIDDEN, "Cross-site request refused.");
+    }
+    let Some(admin) = admin else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "Reporting isn't available right now.");
+    };
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 4 * 1024).await else {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.");
+    };
+    let Ok(r) = serde_json::from_slice::<ReportReq>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "Bad request.");
+    };
+    let reason: String = r
+        .reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_REASON)
+        .collect();
+    if !valid_board(&r.board) || r.post_id == 0 || r.post_id > (1 << 53) || reason.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "Say briefly what's wrong with the post.");
+    }
+    if !auth.allow(&format!("report-h:{cell}"), 6, Duration::from_secs(3600))
+        || !auth.allow(&format!("report-d:{cell}"), 30, Duration::from_secs(86_400))
+    {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "That's a lot of reports from your network. Try again later.",
+        );
+    }
+    let id = r.post_id.to_string();
+    let path = format!("/forms/board/{}/actions", r.board);
+    let referer = format!("/{}/index.html", r.board);
+    let fields = [
+        ("checkedposts", id.as_str()),
+        ("report", "1"),
+        ("report_reason", reason.as_str()),
+    ];
+    match admin.post_form(client, &path, &fields, &referer).await {
+        Ok((status, _)) if status.is_success() || status.is_redirection() => json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "message": "Reported. Thanks: a moderator will look at it." }),
+        ),
+        Ok((status, v)) => {
+            let status = if status.as_u16() == 404 {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            err(
+                status,
+                &message(&v).unwrap_or_else(|| "The report didn't go through.".into()),
+            )
+        }
+        Err((status, msg)) => err(status, &msg),
+    }
+}
 
 pub async fn handle(
     auth: &Auth,
@@ -637,6 +716,9 @@ mod tests {
                         "tags": ["misc"], "lastPostTimestamp": { "text": "2h ago", "color": "#fff" }, "owner": "x", "staff": {} }],
                         "page": 1, "maxPage": 1 }),
                 ),
+                ("POST", "/forms/board/b/actions") => {
+                    json(StatusCode::OK, json!({ "title": "Success", "messages": ["Reported"] }))
+                }
                 ("POST", "/forms/board/b/modactions") => {
                     if !body.starts_with("_csrf=tok&") {
                         return json(StatusCode::FORBIDDEN, json!({ "error": "Invalid CSRF token" }));
@@ -951,6 +1033,78 @@ mod tests {
         assert_eq!(
             posted,
             "_csrf=tok&checkedposts=1&checkedposts=2&delete=1&log_message=spam%20%26%20junk"
+        );
+    }
+
+    fn report_req(cell_body: Value) -> Request {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/auth/report")
+            .header(header::ORIGIN, "https://openchan.app")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(cell_body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn anyone_can_report_within_limits() {
+        let (addr, seen) = mock_jschan().await;
+        let auth = Auth::for_tests(&["boss_x"]);
+        let admin = JschanAdmin::new(&addr, "staff", "pw");
+        let ok_body = json!({ "board": "b", "postId": 5, "reason": "  spam   link  " });
+        let r = report(&auth, Some(&admin), &client(), report_req(ok_body.clone()), "cell-1").await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let posted: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.1 == "/forms/board/b/actions")
+            .map(|c| c.2.clone())
+            .collect();
+        assert_eq!(posted, ["_csrf=tok&checkedposts=5&report=1&report_reason=spam%20link"]);
+        // no reason, bad board
+        let r = report(
+            &auth,
+            Some(&admin),
+            &client(),
+            report_req(json!({ "board": "b", "postId": 5, "reason": " " })),
+            "cell-1",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = report(
+            &auth,
+            Some(&admin),
+            &client(),
+            report_req(json!({ "board": "../x", "postId": 5, "reason": "x" })),
+            "cell-1",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // six an hour per network, then 429; another network is unaffected
+        for _ in 0..5 {
+            report(&auth, Some(&admin), &client(), report_req(ok_body.clone()), "cell-1").await;
+        }
+        let r = report(&auth, Some(&admin), &client(), report_req(ok_body.clone()), "cell-1").await;
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let r = report(&auth, Some(&admin), &client(), report_req(ok_body), "cell-2").await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reports_refuse_cross_site_and_need_the_bridge() {
+        let auth = Auth::for_tests(&["boss_x"]);
+        let mut req = report_req(json!({ "board": "b", "postId": 5, "reason": "x" }));
+        req.headers_mut()
+            .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert_eq!(
+            report(&auth, None, &client(), req, "c").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let req = report_req(json!({ "board": "b", "postId": 5, "reason": "x" }));
+        assert_eq!(
+            report(&auth, None, &client(), req, "c").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
