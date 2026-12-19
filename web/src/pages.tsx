@@ -20,7 +20,7 @@ import {
   type Pin,
 } from './api';
 import { href, matureStore, savedStore, showAiStore, timeAgo, userStore, useStore } from './state';
-import { Empty, Masonry, pinAspect, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
+import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
 import { useScrollLock } from './viewport';
@@ -149,7 +149,7 @@ export function Feed({ q }: { q?: string }) {
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
   return (
     <>
-      <div className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`}>
+      <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
         <a className={`chip${!q ? ' on' : ''}`} href={href.feed()}>
           For you
         </a>
@@ -158,10 +158,10 @@ export function Feed({ q }: { q?: string }) {
             {t}
           </a>
         ))}
-      </div>
+      </ScrollRow>
       <div className="filters">
         {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
-        <div className="filter-row">
+        <ScrollRow className="filter-row scroll" label="Filters">
           <div className="seg-mini" role="group" aria-label="Size and shape">
             <button className={hd ? 'on' : ''} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
               HD
@@ -197,16 +197,16 @@ export function Feed({ q }: { q?: string }) {
               Clear
             </button>
           )}
-        </div>
+        </ScrollRow>
       </div>
       {related.length > 0 && (
-        <nav className="chips scroll related" aria-label="Related searches">
+        <ScrollRow className="chips scroll related" label="Related searches">
           {related.map((r) => (
             <a key={r.q} className="chip ghost" href={href.feed(r.q)}>
               {r.q.length > r.label.length ? `+ ${r.label}` : r.label}
             </a>
           ))}
-        </nav>
+        </ScrollRow>
       )}
       {error && <Empty title={error} />}
       {!busy && !error && pins.length === 0 && <Empty title={q ? `Nothing for “${q}” yet. Try fewer words, or a related one.` : 'Nothing found.'} />}
@@ -236,7 +236,7 @@ export function Boards({ board }: { board?: string }) {
 
   return (
     <>
-      <div className="chips scroll">
+      <ScrollRow className="chips scroll" label="Boards">
         <a className={`chip${!board ? ' on' : ''}`} href={href.boards()}>
           All
         </a>
@@ -248,7 +248,7 @@ export function Boards({ board }: { board?: string }) {
         <button className="chip ghost" onClick={() => setCreatingBoard(true)}>
           <Plus size={14} /> New board
         </button>
-      </div>
+      </ScrollRow>
       <div className="head">
         <div>
           <h1 className="title">{current ? `/${current._id}/ ${current.settings.name}` : 'All boards'}</h1>

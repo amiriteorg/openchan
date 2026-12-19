@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
 import { hashImage } from './visualdup';
 import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
 import { coarsePointer, useScrollLock } from './viewport';
+import { isZoomed, usePinchZoom } from './zoom';
 import {
   collectionsStore,
   handStore,
@@ -617,11 +618,11 @@ const GRID_SIZES = '(max-width: 640px) 50vw, 300px';
  * The viewer shows the grid tile at once (the browser already has it, same
  * srcset and sizes), then fades the full-size image in over it.
  */
-function LbImage({ pin, style, onClick }: { pin: Pin; style?: CSSProperties; onClick: () => void }) {
+function LbImage({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; onClick: () => void }) {
   const [ready, setReady] = useState(false);
   const a = Math.min(4, Math.max(0.25, pinAspect(pin)));
   return (
-    <div className="lb-frame" style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
+    <div className={`lb-frame${zoomed ? ' zoomed' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
       {!ready && pin.srcset && <img className="lb-ph" src={pin.thumb} srcSet={pin.srcset} sizes={GRID_SIZES} alt="" decoding="async" />}
       <img className={`lb-img${ready ? ' in' : ''}`} src={pin.full} alt={pin.title} decoding="async" onLoad={() => setReady(true)} />
     </div>
@@ -653,18 +654,25 @@ function Lightbox({
   const saved = useStore(savedStore).some((p) => !!pin && samePin(p, pin));
   const prev = () => index > 0 && onIndex(index - 1);
   const next = () => index < pins.length - 1 && onIndex(index + 1);
+  const lbRef = useRef<HTMLDivElement>(null);
+  // pinch (touch, trackpad), ctrl+scroll, + / - / 0 keys; resets on every new picture
+  const { zoom, zoomRef, set: setZoom, step, consumeDrag } = usePinchZoom(lbRef, pin?.id);
+  const zoomed = isZoomed(zoom);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement | null)?.closest('input, textarea')) return;
       if (e.key === 'Escape') onClose();
       if (e.key === 'ArrowLeft') prev();
       if (e.key === 'ArrowRight') next();
+      if (e.key === '+' || e.key === '=') step(1.6);
+      if (e.key === '-') step(1 / 1.6);
+      if (e.key === '0') setZoom({ s: 1, x: 0, y: 0 });
     };
     addEventListener('keydown', k);
     return () => removeEventListener('keydown', k);
   });
   useScrollLock();
   // the picture gets whatever room the caption bar leaves (it wraps on iPad, grows with tags)
-  const lbRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const bar = barRef.current;
@@ -687,10 +695,22 @@ function Lightbox({
   return (
     <div
       ref={lbRef}
-      className="lb"
+      className={`lb${zoomed ? ' zoomed' : ''}`}
       onClick={(e) => e.target === e.currentTarget && onClose()}
-      onTouchStart={(e) => (touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
+      onTouchStart={(e) => {
+        // two fingers or a zoomed picture: that's pinch / pan, not a swipe
+        if (e.touches.length > 1 || isZoomed(zoomRef.current)) {
+          touch.current = null;
+          setDrag(0);
+          return;
+        }
+        touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      }}
       onTouchMove={(e) => {
+        if (e.touches.length > 1) {
+          touch.current = null;
+          setDrag(0);
+        }
         if (!touch.current) return;
         const dy = e.touches[0].clientY - touch.current.y;
         const dx = e.touches[0].clientX - touch.current.x;
@@ -711,8 +731,22 @@ function Lightbox({
       <LbImage
         key={pin.id}
         pin={pin}
-        style={drag ? { transform: `translateY(${drag}px) scale(${Math.max(0.85, 1 - drag / 1500)})` } : undefined}
+        zoomed={zoomed}
+        style={
+          zoomed
+            ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }
+            : drag
+              ? { transform: `translateY(${drag}px) scale(${Math.max(0.85, 1 - drag / 1500)})` }
+              : undefined
+        }
         onClick={() => {
+          if (consumeDrag()) return;
+          // zoomed in: a click (or double-tap) goes back to the whole picture
+          if (isZoomed(zoomRef.current)) {
+            if (!coarsePointer() || Date.now() - lastTap.current < 300) setZoom({ s: 1, x: 0, y: 0 });
+            lastTap.current = Date.now();
+            return;
+          }
           // double-tap saves (phones); a single click/tap closes on desktop
           const now = Date.now();
           if (now - lastTap.current < 300) {
@@ -733,11 +767,19 @@ function Lightbox({
       )}
       <div className="lb-bar" ref={barRef}>
         <div className="lb-meta">
-          <strong title={pin.title}>{pin.title}</strong>
+          <strong title={pin.title} dir="auto">
+            {pin.title}
+          </strong>
+          {/* each part isolated: a right-to-left name mustn't reorder "1280 × 1707" */}
           <span>
             {[pin.source, pin.creator && pin.creator !== pin.source ? pin.creator : '', pin.w && pin.h ? `${pin.w} × ${pin.h}` : '']
               .filter(Boolean)
-              .join(' · ')}
+              .map((part, i) => (
+                <Fragment key={i}>
+                  {i > 0 && ' · '}
+                  <bdi>{part}</bdi>
+                </Fragment>
+              ))}
           </span>
           {pin.tags && (
             <div className="lb-tags">
@@ -796,6 +838,53 @@ function Lightbox({
 }
 
 /* ---------- misc ---------- */
+
+/**
+ * A sideways-scrolling row (topics, filters, related searches). Touch and
+ * trackpads scroll it natively; with a mouse, arrows appear on hover at
+ * whichever end has more. The fade follows the same edges.
+ */
+export function ScrollRow({ className, label, children }: { className: string; label?: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ l: false, r: false });
+  useLayoutEffect(() => {
+    const el = ref.current!;
+    const update = () => {
+      const l = el.scrollLeft > 2;
+      const r = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+      setEdges((e) => (e.l === l && e.r === r ? e : { l, r }));
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    const mo = new MutationObserver(update);
+    mo.observe(el, { childList: true, subtree: true });
+    return () => {
+      el.removeEventListener('scroll', update);
+      ro.disconnect();
+      mo.disconnect();
+    };
+  }, []);
+  const by = (dir: number) => ref.current?.scrollBy({ left: dir * ref.current.clientWidth * 0.75, behavior: 'smooth' });
+  return (
+    <div className={`row-wrap${edges.l ? ' at-l' : ''}${edges.r ? ' at-r' : ''}`}>
+      <div ref={ref} className={className} role={label ? 'group' : undefined} aria-label={label}>
+        {children}
+      </div>
+      {edges.l && (
+        <button className="row-arrow l" onClick={() => by(-1)} aria-label="Scroll left" tabIndex={-1}>
+          <ChevronLeft size={16} />
+        </button>
+      )}
+      {edges.r && (
+        <button className="row-arrow r" onClick={() => by(1)} aria-label="Scroll right" tabIndex={-1}>
+          <ChevronRight size={16} />
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function Sentinel({ onHit, active }: { onHit: () => void; active: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
