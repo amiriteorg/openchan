@@ -579,19 +579,24 @@ export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : 1);
  * lazy loading waits until a tile is nearly visible, so a quick flick on a phone
  * outran it and showed rows of colour blocks. One shared observer for every tile.
  */
-const nearCallbacks = new Map<Element, () => void>();
+type Near = 'high' | 'low';
+const nearCallbacks = new Map<Element, (p: Near) => void>();
 let nearObserver: IntersectionObserver | null = null;
-function whenNear(el: Element, cb: () => void): () => void {
+/** About four screens ahead (and two behind, for scrolling back up). */
+function whenNear(el: Element, cb: (p: Near) => void): () => void {
   nearObserver ??= new IntersectionObserver(
     (entries) => {
       for (const e of entries) {
         if (!e.isIntersecting) continue;
-        nearCallbacks.get(e.target)?.();
+        // on screen now: first in line; further ahead: after everything visible
+        const r = e.boundingClientRect;
+        const visible = r.bottom > 0 && r.top < innerHeight;
+        nearCallbacks.get(e.target)?.(visible ? 'high' : 'low');
         nearCallbacks.delete(e.target);
         nearObserver!.unobserve(e.target);
       }
     },
-    { rootMargin: '150% 0px 250% 0px' },
+    { rootMargin: '200% 0px 400% 0px' },
   );
   nearCallbacks.set(el, cb);
   nearObserver.observe(el);
@@ -619,9 +624,15 @@ export function Tile({
   const saved = useIsSaved(pin);
   const veiled = useVeiled(pin);
   const figRef = useRef<HTMLElement>(null);
-  const [near, setNear] = useState(index < 10);
-  useEffect(() => (near || !figRef.current ? undefined : whenNear(figRef.current, () => setNear(true))), [near]);
+  const [near, setNear] = useState<Near | false>(index < 10 ? 'high' : false);
+  useEffect(() => (near || !figRef.current ? undefined : whenNear(figRef.current, setNear)), [near]);
   const [loaded, setLoaded] = useState(false);
+  // already in the browser's cache: show it at once, no fade
+  const [instant, setInstant] = useState(false);
+  const imgRef = useRef<HTMLImageElement>(null);
+  useLayoutEffect(() => {
+    if (near && imgRef.current?.complete && imgRef.current.naturalWidth) setInstant(true);
+  }, [near]);
   const [failed, setFailed] = useState(false);
   // one quiet retry: a slow source often answers the second time (the proxy kept working on it)
   const [attempt, setAttempt] = useState(0);
@@ -664,9 +675,10 @@ export function Tile({
           sizes={GRID_SIZES}
           alt=""
           loading="eager"
-          fetchPriority={index < 4 ? 'high' : 'auto'}
+          fetchPriority={near === 'high' ? 'high' : 'low'}
+          ref={imgRef}
           decoding="async"
-          className={`${loaded ? 'in' : ''}${veiled ? ' veiled' : ''}`}
+          className={`${loaded ? 'in' : ''}${instant ? ' instant' : ''}${veiled ? ' veiled' : ''}`}
           onLoad={(e) => {
             if (dedupe && dedupe(pin.id, hashImage(e.currentTarget))) return gone();
             setLoaded(true);
@@ -1093,7 +1105,8 @@ export function Sentinel({ onHit, active }: { onHit: () => void; active: boolean
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!active) return;
-    const io = new IntersectionObserver(([e]) => e.isIntersecting && onHit(), { rootMargin: '1200px' });
+    // the next page is asked for about four screens before the end, so its pictures are warm when you get there
+    const io = new IntersectionObserver(([e]) => e.isIntersecting && onHit(), { rootMargin: '0px 0px 400% 0px' });
     io.observe(ref.current!);
     return () => io.disconnect();
   }, [onHit, active]);

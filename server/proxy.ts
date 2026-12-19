@@ -422,6 +422,9 @@ type RawResult =
   | { ok: false; status: number; message: string };
 
 const inflight = new Map<string, Promise<ProxyResult>>();
+/** Pictures being fetched and resized right now for someone's screen (background quality checks yield to them). */
+let liveWork = 0;
+export const liveImageWork = () => liveWork;
 const rawInflight = new Map<string, Promise<RawResult>>();
 
 async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawResult> {
@@ -610,6 +613,28 @@ async function relay(
     // nothing cached: fetching from outside is where the rules apply
     if (opts.known && !opts.known()) return { ok: false, status: 403, message: 'Not an image openchan has found' };
     if (!takeFetchBudget(opts.cell)) return { ok: false, status: 429, message: 'Too many new images at once; try again in a minute' };
+    if (opts.cell) liveWork++;
+    try {
+      return await fetchAndShape(raw, key, opts);
+    } finally {
+      if (opts.cell) liveWork--;
+    }
+  })();
+
+  inflight.set(key, work);
+  try {
+    return await work;
+  } finally {
+    inflight.delete(key);
+  }
+}
+
+async function fetchAndShape(
+  raw: string,
+  key: string,
+  opts: { referer?: string; cacheKey: string; transform?: ImageTransform; cell?: string },
+): Promise<ProxyResult> {
+  {
     const rawRes = await fetchRaw(raw, { referer: opts.referer });
     if (!rawRes.ok) return rawRes;
     // 3. same bytes already stored for another URL? reuse that variant
@@ -633,13 +658,6 @@ async function relay(
     void writeAlias(key, contentKey);
     stats.misses++;
     return { ok: true, body: entry.body, type: entry.type, etag: entry.etag, cache: 'miss' };
-  })();
-
-  inflight.set(key, work);
-  try {
-    return await work;
-  } finally {
-    inflight.delete(key);
   }
 }
 

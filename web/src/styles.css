@@ -962,3 +962,6 @@ html.on-canvas .main { padding: 0; max-width: none; }
 }
 /* no title on the page: the filter row starts at the left edge, under the topics */
 .filters:not(:has(.title)) { justify-content: flex-start; }
+
+/* a tile whose picture was already in the cache appears at once */
+.tile img.instant { transition: none; }

@@ -13,7 +13,7 @@ import type {
 import { crawler } from './crawler';
 import { bulkCrawler } from './bulk';
 import { indexStore } from './indexStore';
-import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, prefetchImages, setAnyHostPolicy } from './proxy';
+import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, liveImageWork, prefetchImages, setAnyHostPolicy } from './proxy';
 import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
@@ -140,6 +140,8 @@ function startQualityWorker() {
         await new Promise((r) => setTimeout(r, queue.length ? 250 : 20_000));
         continue;
       }
+      // someone is scrolling onto pictures that need resizing: they get the CPU first
+      while (liveImageWork() > 2) await new Promise((r) => setTimeout(r, 150));
       const host = hostOf(it);
       busyHosts.set(host, (busyHosts.get(host) ?? 0) + 1);
       inFlight.add(it.id);
