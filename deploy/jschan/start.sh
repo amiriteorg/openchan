@@ -68,7 +68,10 @@ if [ "${OPENCHAN_STUDIO:-0}" = 1 ]; then
   fi
 elif ! upx openchan-api; then
   (load_sources
+   # image resizing (sharp) and file work run on libuv's pool, 4 threads by default: one per core instead
+   cores=$(nproc 2>/dev/null || echo 4)
    cd "$API_DIR" && OPENCHAN_API_PORT="$API_PORT" JSCHAN_URL=http://127.0.0.1:4180 \
+    UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-$(( cores > 4 ? cores : 4 ))}" \
     nohup setsid node --experimental-strip-types server/main.ts \
     >> "$DATA/logs/api.log" 2>&1 < /dev/null &)
 fi
