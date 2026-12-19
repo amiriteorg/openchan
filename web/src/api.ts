@@ -104,7 +104,7 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 
-const TAG_NOISE = /^(fediverse|forum|social|pics|design reference|museum|archive|general|wallpaper|photo|photography|image|art|design|2k|4k|hd|full hd|low-res|sharp|graphic|blurry|vivid|monochrome|dark|light|landscape|portrait|square|tall|wide|panorama)$|^(pd|cc)[- ]|[:_/=|#]|\d{3,}/;
+const TAG_NOISE = /^(the|and|of|picture|pictures|images|photos|photograph|photographs|pic|img|untitled|misc|other|uncategorized|featured|public domain|fediverse|forum|social|pics|design reference|museum|archive|general|wallpaper|photo|photography|image|art|design|2k|4k|hd|full hd|low-res|sharp|graphic|blurry|vivid|monochrome|dark|light|landscape|portrait|square|tall|wide|panorama)$|^(pd|cc)[- ]|[:_/=|#]|\d{3,}/;
 
 /** Subject tags worth showing in the viewer: not licence marks, not the caption's own words. */
 function pinTags(it: WebImage): string[] | undefined {

@@ -23,6 +23,7 @@ import { href, matureStore, savedStore, showAiStore, timeAgo, userStore, useStor
 import { Empty, Masonry, pinAspect, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
+import { useScrollLock } from './viewport';
 
 /* ================================ Feed ================================ */
 
@@ -148,7 +149,7 @@ export function Feed({ q }: { q?: string }) {
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
   return (
     <>
-      <div className="chips scroll">
+      <div className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`}>
         <a className={`chip${!q ? ' on' : ''}`} href={href.feed()}>
           For you
         </a>
@@ -623,6 +624,7 @@ export function Composer({
 }
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  useScrollLock();
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     addEventListener('keydown', k);

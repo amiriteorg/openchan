@@ -7,6 +7,7 @@ import { PostSheet } from './post';
 import { Account } from './account';
 import { href, loadSession, useRoute } from './state';
 import { TopBar } from './ui';
+import { installViewportVars } from './viewport';
 
 function App() {
   const route = useRoute();
@@ -26,6 +27,7 @@ function App() {
 }
 
 loadSession();
+installViewportVars();
 
 // openchan.app/?q=… (browser search engines, shared links) opens that search
 {

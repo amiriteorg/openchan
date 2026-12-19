@@ -150,12 +150,14 @@ export function originalUrl(p: Pin): string {
 }
 
 /** Save the original image to the device. */
-export async function downloadPin(p: Pin): Promise<void> {
+/** Fetch the original. With `asFile` the caller gets a File (to share) and nothing is downloaded. */
+export async function downloadPin(p: Pin, asFile = false): Promise<File | void> {
   const res = await fetch(originalUrl(p));
   if (!res.ok) throw new Error(`Download failed (${res.status})`);
   const blob = await res.blob();
   const ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
   const name = (p.title || 'openchan-image').replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'openchan-image';
+  if (asFile) return new File([blob], `${name}.${ext}`, { type: blob.type || 'image/jpeg' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

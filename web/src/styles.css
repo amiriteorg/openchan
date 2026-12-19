@@ -124,7 +124,7 @@ img { display: block; max-width: 100%; }
 .chip.on.warn { background: var(--danger); color: #fff; }
 .chip .dim { opacity: 0.6; font-weight: 500; }
 .chips { display: flex; gap: 6px; padding: 12px 0 14px; }
-.scroll { overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(90deg, #000 92%, transparent); }
+.scroll { overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
 .scroll::-webkit-scrollbar { display: none; }
 .btn {
   display: inline-flex;
@@ -194,7 +194,7 @@ img { display: block; max-width: 100%; }
 /* ---------- masonry & tiles ---------- */
 .masonry { display: flex; align-items: flex-start; }
 .col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.tile { position: relative; margin: 0; border-radius: var(--r); overflow: hidden; background: var(--raised); }
+.tile { position: relative; margin: 0; border-radius: var(--r); overflow: hidden; background: var(--raised); isolation: isolate; /* Safari: keep the rounded clip while the image scales */ }
 .tile .hit { display: block; width: 100%; height: 100%; }
 .tile img { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.25s ease, transform 0.4s ease; }
 .tile img.in { opacity: 1; }
@@ -283,10 +283,19 @@ img { display: block; max-width: 100%; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 
 /* ---------- lightbox ---------- */
-.lb { position: fixed; inset: 0; z-index: 50; background: rgba(8, 8, 9, 0.96); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); display: grid; place-items: center; padding: 16px 16px 84px; animation: fade 0.15s ease; }
+.lb {
+  --top: max(16px, env(safe-area-inset-top));
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(8, 8, 9, 0.97);
+  display: grid; place-items: center;
+  padding: var(--top) max(16px, env(safe-area-inset-right)) calc(var(--bar-h, 84px) + 8px) max(16px, env(safe-area-inset-left));
+  overscroll-behavior: contain;
+  touch-action: manipulation; /* double-tap saves; it shouldn't also zoom */
+  animation: fade 0.15s ease;
+}
 @keyframes fade { from { opacity: 0; } }
 /* viewer: a frame of the picture's shape; the grid tile fills it at once, the full image fades in on top */
-.lb-frame { --a: 1; --room-w: calc(100vw - 32px); --room-h: calc(100dvh - 100px); position: relative; aspect-ratio: var(--a); width: min(var(--room-w), calc(var(--room-h) * var(--a))); cursor: zoom-out; }
+.lb-frame { --a: 1; --room-w: calc(100vw - 32px - env(safe-area-inset-left) - env(safe-area-inset-right)); --room-h: calc(100dvh - var(--bar-h, 84px) - var(--top) - 16px); position: relative; aspect-ratio: var(--a); width: min(var(--room-w), calc(var(--room-h) * var(--a))); cursor: zoom-out; }
 .lb-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; border-radius: 6px; }
 .lb-img { opacity: 0; transition: opacity 0.18s ease; }
 .lb-img.in { opacity: 1; }
@@ -300,17 +309,18 @@ img { display: block; max-width: 100%; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  padding: 12px max(16px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   color: #fff;
+  flex-wrap: wrap; /* iPad / narrow windows: caption on its own row, actions below */
 }
-.lb-meta { display: grid; min-width: 0; }
+.lb-meta { display: grid; min-width: 0; flex: 1 1 320px; }
 .lb-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lb-meta span { color: rgba(255, 255, 255, 0.6); font-size: 12.5px; }
 .lb-tags { display: flex; gap: 6px; margin-top: 6px; overflow-x: auto; scrollbar-width: none; }
 .lb-tags::-webkit-scrollbar { display: none; }
 .lb-tags a { flex: none; padding: 3px 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.85); font-size: 12px; font-weight: 600; }
 .lb-tags a:hover { background: rgba(255, 255, 255, 0.2); color: #fff; }
-.lb-actions { display: flex; gap: 6px; align-items: center; flex: none; }
+.lb-actions { display: flex; gap: 6px; align-items: center; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
 .lb .btn { background: rgba(255, 255, 255, 0.12); color: #fff; }
 .lb .btn:hover { background: rgba(255, 255, 255, 0.2); }
 .lb .btn.on { background: var(--accent); }
@@ -513,11 +523,12 @@ form.coll.new { gap: 8px; justify-items: stretch; }
   .composer-row .name { height: 44px; }
 
   /* viewer: actions within thumb reach, save + close first */
-  .lb { padding: 8px 8px calc(140px + env(safe-area-inset-bottom)); }
-  .lb-frame { --room-w: calc(100vw - 16px); --room-h: calc(100dvh - 148px - env(safe-area-inset-bottom)); }
+  .lb { --top: max(8px, env(safe-area-inset-top)); padding-left: 8px; padding-right: 8px; }
+  .lb-frame { --room-w: calc(100vw - 16px); }
+  .lb-actions { flex-wrap: nowrap; }
   /* caption above the thumb row: what it is, how big, and its tags */
   .lb-bar { flex-direction: column; align-items: center; gap: 10px; padding-top: 28px; }
-  .lb-meta { width: 100%; font-size: 14px; }
+  .lb-meta { width: 100%; font-size: 14px; flex: none; }
   .lb-meta span { font-size: 12px; }
   .lb-tags { margin-top: 8px; }
   .lb-actions { gap: 6px; }
@@ -619,4 +630,70 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 .chips.related .chip { height: 30px; font-size: 12.5px; font-weight: 600; }
 @media (max-width: 760px) {
   .chips.related { padding: 0 6px 10px; }
+}
+
+/* ================= Apple platforms: Safari on iPhone, iPad and Mac ================= */
+html.locked { overflow: hidden; }
+a, button, [role='option'], summary { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+input[type='search'] { -webkit-appearance: none; appearance: none; }
+input[type='search']::-webkit-search-cancel-button, input[type='search']::-webkit-search-decoration { -webkit-appearance: none; }
+.sheet, .modal, .menu-pop, .collect-pop, .picker-list { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+
+/* overlays follow the visual viewport, so the iOS keyboard pushes sheets up instead of covering them */
+.sheet-bg, .modal-bg { top: var(--vv-top, 0px); bottom: auto; height: var(--vvh, 100%); }
+.sheet { max-height: calc(var(--vvh, 100dvh) - 40px); }
+@media (max-width: 760px) { .modal { max-height: calc(var(--vvh, 100dvh) - 24px); } }
+
+/* safe areas: iPhone in landscape has the notch / island on one side */
+.bar { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+.main { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+.lb-nav.l { left: max(12px, env(safe-area-inset-left)); }
+.lb-nav.r { right: max(12px, env(safe-area-inset-right)); }
+@media (max-width: 760px) {
+  .bar { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .main { padding-left: max(6px, env(safe-area-inset-left)); padding-right: max(6px, env(safe-area-inset-right)); }
+  .dock { padding-left: max(6px, env(safe-area-inset-left)); padding-right: max(6px, env(safe-area-inset-right)); }
+  /* while searching, the query is the title: topics live in the search sheet */
+  .chips.topics.searching { display: none; }
+  .filters { padding-top: 6px; }
+}
+
+/* touch: no hover states that stick after a tap */
+@media (hover: none) {
+  .tile:hover img, .card:hover, .coll:hover { transform: none; box-shadow: none; }
+}
+
+/* fingers (iPhone, iPad): 16px text in fields stops Safari zooming in on focus; bigger targets */
+@media (pointer: coarse) {
+  input, textarea, select, .search input { font-size: 16px; }
+  .chip { height: 36px; padding: 0 14px; }
+  .chips.related .chip { height: 34px; }
+  .seg-mini button { height: 34px; padding: 0 13px; }
+  .swatch { width: 26px; height: 26px; }
+  .tab { padding: 10px 16px; }
+  .search { height: 44px; }
+  .icon { width: 40px; height: 40px; }
+  .icon.ghost { width: 34px; height: 34px; }
+  .avatar, .post-btn { width: 42px; height: 42px; }
+  .menu-item { min-height: 44px; }
+  .suggest li { height: 44px; }
+  .save { width: 34px; height: 34px; }
+}
+
+/* phones on their side: little height, so slimmer chrome and an icon-only dock */
+@media (max-width: 1000px) and (max-height: 500px) and (pointer: coarse) {
+  .bar { height: calc(44px + env(safe-area-inset-top)); }
+  .avatar { width: 36px; height: 36px; }
+  .dock { padding-top: 2px; padding-bottom: max(4px, env(safe-area-inset-bottom)); }
+  .dock-item { min-height: 40px; }
+  .dock-item > span:not(.post-dot) { display: none; }
+  .post-dot { height: 30px; }
+  .main { padding-bottom: calc(60px + env(safe-area-inset-bottom)); }
+  .chips { padding-top: 8px; padding-bottom: 8px; }
+  /* viewer: caption and buttons share one row so the picture keeps the height */
+  .lb .lb-bar { flex-direction: row; flex-wrap: nowrap; align-items: center; padding-top: 10px; }
+  .lb .lb-meta { flex: 1 1 auto; width: auto; }
+  .lb-meta span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lb-tags { display: none; }
+  .lb-actions .btn, .lb-actions .icon { min-width: 40px; height: 40px; min-height: 40px; padding: 0 10px; }
 }

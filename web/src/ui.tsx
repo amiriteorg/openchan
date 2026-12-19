@@ -3,7 +3,8 @@ import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, Ch
 import { createCollection, downloadPin, toggleInCollection } from './collections';
 import { hashImage } from './visualdup';
 import { suggest, type Pin } from './api';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
+import { coarsePointer, useScrollLock } from './viewport';
 import {
   collectionsStore,
   handStore,
@@ -55,6 +56,8 @@ export function TopBar({ route }: { route: Route }) {
     let last = scrollY;
     const on = () => {
       const y = scrollY;
+      // Safari's rubber-band bounce reports scroll past either end: ignore it
+      if (y < 0 || y > document.documentElement.scrollHeight - innerHeight) return;
       if (Math.abs(y - last) < 8) return;
       setHidden(y > last && y > 90);
       last = y;
@@ -103,7 +106,7 @@ export function TopBar({ route }: { route: Route }) {
           <LayoutGrid size={21} />
           <span>Boards</span>
         </a>
-        <button className={`dock-item d-search${searchOpen ? ' on' : ''}`} onClick={() => searchSheetStore.set(true)}>
+        <button className={`dock-item d-search${searchOpen ? ' on' : ''}`} onClick={() => flushSync(() => searchSheetStore.set(true))}>
           <Search size={21} />
           <span>Search</span>
         </button>
@@ -224,6 +227,10 @@ function SearchBox({ q, setQ }: { q: string; setQ: (v: string) => void }) {
         }}
         placeholder="Search images"
         title="Search (press / )"
+        type="search"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
         enterKeyHint="search"
         role="combobox"
         aria-expanded={open}
@@ -269,6 +276,7 @@ function SearchSheet({ initial }: { initial: string }) {
   const recent = useStore(recentStore);
   const suggestions = useSuggestions(q, q !== initial);
   const close = () => searchSheetStore.set(false);
+  useScrollLock();
   const go = (s?: string) => {
     if (s) rememberSearch(s);
     close();
@@ -290,7 +298,22 @@ function SearchSheet({ initial }: { initial: string }) {
           }}
         >
           <Search size={18} />
-          <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search images" enterKeyHint="search" />
+          <input
+            autoFocus
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onFocus={(e) => {
+              // the old query is selected, so typing starts a new search (like Safari's address bar)
+              const el = e.currentTarget;
+              requestAnimationFrame(() => el.setSelectionRange(0, el.value.length));
+            }}
+            placeholder="Search images"
+            type="search"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            enterKeyHint="search"
+          />
           {q && (
             <button type="button" className="icon ghost" onClick={() => setQ('')} aria-label="Clear">
               <X size={16} />
@@ -353,6 +376,7 @@ function AccountMenu() {
   const [ask, setAsk] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  useScrollLock(open && mobile);
   useEffect(() => {
     if (!open) return;
     const close = (e: Event) => {
@@ -636,12 +660,21 @@ function Lightbox({
       if (e.key === 'ArrowRight') next();
     };
     addEventListener('keydown', k);
-    document.body.style.overflow = 'hidden';
-    return () => {
-      removeEventListener('keydown', k);
-      document.body.style.overflow = '';
-    };
+    return () => removeEventListener('keydown', k);
   });
+  useScrollLock();
+  // the picture gets whatever room the caption bar leaves (it wraps on iPad, grows with tags)
+  const lbRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    if (!bar) return;
+    const set = () => lbRef.current?.style.setProperty('--bar-h', `${Math.ceil(bar.getBoundingClientRect().height)}px`);
+    set();
+    const ro = new ResizeObserver(set);
+    ro.observe(bar);
+    return () => ro.disconnect();
+  }, [!pin]);
   useEffect(() => {
     // warm the neighbours (two ahead: swiping forward is the common case)
     [pins[index + 1], pins[index + 2], pins[index - 1]].forEach((p) => p && warmFull(p));
@@ -653,6 +686,7 @@ function Lightbox({
   if (!pin) return null;
   return (
     <div
+      ref={lbRef}
       className="lb"
       onClick={(e) => e.target === e.currentTarget && onClose()}
       onTouchStart={(e) => (touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY })}
@@ -689,7 +723,7 @@ function Lightbox({
             return;
           }
           lastTap.current = now;
-          if (!matchMedia('(hover: none)').matches) onClose();
+          if (!coarsePointer()) onClose();
         }}
       />
       {burst && (
@@ -697,7 +731,7 @@ function Lightbox({
           <Heart size={84} fill="currentColor" />
         </span>
       )}
-      <div className="lb-bar">
+      <div className="lb-bar" ref={barRef}>
         <div className="lb-meta">
           <strong title={pin.title}>{pin.title}</strong>
           <span>
@@ -829,17 +863,37 @@ function CollectMenu({ pin }: { pin: Pin }) {
   );
 }
 
+/**
+ * Mac: a plain download. iPhone and iPad: the share sheet, which has "Save Image"
+ * (to Photos) and "Save to Files". If fetching took too long for Safari to still
+ * count the tap, the file is kept and the next tap shares it at once.
+ */
 function DownloadButton({ pin }: { pin: Pin }) {
-  const [state, setState] = useState<'idle' | 'busy' | 'error'>('idle');
+  const [state, setState] = useState<'idle' | 'busy' | 'ready' | 'error'>('idle');
+  const file = useRef<File | null>(null);
+  const share = async (f: File) => {
+    try {
+      await navigator.share({ files: [f] });
+      setState('idle');
+    } catch (e) {
+      // NotAllowedError: the tap expired while fetching; AbortError: the sheet was dismissed
+      setState((e as Error).name === 'NotAllowedError' ? 'ready' : 'idle');
+    }
+  };
   return (
     <button
       className="btn"
       title="Download original"
       disabled={state === 'busy'}
       onClick={async () => {
+        if (file.current) return share(file.current);
         setState('busy');
         try {
-          await downloadPin(pin);
+          const f = await downloadPin(pin, coarsePointer() && typeof navigator.canShare === 'function');
+          if (f && navigator.canShare({ files: [f] })) {
+            file.current = f;
+            return share(f);
+          }
           setState('idle');
         } catch {
           setState('error');
@@ -847,7 +901,7 @@ function DownloadButton({ pin }: { pin: Pin }) {
         }
       }}
     >
-      <Download size={15} /> {state === 'busy' ? 'Saving…' : state === 'error' ? 'Failed' : 'Download'}
+      <Download size={15} /> {state === 'busy' ? 'Saving…' : state === 'error' ? 'Failed' : state === 'ready' ? 'Save' : 'Download'}
     </button>
   );
 }
