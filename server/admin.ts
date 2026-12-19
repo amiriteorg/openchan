@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { IndexedImage, WebSourceId } from '../src/types';
 import {
@@ -11,8 +13,10 @@ import {
   type Takedown,
   type TakedownReason,
 } from './adminSettings';
-import { bulkCrawler } from './bulk';
-import { indexStore } from './indexStore';
+import { adultCrawler, bulkCrawler } from './bulk';
+import { adultIndex, indexStore, type IndexStore } from './indexStore';
+import { webCrawler } from './webCrawler';
+import { rulesReport, setRule } from './rules';
 import { getProxyCacheStats } from './proxy';
 import { getSourceInfos, runSources } from './sources';
 
@@ -59,8 +63,9 @@ function applyTakedown(t: Takedown) {
       const x = s.takedowns.find((y) => y.id === t.id);
       if (x) x.removed = n;
     });
-  if (t.scope === 'item') setRemoved(indexStore.removeById(t.target) ? 1 : 0);
-  else if (t.scope === 'url') setRemoved(indexStore.removeByUrl(t.target));
+  const stores: IndexStore[] = [indexStore, adultIndex];
+  if (t.scope === 'item') setRemoved(stores.filter((s) => s.removeById(t.target)).length);
+  else if (t.scope === 'url') setRemoved(stores.reduce((n, s) => n + s.removeByUrl(t.target), 0));
   else {
     const h = t.target;
     const under = (u?: string) => {
@@ -68,6 +73,7 @@ function applyTakedown(t: Takedown) {
       return x === h || x.endsWith(`.${h}`);
     };
     let lastSaved = 0;
+    let fromMain = 0;
     void indexStore
       .sweepRemove(
         (it: IndexedImage) => under(it.thumbUrl) || under(it.fullUrl) || under(it.originalUrl) || under(it.pageUrl),
@@ -78,7 +84,15 @@ function applyTakedown(t: Takedown) {
           }
         },
       )
-      .then(setRemoved)
+      .then((n) => {
+        fromMain = n;
+        setRemoved(n);
+        return adultIndex.sweepRemove(
+          (it: IndexedImage) => under(it.thumbUrl) || under(it.fullUrl) || under(it.originalUrl) || under(it.pageUrl),
+          (m) => setRemoved(fromMain + m),
+        );
+      })
+      .then((m) => setRemoved(fromMain + m))
       .catch(() => {});
   }
 }
@@ -131,14 +145,20 @@ export async function handleAdminApi(
     sendJson(res, 200, {
       index: { size: indexStore.size, quality: indexStore.qualityStats() },
       crawl: { ...bulk, lanes: bulk.lanes.map((l) => ({ ...l, paused: s.pausedLanes.includes(l.id) })) },
+      adult: (() => {
+        const a = adultCrawler.getState();
+        return { ...a, lanes: a.lanes.map((l) => ({ ...l, paused: s.pausedLanes.includes(`adult:${l.id}`) })) };
+      })(),
+      web: webCrawler.getState(),
       cache: getProxyCacheStats(),
       sources: getSourceInfos().map((src) => ({
         ...src,
         disabled: s.disabledSources.includes(src.id),
         health: health.get(src.id) ?? null,
       })),
-      settings: { instances: s.instances, vocab: s.vocab, pausedLanes: s.pausedLanes },
+      settings: { instances: s.instances, vocab: s.vocab, adultVocab: s.adultVocab ?? [], sites: s.sites ?? [], pausedLanes: s.pausedLanes },
       takedowns: s.takedowns.slice().sort((a, b) => b.at - a.at).slice(0, 200),
+      rules: rulesReport(),
       ...(helpers.extra?.() ?? {}),
     });
     return true;
@@ -218,21 +238,25 @@ export async function handleAdminApi(
       .map((t) => String(t).trim().replace(/\s+/g, ' ').slice(0, 60))
       .filter((t) => t.length > 1);
     const remove = typeof b.remove === 'string' ? b.remove : null;
+    const adult = b.which === 'adult';
     updateSettings((x) => {
-      if (remove) x.vocab = x.vocab.filter((t) => t !== remove);
-      const seen = new Set(x.vocab.map((t) => t.toLowerCase()));
-      for (const t of terms) if (!seen.has(t.toLowerCase())) (seen.add(t.toLowerCase()), x.vocab.push(t));
-      x.vocab = x.vocab.slice(-2000);
+      let list = adult ? (x.adultVocab ?? []) : x.vocab;
+      if (remove) list = list.filter((t) => t !== remove);
+      const seen = new Set(list.map((t) => t.toLowerCase()));
+      for (const t of terms) if (!seen.has(t.toLowerCase())) (seen.add(t.toLowerCase()), list.push(t));
+      list = list.slice(-2000);
+      if (adult) x.adultVocab = list;
+      else x.vocab = list;
     });
-    bulkCrawler.extendVocab();
-    sendJson(res, 200, { ok: true, vocab: adminSettings().vocab });
+    (adult ? adultCrawler : bulkCrawler).extendVocab();
+    sendJson(res, 200, { ok: true, vocab: adult ? adminSettings().adultVocab : adminSettings().vocab });
     return true;
   }
 
   if (path === '/api/admin/lane') {
     const b = await post();
     if (!b) return true;
-    const id = String(b.id ?? '');
+    const id = (b.which === 'adult' ? 'adult:' : '') + String(b.id ?? '');
     updateSettings((x) => {
       x.pausedLanes = x.pausedLanes.filter((y) => y !== id);
       if (b.paused === true) x.pausedLanes.push(id);
@@ -244,12 +268,61 @@ export async function handleAdminApi(
   if (path === '/api/admin/crawl') {
     const b = await post();
     if (!b) return true;
-    if (b.action === 'stop') bulkCrawler.stop();
+    const crawler = b.which === 'adult' ? adultCrawler : bulkCrawler;
+    if (b.action === 'stop') crawler.stop();
     else {
-      const r = bulkCrawler.start({ target: Number(b.target) || undefined });
+      const r = crawler.start({ target: Number(b.target) || undefined });
       if (!r.ok && b.action !== 'start') return sendJson(res, 409, { error: r.message }), true;
     }
-    sendJson(res, 200, bulkCrawler.getState());
+    sendJson(res, 200, crawler.getState());
+    return true;
+  }
+
+  if (path === '/api/admin/rule') {
+    const b = await post();
+    if (!b) return true;
+    try {
+      setRule(String(b.id ?? ''), b.reset === true ? undefined : b.value);
+    } catch (e) {
+      return sendJson(res, 400, { error: (e as Error).message }), true;
+    }
+    sendJson(res, 200, { ok: true, rules: rulesReport() });
+    return true;
+  }
+
+  if (path === '/api/admin/target') {
+    const b = await post();
+    if (!b) return true;
+    const crawler = b.which === 'adult' ? adultCrawler : bulkCrawler;
+    sendJson(res, 200, { ok: true, target: crawler.setTarget(Number(b.target)) });
+    return true;
+  }
+
+  if (path === '/api/admin/storage') {
+    sendJson(res, 200, await storage());
+    return true;
+  }
+
+  if (path === '/api/admin/sites') {
+    const b = await post();
+    if (!b) return true;
+    let url: URL;
+    try {
+      url = new URL(String(b.url ?? '').trim());
+      if (!/^https?:$/.test(url.protocol)) throw new Error();
+    } catch {
+      return sendJson(res, 400, { error: 'That doesn’t look like a web address' }), true;
+    }
+    const remove = b.remove === true;
+    const runNow = b.run === true;
+    updateSettings((x) => {
+      const list = (x.sites ?? []).filter((y) => y.url !== url.href);
+      x.sites = remove
+        ? list
+        : [...list, { url: url.href, every: (b.every === 'week' ? 'week' : 'day') as 'day' | 'week', pages: Math.min(Math.max(Number(b.pages) || 300, 10), 5000) }].slice(-100);
+    });
+    if (runNow && !remove) runSite(url.href);
+    sendJson(res, 200, { ok: true, sites: adminSettings().sites });
     return true;
   }
 
@@ -307,4 +380,99 @@ export async function handleAdminApi(
 
   sendJson(res, 404, { error: 'Unknown admin route' });
   return true;
+}
+
+/* ---------- websites crawled on a schedule ---------- */
+
+function runSite(url: string): boolean {
+  const site = (adminSettings().sites ?? []).find((x) => x.url === url);
+  if (!site || webCrawler.getState().running) return false;
+  const r = webCrawler.start({ seeds: [site.url], maxPages: site.pages, sameSite: true, mature: false, respectRobots: true });
+  if (r.ok) updateSettings((x) => {
+    const y = (x.sites ?? []).find((z) => z.url === url);
+    if (y) y.lastRun = Date.now();
+  });
+  return r.ok;
+}
+
+/** Every ten minutes: the oldest site that's due gets crawled (one at a time). */
+setInterval(() => {
+  if (webCrawler.getState().running) return;
+  const now = Date.now();
+  const due = (adminSettings().sites ?? [])
+    .filter((x) => !x.lastRun || now - x.lastRun > (x.every === 'week' ? 7 : 1) * 86_400_000)
+    .sort((a, b) => (a.lastRun ?? 0) - (b.lastRun ?? 0))[0];
+  if (due) runSite(due.url);
+}, 10 * 60_000).unref?.();
+
+/* ---------- storage: what takes how much room ---------- */
+
+const dataDir = () => process.env.OPENCHAN_DATA_DIR || path.join(process.cwd(), 'data');
+const fileBytes = (f: string) => {
+  try {
+    return fs.statSync(f).size;
+  } catch {
+    return 0;
+  }
+};
+const dbBytes = (f: string) => fileBytes(f) + fileBytes(`${f}-wal`) + fileBytes(`${f}-shm`);
+
+/** A directory's size, walked in the background and cached (board uploads can be many files). */
+const dirCache = new Map<string, { at: number; bytes: number; files: number }>();
+function dirBytes(dir: string): { bytes: number; files: number } | null {
+  const c = dirCache.get(dir);
+  if (!c || Date.now() - c.at > 10 * 60_000) {
+    void (async () => {
+      let bytes = 0;
+      let files = 0;
+      const walk = async (d: string) => {
+        let names: fs.Dirent[];
+        try {
+          names = await fs.promises.readdir(d, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const n of names) {
+          const p = path.join(d, n.name);
+          if (n.isDirectory()) await walk(p);
+          else if (n.isFile()) {
+            files++;
+            bytes += (await fs.promises.stat(p).catch(() => null))?.size ?? 0;
+          }
+        }
+      };
+      await walk(dir);
+      dirCache.set(dir, { at: Date.now(), bytes, files });
+    })();
+  }
+  return c ? { bytes: c.bytes, files: c.files } : null;
+}
+
+async function storage() {
+  const d = dataDir();
+  const cache = getProxyCacheStats();
+  const jschanFiles = path.join(process.env.JSCHAN_STATIC || '/work/jschan/static', 'file');
+  let disk: { total: number; free: number } | null = null;
+  try {
+    const s = fs.statfsSync(d);
+    disk = { total: s.blocks * s.bsize, free: s.bavail * s.bsize };
+  } catch {
+    disk = null;
+  }
+  const main = indexStore.size;
+  const adult = adultIndex.size;
+  const mainBytes = dbBytes(path.join(d, 'index.db'));
+  return {
+    parts: [
+      { id: 'index', label: 'Search index', bytes: mainBytes, items: main },
+      { id: 'adult', label: '18+ index', bytes: dbBytes(path.join(d, 'index-adult.db')), items: adult },
+      { id: 'cache', label: 'Image cache', bytes: (cache as { diskBytes?: number }).diskBytes ?? 0, cap: cache.diskBudget, files: cache.diskFiles },
+      { id: 'canvas', label: 'Canvases', bytes: dbBytes(path.join(d, 'canvas.db')) },
+      { id: 'boards', label: 'Board uploads', ...(dirBytes(jschanFiles) ?? { bytes: 0, pending: true }) },
+      { id: 'other', label: 'Settings and lists', bytes: ['admin.json', 'source-keys.json', 'public.json'].reduce((n, f) => n + fileBytes(path.join(d, f)), 0) },
+    ],
+    disk,
+    // how much room a picture takes in the index, to plan the goal
+    bytesPerItem: main ? Math.round(mainBytes / main) : 0,
+  };
 }

@@ -1,6 +1,7 @@
 import type { WebImage, WebSourceId } from '../src/types';
 import { TOPICS, isSpam, isTextScreenshot } from '../src/lib/categories';
-import { indexStore } from './indexStore';
+import { adultIndex, indexStore, type IndexStore } from './indexStore';
+import { forbiddenAdult } from '../src/lib/minors';
 import { ARENA_CHANNELS, getSourceInfos, runSources } from './sources';
 import { ARENA_API, arenaHeaders, arenaImage, channelsIn, type V3Page } from './arena';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
@@ -8,10 +9,13 @@ import { fetchJson, withDeadline } from './util';
 
 /** Longest a lane waits on one request before treating it as hung and moving on. */
 const LANE_DEADLINE_MS = 90_000;
-import { bulkVocabulary } from './bulkVocab';
+import { adultVocabulary, bulkVocabulary } from './bulkVocab';
 import { textOf } from './relevance';
 import { adminSettings, extraInstances, lanePaused } from './adminSettings';
 import { crawlableTag } from './suggest';
+import { hit, ruleNum, ruleOn } from './rules';
+import fs from 'node:fs';
+import path from 'node:path';
 
 /**
  * Bulk crawler: fills the index from every keyword source, one lane per source.
@@ -44,6 +48,7 @@ const LANES: LaneDef[] = [
   { id: 'vam', gap: 1500, pages: 10, perPage: 100 },
   { id: 'wellcome', gap: 1200, pages: 10, perPage: 100 },
   { id: 'nasa', gap: 1500, pages: 10, perPage: 100 },
+  { id: 'openi', gap: 2500, pages: 4, perPage: 0 },
   { id: 'archive', gap: 2500, pages: 6, perPage: 50 },
   { id: 'wallhaven', gap: 1800, pages: 8, perPage: 24 },
   { id: 'met', gap: 4000, pages: 6, perPage: 0 },
@@ -93,6 +98,11 @@ interface LaneState {
 /** Light quality bar before indexing; the full gate still runs when a feed is built. */
 export function worthIndexing(it: WebImage): boolean {
   if (it.mature) return false;
+  return worthIndexingAny(it);
+}
+
+/** The same bar, adult or not (the 18+ crawl). */
+export function worthIndexingAny(it: WebImage): boolean {
   const text = textOf(it);
   if (isSpam(text) || isTextScreenshot(text)) return false;
   const w = Number(it.width) || 0;
@@ -101,7 +111,32 @@ export function worthIndexing(it: WebImage): boolean {
   return true;
 }
 
+/**
+ * A crawl profile: the main (safe-for-work) index, or the separate 18+ index,
+ * each with its own database, lanes, vocabulary and cursors.
+ */
+interface CrawlProfile {
+  name: 'main' | 'adult';
+  store: IndexStore;
+  mature: boolean;
+  lanes: LaneDef[];
+  vocab: () => string[];
+  /** the hashtag round and the Are.na channel walk (main only) */
+  social: boolean;
+  /** grow the vocabulary from the index's own tags (main only) */
+  grows: boolean;
+  defaultTarget: number;
+}
+
 class BulkCrawler {
+  private readonly profile: CrawlProfile;
+  constructor(profile: CrawlProfile) {
+    this.profile = profile;
+    this.target = profile.defaultTarget;
+  }
+  private get store(): IndexStore {
+    return this.profile.store;
+  }
   private running = false;
   private stopRequested = false;
   private target = 1_000_000;
@@ -112,37 +147,60 @@ class BulkCrawler {
   private socialRounds = 0;
   private sleepers = new Set<() => void>();
 
+  /** A goal never goes past the index cap (the crawl would only churn: add one, drop the oldest). */
+  private clampTarget(n: unknown): number {
+    return Math.min(Math.max(Math.round(Number(n)) || this.profile.defaultTarget, 1000), ruleNum('index-cap'));
+  }
+
   getState() {
-    const size = indexStore.size;
+    const size = this.store.size;
     const elapsedH = this.startedAt ? (Date.now() - this.startedAt) / 3_600_000 : 0;
     const rate = elapsedH > 0.02 ? Math.round((size - this.startSize) / elapsedH) : null;
     return {
       running: this.running,
       target: this.target,
+      cap: ruleNum('index-cap'),
+      diskLow: diskLow(),
       size,
       startedAt: this.startedAt,
       addedThisRun: size - this.startSize,
       perHour: rate,
       etaHours: rate && rate > 0 ? Math.round(((this.target - size) / rate) * 10) / 10 : null,
-      vocabulary: this.vocab.length,
+      vocabulary: this.vocab.length || this.fullVocab().length,
       socialRounds: this.socialRounds,
       lanes: [...this.lanes.values()].map(({ current, ...l }) => ({ ...l, query: current ?? this.vocab[l.qi] ?? null })),
     };
   }
 
+  /** A new index goal from the admin panel: kept for the next start, or applied now (lanes restart). */
+  setTarget(n: number): number {
+    const t = this.clampTarget(n);
+    this.target = t;
+    this.store.setMeta('bulk:wanted', { running: this.running, target: t });
+    if (this.running) {
+      this.stop();
+      const again = () => (this.running ? setTimeout(again, 500) : this.start({ target: t }));
+      setTimeout(again, 500);
+    }
+    return t;
+  }
+
   start(opts: { target?: number } = {}): { ok: boolean; message?: string } {
     if (this.running) return { ok: false, message: 'Bulk crawl already running' };
-    this.target = Math.min(Math.max(Number(opts.target) || 1_000_000, 1000), 3_000_000);
+    if (diskLow()) return { ok: false, message: `Less than ${ruleNum('disk-reserve')} GB free on disk: raise the space or lower Keep free on disk in Rules` };
+    this.target = this.clampTarget(opts.target);
     this.vocab = this.fullVocab();
     this.running = true;
     this.stopRequested = false;
     this.startedAt = Date.now();
-    this.startSize = indexStore.size;
+    this.startSize = this.store.size;
     this.lanes.clear();
-    indexStore.setMeta('bulk:wanted', { running: true, target: this.target });
+    this.store.setMeta('bulk:wanted', { running: true, target: this.target });
     this.ensureLanes();
-    void this.runSocial();
-    void this.runArena();
+    if (this.profile.social) {
+      void this.runSocial();
+      void this.runArena();
+    }
     // lanes that had already finished get new terms from the index
     if ([...this.lanes.values()].some((l) => l.done)) setTimeout(() => this.growVocab(), 60_000);
     return { ok: true };
@@ -150,13 +208,14 @@ class BulkCrawler {
 
   /** The built-in vocabulary, then the admin's own terms (appended, so cursors stay put). */
   private fullVocab(): string[] {
-    const base = bulkVocabulary();
+    const base = this.profile.vocab();
     const seen = new Set(base.map((q) => q.toLowerCase()));
     // auto terms saved before the stricter filter are dropped here (once), the rest keep their order
-    const saved = indexStore.getMeta<string[]>('bulk:autoVocab') ?? [];
+    const saved = this.store.getMeta<string[]>('bulk:autoVocab') ?? [];
     const auto = saved.filter((t) => crawlableTag(t) === t.toLowerCase());
-    if (auto.length !== saved.length) indexStore.setMeta('bulk:autoVocab', auto);
-    const extra = [...adminSettings().vocab, ...auto];
+    if (auto.length !== saved.length) this.store.setMeta('bulk:autoVocab', auto);
+    const mine = this.profile.name === 'adult' ? (adminSettings().adultVocab ?? []) : adminSettings().vocab;
+    const extra = [...mine, ...(this.profile.grows ? auto : [])];
     return [...base, ...extra.filter((q) => !seen.has(q.toLowerCase()) && (seen.add(q.toLowerCase()), true))];
   }
 
@@ -168,11 +227,11 @@ class BulkCrawler {
    * append-only, so every lane's cursor stays where it was.
    */
   growVocab() {
-    if (!this.running || Date.now() - this.lastGrow < 30 * 60_000) return;
+    if (!this.profile.grows || !ruleOn('grow-vocabulary') || !this.running || Date.now() - this.lastGrow < 30 * 60_000) return;
     this.lastGrow = Date.now();
     const seen = new Set(this.vocab.map((q) => q.toLowerCase()));
     const fresh: string[] = [];
-    for (const { tag } of indexStore.topTags(8000)) {
+    for (const { tag } of this.store.topTags(8000)) {
       const t = crawlableTag(tag);
       if (!t || seen.has(t)) continue;
       seen.add(t);
@@ -180,7 +239,7 @@ class BulkCrawler {
       if (fresh.length >= 400) break;
     }
     if (!fresh.length) return;
-    indexStore.setMeta('bulk:autoVocab', [...(indexStore.getMeta<string[]>('bulk:autoVocab') ?? []), ...fresh]);
+    this.store.setMeta('bulk:autoVocab', [...(this.store.getMeta<string[]>('bulk:autoVocab') ?? []), ...fresh]);
     this.extendVocab();
   }
 
@@ -188,7 +247,7 @@ class BulkCrawler {
   extendVocab() {
     if (!this.running) return;
     this.vocab = this.fullVocab();
-    for (const def of LANES) {
+    for (const def of this.profile.lanes) {
       const lane = this.lanes.get(def.id);
       if (lane?.done && lane.qi < this.vocab.length) {
         lane.done = false;
@@ -202,9 +261,9 @@ class BulkCrawler {
     if (!this.running) return;
     const enabled = new Set(getSourceInfos().filter((s) => s.enabled).map((s) => s.id));
     const labels = new Map(getSourceInfos().map((s) => [s.id, s.label]));
-    for (const def of LANES) {
+    for (const def of this.profile.lanes) {
       if (!enabled.has(def.id) || this.lanes.has(def.id)) continue;
-      const cur = indexStore.getMeta<Cursor>(`bulk:${def.id}`) ?? { qi: 0, page: 1 };
+      const cur = this.store.getMeta<Cursor>(`bulk:${def.id}`) ?? { qi: 0, page: 1 };
       const lane: LaneState = {
         id: def.id, label: labels.get(def.id) ?? def.id, qi: cur.qi, page: cur.page,
         requests: 0, found: 0, added: 0, errors: 0, backoffUntil: 0, done: cur.qi >= this.vocab.length,
@@ -216,18 +275,19 @@ class BulkCrawler {
 
   /** New Are.na channels from the admin panel: to the front of the walk. */
   addArenaChannels(slugs: string[]) {
-    indexStore.queuePush('arena', slugs.map((slug) => ({ key: slug, title: slug.replace(/-/g, ' '), depth: 0, weight: 2_000_000 })));
+    this.store.queuePush('arena', slugs.map((slug) => ({ key: slug, title: slug.replace(/-/g, ' '), depth: 0, weight: 2_000_000 })));
   }
 
   stop() {
     this.stopRequested = true;
-    indexStore.setMeta('bulk:wanted', { running: false, target: this.target });
+    this.store.setMeta('bulk:wanted', { running: false, target: this.target });
     for (const wake of this.sleepers) wake();
   }
 
   /** Resume after a restart if a crawl was running. */
   resume() {
-    const wanted = indexStore.getMeta<{ running: boolean; target: number }>('bulk:wanted');
+    const wanted = this.store.getMeta<{ running: boolean; target: number }>('bulk:wanted');
+    if (wanted?.target) this.target = this.clampTarget(wanted.target);
     if (wanted?.running) this.start({ target: wanted.target });
   }
 
@@ -244,7 +304,11 @@ class BulkCrawler {
   }
 
   private get full() {
-    return indexStore.size >= this.target;
+    if (diskLow()) {
+      hit('disk-reserve');
+      return true;
+    }
+    return this.store.size >= Math.min(this.target, ruleNum('index-cap'));
   }
 
   /**
@@ -253,13 +317,13 @@ class BulkCrawler {
    * shallowest and biggest first. One request at a time, well under the API limit.
    */
   private async runArena() {
-    const counts = indexStore.queueCounts('arena');
+    const counts = this.store.queueCounts('arena');
     const lane: LaneState = {
       id: 'arena', label: 'Are.na channels', qi: counts.done, page: 1, requests: 0, found: 0, added: 0, errors: 0,
       backoffUntil: 0, done: false,
     };
     this.lanes.set('arena', lane);
-    indexStore.queuePush(
+    this.store.queuePush(
       'arena',
       [
         ...ARENA_CHANNELS.map((c) => ({ key: c.slug, title: c.slug.replace(/-/g, ' '), depth: 0, weight: 1_000_000 })),
@@ -271,7 +335,7 @@ class BulkCrawler {
     while (!this.stopRequested && !this.full) {
       await this.sleep(Math.max(gap, lane.backoffUntil - Date.now()));
       if (this.stopRequested) break;
-      const ch = indexStore.queueNext('arena');
+      const ch = this.store.queueNext('arena');
       if (!ch) {
         lane.done = true;
         break;
@@ -280,8 +344,8 @@ class BulkCrawler {
       lane.page = Math.max(ch.page, 1);
       lane.requests++;
       const follow = (found: { slug: string; title: string; blocks: number }[]) => {
-        if (ch.depth + 1 > ARENA_DEPTH || indexStore.queueCounts('arena').todo > ARENA_QUEUE_MAX) return;
-        indexStore.queuePush(
+        if (ch.depth + 1 > ARENA_DEPTH || this.store.queueCounts('arena').todo > ARENA_QUEUE_MAX) return;
+        this.store.queuePush(
           'arena',
           found.map((c) => ({ key: c.slug, title: c.title, depth: ch.depth + 1, weight: c.blocks })),
         );
@@ -305,7 +369,7 @@ class BulkCrawler {
           lane.added += this.ingest(items, ch.title, ch.page);
           follow(channelsIn(data));
           const more = data.meta?.has_more_pages && ch.page < ARENA_PAGES;
-          indexStore.queueUpdate('arena', ch.key, more ? ch.page + 1 : 0, false);
+          this.store.queueUpdate('arena', ch.key, more ? ch.page + 1 : 0, false);
         } else {
           const data = await withDeadline(
             fetchJson<V3Page>(`${ARENA_API}/channels/${encodeURIComponent(ch.key)}/connections?per=100`, {
@@ -316,7 +380,7 @@ class BulkCrawler {
             'arena',
           );
           follow(channelsIn(data));
-          indexStore.queueUpdate('arena', ch.key, 0, true);
+          this.store.queueUpdate('arena', ch.key, 0, true);
           lane.qi++;
         }
         lane.lastError = undefined;
@@ -327,7 +391,7 @@ class BulkCrawler {
         failing = failing.key === ch.key ? { key: ch.key, n: failing.n + 1 } : { key: ch.key, n: 1 };
         // gone or private, or a page that keeps failing on Are.na's side: skip the channel
         if (/HTTP (401|403|404|410)/.test(msg) || failing.n >= 3) {
-          indexStore.queueUpdate('arena', ch.key, 0, true);
+          this.store.queueUpdate('arena', ch.key, 0, true);
           lane.qi++;
         } else {
           const wait = /HTTP 429/.test(msg) ? 5 * 60_000 : 60_000;
@@ -340,10 +404,17 @@ class BulkCrawler {
 
   private ingest(items: WebImage[], query: string, page: number): number {
     let added = 0;
-    indexStore.transaction(() => {
-      for (const it of items) {
-        if (!worthIndexing(it)) continue;
-        if (indexStore.add(it, query, page)) added++;
+    const adult = this.profile.mature;
+    this.store.transaction(() => {
+      for (const raw of items) {
+        let it = raw;
+        if (adult) {
+          // the 18+ index keeps only what is adult (the main crawl has the rest), never anything near minors
+          if (!(it.mature === true || classifyWebImageMature(it))) continue;
+          it = { ...it, mature: true };
+          if (forbiddenAdult(it) || !worthIndexingAny(it)) continue;
+        } else if (!worthIndexing(it)) continue;
+        if (this.store.add(it, query, page)) added++;
       }
     });
     return added;
@@ -355,7 +426,7 @@ class BulkCrawler {
       await this.sleep(wait);
       if (this.stopRequested) break;
       // paused in the admin panel: hold the cursor, check again shortly
-      lane.paused = lanePaused(def.id);
+      lane.paused = lanePaused(this.profile.name === 'adult' ? `adult:${def.id}` : def.id);
       if (lane.paused) {
         await this.sleep(5000);
         continue;
@@ -377,7 +448,7 @@ class BulkCrawler {
         // every adapter has its own timeouts; this is the backstop if one never settles
         const [out] = await withDeadline(
           runSources(query, lane.page, {
-            mature: false,
+            mature: this.profile.mature,
             sourceIds: [def.id],
             perPage: def.perPage || undefined,
           }),
@@ -414,7 +485,7 @@ class BulkCrawler {
         lane.qi++;
         lane.page = 1;
       }
-      indexStore.setMeta(`bulk:${def.id}`, { qi: lane.qi, page: lane.page } satisfies Cursor);
+      this.store.setMeta(`bulk:${def.id}`, { qi: lane.qi, page: lane.page } satisfies Cursor);
       if (lane.qi >= this.vocab.length) {
         lane.done = true;
         // out of terms: grow the vocabulary from the index (this lane restarts with the rest)
@@ -459,7 +530,7 @@ class BulkCrawler {
   private maybeFinish() {
     const keyword = [...this.lanes.values()].filter((l) => !l.id.startsWith('social:'));
     if (this.stopRequested || this.full || keyword.every((l) => l.done)) {
-      if (this.full || keyword.every((l) => l.done)) indexStore.setMeta('bulk:wanted', { running: false, target: this.target });
+      if (this.full || keyword.every((l) => l.done)) this.store.setMeta('bulk:wanted', { running: false, target: this.target });
       this.stopRequested = true;
       this.running = false;
       for (const wake of this.sleepers) wake();
@@ -467,4 +538,55 @@ class BulkCrawler {
   }
 }
 
-export const bulkCrawler = new BulkCrawler();
+/** Free space on the data disk is under the admin's reserve (checked at most once a minute). */
+let diskAt = 0;
+let diskWasLow = false;
+export function diskLow(): boolean {
+  if (Date.now() - diskAt < 60_000) return diskWasLow;
+  diskAt = Date.now();
+  try {
+    const s = fs.statfsSync(process.env.OPENCHAN_DATA_DIR || path.join(process.cwd(), 'data'));
+    diskWasLow = s.bavail * s.bsize < ruleNum('disk-reserve') * 1024 ** 3;
+  } catch {
+    diskWasLow = false;
+  }
+  return diskWasLow;
+}
+
+export const bulkCrawler = new BulkCrawler({
+  name: 'main',
+  store: indexStore,
+  mature: false,
+  lanes: LANES,
+  vocab: bulkVocabulary,
+  social: true,
+  grows: true,
+  defaultTarget: 1_000_000,
+});
+
+/**
+ * The 18+ crawl: a parallel run into its own database (data/index-adult.db),
+ * started from the admin panel. Sources that rate or label adult material,
+ * asked with the 18+ flag; only what they (or the classifier) mark adult is
+ * kept, and nothing touching minors (src/lib/minors.ts). Search reads it only
+ * when 18+ is on.
+ */
+const ADULT_LANES: LaneDef[] = [
+  { id: 'danbooru', gap: 2500, pages: 5, perPage: 0 },
+  { id: 'wallhaven', gap: 2500, pages: 5, perPage: 24 },
+  { id: 'openverse', gap: 20_000, pages: 4, perPage: 50 },
+  { id: 'bluesky', gap: 5000, pages: 3, perPage: 100 },
+  { id: 'lemmy', gap: 5000, pages: 3, perPage: 50 },
+  { id: 'wikimedia', gap: 8000, pages: 6, perPage: 30 },
+  { id: 'archive', gap: 4000, pages: 4, perPage: 50 },
+];
+export const adultCrawler = new BulkCrawler({
+  name: 'adult',
+  store: adultIndex,
+  mature: true,
+  lanes: ADULT_LANES,
+  vocab: adultVocabulary,
+  social: false,
+  grows: false,
+  defaultTarget: 500_000,
+});

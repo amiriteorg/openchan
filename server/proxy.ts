@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { USER_AGENT, readCapped, safeFetch } from './util';
 import { stripTracking } from '../src/lib/dedupe';
 import { openverseToken } from './sources';
+import { hit, ruleNum, ruleOn } from './rules';
 
 /**
  * Same-origin image proxy with a two-tier cache and on-the-fly resizing.
@@ -25,13 +26,14 @@ import { openverseToken } from './sources';
  * Cache layers:
  *   1. In-memory LRU for resized variants (320 MB) + raw upstream buffers (96 MB).
  *   2. On-disk cache under data/image-cache (survives restarts; 6 GB by default,
- *      OPENCHAN_IMG_CACHE_MB), least recently used out first.
+ *      the image-cache rule in Admin → Rules), least recently used out first.
  *   3. Browser / Service Worker cache via immutable Cache-Control + ETag.
  * Concurrent requests for the same URL/variant are coalesced into one fetch.
  */
 
 const ALLOWED_HOSTS = new Set([
   'upload.wikimedia.org',
+  'openi.nlm.nih.gov',
   'cdn.bsky.app',
   'd2w9rnfcy7mm78.cloudfront.net',
   'images.are.na',
@@ -137,7 +139,8 @@ interface RawImage {
 const MAX_BYTES = 320 * 1024 * 1024;
 const MAX_RAW_BYTES = 96 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-const MAX_DISK_BYTES = (Number(process.env.OPENCHAN_IMG_CACHE_MB) || 6144) * 1024 * 1024;
+/** the on-disk cache cap, from the admin's Rules (GB) */
+const MAX_DISK = () => ruleNum('image-cache') * 1024 ** 3;
 const DISK_DIR = path.join(process.cwd(), 'data', 'image-cache');
 
 const cache = new Map<string, CacheEntry>();
@@ -300,7 +303,7 @@ function noteDisk(base: string, bytes: number) {
   }
   diskIndex.set(base, bytes);
   stats.diskBytes += bytes;
-  if (diskIndexReady && stats.diskBytes > MAX_DISK_BYTES) void pruneDisk();
+  if (diskIndexReady && stats.diskBytes > MAX_DISK()) void pruneDisk();
 }
 
 function touchDisk(key: string) {
@@ -335,7 +338,7 @@ async function pruneDisk(): Promise<void> {
   pruning = true;
   try {
     for (const [base, bytes] of diskIndex) {
-      if (stats.diskBytes <= MAX_DISK_BYTES * 0.85) break;
+      if (stats.diskBytes <= MAX_DISK() * 0.85) break;
       diskIndex.delete(base);
       stats.diskBytes -= bytes;
       await fs.rm(path.join(DISK_DIR, `${base}.bin`), { force: true }).catch(() => {});
@@ -385,7 +388,7 @@ async function scanDisk(): Promise<void> {
     // no cache directory yet
   }
   diskIndexReady = true;
-  if (stats.diskBytes > MAX_DISK_BYTES) await pruneDisk();
+  if (stats.diskBytes > MAX_DISK()) await pruneDisk();
 }
 
 export function getProxyCacheStats() {
@@ -396,7 +399,7 @@ export function getProxyCacheStats() {
     rawBytes: rawCachedBytes,
     aliases: aliases.size,
     diskFiles: diskIndex.size,
-    diskBudget: MAX_DISK_BYTES,
+    diskBudget: MAX_DISK(),
     warmQueue: warmQueue.length,
     ...stats,
   };
@@ -611,7 +614,10 @@ async function relay(
       return { ok: true, body: disk.body, type: disk.type, etag: disk.etag, cache: 'disk' };
     }
     // nothing cached: fetching from outside is where the rules apply
-    if (opts.known && !opts.known()) return { ok: false, status: 403, message: 'Not an image openchan has found' };
+    if (opts.known && ruleOn('known-images-only') && !opts.known()) {
+      hit('known-images-only');
+      return { ok: false, status: 403, message: 'Not an image openchan has found' };
+    }
     if (!takeFetchBudget(opts.cell)) return { ok: false, status: 429, message: 'Too many new images at once; try again in a minute' };
     if (opts.cell) liveWork++;
     try {
@@ -673,7 +679,7 @@ let anyHostKnown: (url: string) => boolean = () => true;
 export function setAnyHostPolicy(known: (url: string) => boolean) {
   anyHostKnown = known;
 }
-const FETCH_BUDGET = Number(process.env.OPENCHAN_IMG_FETCHES_PER_MIN) || 600;
+const FETCH_BUDGET = () => ruleNum('fetch-budget');
 const budgets = new Map<string, { n: number; at: number }>();
 export function takeFetchBudget(cell: string | undefined, now = Date.now()): boolean {
   if (!cell) return true; // our own warm-up and probes
@@ -683,7 +689,9 @@ export function takeFetchBudget(cell: string | undefined, now = Date.now()): boo
     budgets.set(cell, b);
     if (budgets.size > 50_000) budgets.delete(budgets.keys().next().value as string);
   }
-  return ++b.n <= FETCH_BUDGET;
+  if (++b.n <= FETCH_BUDGET()) return true;
+  hit('fetch-budget');
+  return false;
 }
 
 /** Relay an image from an allowlisted search-source host. */

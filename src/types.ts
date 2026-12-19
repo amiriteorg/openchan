@@ -7,6 +7,7 @@ export type WebSourceId =
   | 'misskey'
   | 'arena'
   | 'wellcome'
+  | 'openi'
   | 'polyhaven'
   | 'openverse'
   | 'wikimedia'

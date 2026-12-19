@@ -2,6 +2,7 @@ import type { WebImage, IndexedImage } from '../src/types';
 import { aiVerdict, type AiVerdict } from '../src/lib/ai';
 import { keysOf } from '../src/lib/dedupe';
 import { queryTerms, termIn, wordsOf } from './rerank';
+import { hit, ruleNum, ruleOn, ruleWords } from './rules';
 import { hasMediaIntent, isSpam, isTextScreenshot, itemTopicScore, MEDIA_SOURCES, topicScore, type Topic } from '../src/lib/categories';
 
 /**
@@ -90,21 +91,26 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
   const kept: WebImage[] = [];
   for (const it of items) {
     const text = textOf(it);
-    if (isSpam(text)) {
+    if (ruleOn('spam') && (isSpam(text) || spamWords(text))) {
       dropped.spam++;
+      hit('spam');
       continue;
     }
-    if (isTextScreenshot(text)) {
+    if (ruleOn('text-shots') && isTextScreenshot(text)) {
       dropped['text-shot']++;
+      hit('text-shots');
       continue;
     }
     const q = (it as IndexedImage).quality;
-    if (q && (q.score < MIN_QUALITY || q.tags.includes('blurry'))) {
+    if (q && (q.score < ruleNum('min-quality') || (ruleOn('drop-blurry') && q.tags.includes('blurry')))) {
       dropped['low-quality']++;
+      hit(q.score < ruleNum('min-quality') ? 'min-quality' : 'drop-blurry');
       continue;
     }
     const edge = Math.max(Number(it.width) || 0, Number(it.height) || 0);
-    if (edge > 0 && edge < MIN_LONG_EDGE && it.source !== 'openchan') {
+    // board posts, and medical figures (Open-i serves 512 px only), are judged by what they show
+    if (edge > 0 && edge < ruleNum('min-size') && it.source !== 'openchan' && it.source !== 'openi') {
+      hit('min-size');
       dropped.small++;
       continue;
     }
@@ -126,12 +132,13 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
         dropped['off-topic']++;
         continue;
       }
-    } else if (tokens.length) {
+    } else if (tokens.length && ruleOn('match-words')) {
       // whole words (and their plurals), so "red" doesn't match "Redlands"
       const words = new Set(wordsOf(text));
       const glued = tokens.length > 1 && text.toLowerCase().includes(tokens.join(''));
       if (!glued && !tokens.some((tok) => termIn(tok, words))) {
         dropped['off-topic']++;
+        hit('match-words');
         continue;
       }
     }
@@ -140,23 +147,26 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
     captions.set(cap, n);
     // bot networks repeating one caption across accounts (social sources only;
     // museums legitimately reuse titles like "Fashion plate")
-    if (n > 2 && (it.title || '').length > 12 && SERIES_SOURCES.has(it.source)) {
+    if (ruleOn('bot-repeats') && n > 2 && (it.title || '').length > 12 && SERIES_SOURCES.has(it.source)) {
       dropped.repeat++;
+      hit('bot-repeats');
       continue;
     }
     // one tile per post: a 4-image post is one entry, not four
-    if (MULTI_IMAGE_POSTS.has(it.source) && it.pageUrl) {
+    if (ruleOn('one-per-post') && MULTI_IMAGE_POSTS.has(it.source) && it.pageUrl) {
       if (posts.has(it.pageUrl)) {
         dropped['same-post']++;
+        hit('one-per-post');
         continue;
       }
       posts.add(it.pageUrl);
     }
     // a numbered series ("Part 2 of 3", "lettering_07") shows its first image only
     const sk = seriesKey(it);
-    if (sk) {
+    if (sk && ruleOn('series-once')) {
       if (series.has(sk)) {
         dropped.series++;
+        hit('series-once');
         continue;
       }
       series.add(sk);
@@ -165,10 +175,11 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
     const caption = (it.title || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
     const w = Number(it.width) || 0;
     const h = Number(it.height) || 0;
-    if (caption.length >= 16 && w && h) {
+    if (caption.length >= 16 && w && h && ruleOn('cross-posts')) {
       const k = `${caption.slice(0, 60)}|${(w / h).toFixed(2)}`;
       if (crossPosts.has(k)) {
         dropped['cross-post']++;
+        hit('cross-posts');
         continue;
       }
       crossPosts.add(k);
@@ -203,4 +214,16 @@ export function rank(items: WebImage[], topic: Topic | undefined, tokens: string
     tiers[s >= 3 ? 0 : s >= 1.5 ? 1 : 2].push(it);
   }
   return tiers.flat();
+}
+
+/** The admin's own spam phrases (Rules → More spam phrases). */
+let spamCache: { key: string; re: RegExp | null } = { key: '', re: null };
+function spamWords(text: string): boolean {
+  const words = ruleWords('spam-words');
+  const key = words.join('\u0000');
+  if (key !== spamCache.key) {
+    const esc = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    spamCache = { key, re: esc.length ? new RegExp(`\\b(${esc.join('|')})\\b`, 'i') : null };
+  }
+  return !!spamCache.re?.test(text);
 }

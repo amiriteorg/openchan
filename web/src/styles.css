@@ -918,6 +918,8 @@ html.on-canvas .main { padding: 0; max-width: none; }
   .head .title { padding: 0; }
   .thread .title { padding: 0; }
   .h2 { padding: 0 6px; }
+  .admin .h2 { padding: 0; }
+  .site-form > .grow { flex-basis: 100%; }
   .admin > :not(.head), .modlog > :not(.head) { margin-left: 6px; margin-right: 6px; }
   .log-list li { padding-left: 0; padding-right: 0; }
 }
@@ -996,3 +998,32 @@ html.on-canvas .main { padding: 0; max-width: none; }
   .canvases .h2 { padding: 0; }
   .canvas-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
 }
+
+/* admin: storage */
+.storage { margin: 4px 0 18px; }
+.storage-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--raised); margin-bottom: 10px; }
+.storage-bar span { height: 100%; }
+.storage-list { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+.storage-list li { display: grid; grid-template-columns: 10px 1fr auto auto; gap: 8px; align-items: center; font-size: 13px; }
+.storage-list .dim { text-align: right; }
+.sb-dot { width: 10px; height: 10px; border-radius: 3px; }
+.sb-index { background: #3b6bff; }
+.sb-adult { background: #d6409f; }
+.sb-cache { background: #30a46c; }
+.sb-canvas { background: #e2a336; }
+.sb-boards { background: #8e4ec6; }
+.sb-other { background: #9a9a9a; }
+.goal { gap: 6px; align-items: center; }
+
+/* admin: rules */
+.rules-group .admin-list li { align-items: flex-start; }
+.rule .li-main strong { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rule .tag { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--raised); color: var(--muted); }
+.rule .tag.changed { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--text); }
+.rule-meta { display: flex; gap: 12px; color: var(--muted); margin-top: 4px; }
+.rule-meta .linkish { font-size: 12px; }
+.rule-words { margin-top: 6px; }
+.switch:disabled { opacity: 0.6; cursor: not-allowed; }
+.rule-add { width: 240px; max-width: 100%; }
+.goal .muted { color: var(--muted); }
+.warn-text { color: color-mix(in srgb, var(--danger) 82%, var(--text)); font-weight: 600; }

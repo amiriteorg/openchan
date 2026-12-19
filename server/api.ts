@@ -11,12 +11,14 @@ import type {
   WebSourceId,
 } from '../src/types';
 import { crawler } from './crawler';
-import { bulkCrawler } from './bulk';
-import { indexStore } from './indexStore';
+import { adultCrawler, bulkCrawler } from './bulk';
+import { adultIndex, indexStore } from './indexStore';
 import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, liveImageWork, prefetchImages, setAnyHostPolicy } from './proxy';
 import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
+import { forbiddenAdult } from '../src/lib/minors';
+import { hit, ruleOn } from './rules';
 import { handleAdminApi, noteSourceOutcomes } from './admin';
 import { handleCanvasApi } from './canvasApi';
 import { itemBlocked, urlBlocked } from './adminSettings';
@@ -181,6 +183,7 @@ function startQualityWorker() {
     for (let i = 0; i < CONCURRENCY; i++) void lane();
     // a bulk crawl that was running before a restart carries on
     bulkCrawler.resume();
+    adultCrawler.resume();
     // one-time repair: near-duplicate links made with a broken bit count (fixed in 2026-12)
     if (!indexStore.getMeta('dupeFix1')) {
       const t0 = Date.now();
@@ -319,7 +322,7 @@ function rememberResultImages(results: WebImage[]) {
 }
 setAnyHostPolicy((url) => {
   const k = imageKey(url);
-  return !!k && (recentImageKeys.has(k) || indexStore.knowsImage(url));
+  return !!k && (recentImageKeys.has(k) || indexStore.knowsImage(url) || adultIndex.knowsImage(url));
 });
 
 function warmResultImages(results: WebImage[]) {
@@ -485,12 +488,31 @@ async function search(
       // ignore index errors
     }
 
+    // 18+ on: the separate adult index joins the page (never otherwise)
+    if (mature) {
+      try {
+        const adultRaw = topic
+          ? adultIndex.search({ tag: topic.id, mature: true, hideAi, ...indexFilters(filters), limit: 60, offset: (page - 1) * 60 }).items
+          : indexForQuery(query, page, true, hideAi, filters, adultIndex).slice(0, 60);
+        const have = new Set([...fresh, ...local].flatMap((i) => identityKeys(i)));
+        const adult = gate(
+          adultRaw.filter((i) => !identityKeys(i).some((k) => have.has(k)) && !forbiddenAdult(i)),
+          { topic, query, hideAi, keepOrder: true },
+        ).kept.map((i) => ({ ...i, indexed: true }));
+        local = [...local, ...adult];
+      } catch {
+        /* the adult index is optional */
+      }
+    }
+
     // keep first paint light: a page is at most 240 images
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
     // a last check at serving time: the classifier improves, and older index rows keep their old verdict
-    const safe = [...fresh, ...local].filter(
-      (it) => !itemBlocked(it) && (mature || !looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`)),
-    );
+    const safe = [...fresh, ...local].filter((it) => {
+      if (itemBlocked(it)) return false;
+      if (!mature && ruleOn('adult-titles') && looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`)) return (hit('adult-titles'), false);
+      return true;
+    });
     const results: WebImage[] = rerank(safe, { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
@@ -782,7 +804,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       res.setHeader('Cache-Control', 'public, max-age=300');
       // other people's adult searches are only offered to those who switched 18+ on
       const mature = url.searchParams.get('mature') === '1';
-      const suggestions = indexStore.suggest(q, readableTag, 8, mature ? () => true : safeSuggestion);
+      const suggestions = indexStore.suggest(q, readableTag, 8, mature || !ruleOn('safe-suggestions') ? () => true : safeSuggestion);
       // browsers' search-engine suggestions use the OpenSearch shape: [query, [completions]]
       if (url.searchParams.get('format') === 'opensearch') sendJson(res, 200, [q, suggestions.map((x) => x.q)]);
       else sendJson(res, 200, { q, suggestions });

@@ -1,5 +1,6 @@
 import type { IndexedImage, WebImage } from '../src/types';
 import { itemTopicScore, topicScore, type Topic } from '../src/lib/categories';
+import { ruleOn } from './rules';
 
 /**
  * One ordering for a results page, live and indexed alike.
@@ -99,7 +100,7 @@ export function scoreResult(it: WebImage, ctx: RerankContext, terms = queryTerms
   }
   // a design discipline: how clearly a picture is about it leads, how big or sharp it is follows
   // (otherwise a 6000 px museum scan of a glass flask outranks a real packaging design)
-  const design = !!ctx.topic?.design;
+  const design = !!ctx.topic?.design && ruleOn('design-first');
   if (ctx.topic) {
     // index rows carry topic labels our own tagger added: they can't vouch for themselves
     const indexed = 'indexedAt' in it || !!(it as { indexed?: boolean }).indexed;

@@ -6,11 +6,12 @@ import { Moderation } from './moderation';
 
 /* The admin panel: everything that runs openchan, on one quiet page. */
 
-export type AdminTab = 'overview' | 'sources' | 'crawl' | 'moderation' | 'takedowns';
+export type AdminTab = 'overview' | 'sources' | 'crawl' | 'rules' | 'moderation' | 'takedowns';
 const TABS: [AdminTab, string][] = [
   ['overview', 'Overview'],
   ['sources', 'Sources'],
   ['crawl', 'Crawl'],
+  ['rules', 'Rules'],
   ['moderation', 'Moderation'],
   ['takedowns', 'Takedowns'],
 ];
@@ -41,6 +42,7 @@ interface Lane {
   paused?: boolean;
   query: string | null;
   inflightSince?: number;
+  lastError?: string;
 }
 interface SourceRow {
   id: string;
@@ -64,13 +66,51 @@ export interface TakedownRow {
   removed: number;
   undoneAt?: number;
 }
+interface CrawlState {
+  running: boolean;
+  target: number;
+  /** the most pictures the index keeps (Rules); a goal can't go past it */
+  cap?: number;
+  /** crawls paused: free disk is under the reserve (Rules) */
+  diskLow?: boolean;
+  size: number;
+  perHour: number | null;
+  etaHours: number | null;
+  vocabulary: number;
+  lanes: Lane[];
+}
+interface Site {
+  url: string;
+  every: 'day' | 'week';
+  pages: number;
+  lastRun?: number;
+}
 interface Overview {
   index: { size: number; quality: { probed: number; pending: number; failed: number; dupes: number; ai: number; tiers: Record<string, number> } };
-  crawl: { running: boolean; target: number; size: number; perHour: number | null; etaHours: number | null; vocabulary: number; lanes: Lane[] };
+  crawl: CrawlState;
+  adult: CrawlState;
+  web: WebState;
   cache: { diskBytes?: number; diskBudget: number; diskFiles: number; memoryHits?: number; diskHits?: number; misses?: number; warmQueue: number };
   sources: SourceRow[];
-  settings: { instances: Record<'mastodon' | 'pixelfed' | 'lemmy' | 'arena', string[]>; vocab: string[]; pausedLanes: string[] };
+  settings: { instances: Record<'mastodon' | 'pixelfed' | 'lemmy' | 'arena', string[]>; vocab: string[]; adultVocab: string[]; sites: Site[]; pausedLanes: string[] };
   takedowns: TakedownRow[];
+  rules: RuleRow[];
+}
+interface RuleRow {
+  id: string;
+  group: string;
+  label: string;
+  what: string;
+  kind: 'toggle' | 'number' | 'words' | 'info';
+  default?: boolean | number | string[];
+  value: boolean | number | string[] | null;
+  min?: number;
+  max?: number;
+  unit?: string;
+  locked?: boolean;
+  counts?: boolean;
+  customised: boolean;
+  hits24h: number;
 }
 
 const n = (x: number | null | undefined) => (x == null ? '—' : x.toLocaleString());
@@ -111,7 +151,7 @@ export function Admin({ tab = 'overview' }: { tab?: AdminTab }) {
         <div>
           <h1 className="title">Admin</h1>
           <p className="sub">
-            {data ? `${n(data.index.size)} pictures · ${data.crawl.running ? `crawling ${n(data.crawl.perHour)}/h` : 'crawl stopped'}` : 'Loading…'}
+            {data ? `${n(data.index.size)} pictures · ${data.crawl.running ? `crawling ${n(data.crawl.perHour)}/h` : 'crawl stopped'}${data.adult ? ` · 18+ ${n(data.adult.size)}${data.adult.running ? ', crawling' : ''}` : ''}` : 'Loading…'}
           </p>
         </div>
       </div>
@@ -133,6 +173,8 @@ export function Admin({ tab = 'overview' }: { tab?: AdminTab }) {
         <SourcesTab d={data} reload={reload} />
       ) : tab === 'crawl' ? (
         <CrawlTab d={data} reload={reload} />
+      ) : tab === 'rules' ? (
+        <RulesTab d={data} reload={reload} />
       ) : (
         <TakedownsTab d={data} reload={reload} />
       )}
@@ -210,7 +252,9 @@ function OverviewTab({ d, reload }: { d: Overview; reload: () => Promise<unknown
           )}
         </div>
       )}
+      <Storage d={d} />
       <div className="row wrap">
+        <GoalEditor which="main" c={d.crawl} reload={reload} />
         {d.crawl.running ? (
           <Act run={() => adminCall('/api/admin/crawl', { action: 'stop' }).then(reload)}>
             <Pause size={15} /> Stop crawling
@@ -388,99 +432,198 @@ function ListEditor({ label, placeholder, items, add, remove }: { label: string;
 }
 
 function CrawlTab({ d, reload }: { d: Overview; reload: () => Promise<unknown> }) {
+  const [which, setWhich] = useState<'main' | 'adult'>('main');
+  const c = which === 'adult' ? d.adult : d.crawl;
+  const vocab = which === 'adult' ? d.settings.adultVocab : d.settings.vocab;
   const [terms, setTerms] = useState('');
-  const [target, setTarget] = useState(String(d.crawl.target));
   return (
     <>
+      <div className="seg-mini" role="radiogroup" aria-label="Which index">
+        <button role="radio" aria-checked={which === 'main'} className={which === 'main' ? 'on' : ''} onClick={() => setWhich('main')}>
+          Main index · {n(d.crawl.size)}
+        </button>
+        <button role="radio" aria-checked={which === 'adult'} className={which === 'adult' ? 'on' : ''} onClick={() => setWhich('adult')}>
+          18+ index · {n(d.adult.size)}
+        </button>
+      </div>
+      <p className="sub">
+        {which === 'adult'
+          ? 'A separate crawl into its own database. It asks sources with the 18+ flag and keeps only what they mark adult; nothing sexual that touches on minors is ever kept. Search shows it only to people with 18+ on.'
+          : 'Safe-for-work crawl of every keyword source. Graphic and raw material is kept; sexual material goes to the 18+ index instead.'}
+      </p>
       <div className="row wrap">
-        <label className="small">
-          Index target{' '}
-          <input className="field small num" value={target} onChange={(e) => setTarget(e.target.value.replace(/\D/g, ''))} inputMode="numeric" />
-        </label>
-        {d.crawl.running ? (
-          <>
-            <Act run={() => adminCall('/api/admin/crawl', { action: 'stop' }).then(reload)}>
-              <Pause size={15} /> Stop
-            </Act>
-            <Act
-              run={async () => {
-                await adminCall('/api/admin/crawl', { action: 'stop' });
-                await new Promise((r) => setTimeout(r, 1500));
-                await adminCall('/api/admin/crawl', { action: 'start', target: Number(target) });
-                await reload();
-              }}
-            >
-              <RotateCcw size={15} /> Restart with this target
-            </Act>
-          </>
+        <GoalEditor which={which} c={c} reload={reload} />
+        {c.running ? (
+          <Act run={() => adminCall('/api/admin/crawl', { which, action: 'stop' }).then(reload)}>
+            <Pause size={15} /> Stop
+          </Act>
         ) : (
-          <Act className="btn primary" run={() => adminCall('/api/admin/crawl', { action: 'start', target: Number(target) }).then(reload)}>
+          <Act className="btn primary" run={() => adminCall('/api/admin/crawl', { which, action: 'start', target: c.target }).then(reload)}>
             <Play size={15} /> Start
           </Act>
         )}
+        <span className="dim small">{c.running ? `${n(c.perHour)}/h${c.etaHours ? ` · ~${c.etaHours} h to goal` : ''}` : 'stopped'}</span>
       </div>
-      <table className="admin-table">
-        <thead>
-          <tr>
-            <th>Lane</th>
-            <th>Now reading</th>
-            <th className="num">Term</th>
-            <th className="num">Added</th>
-            <th className="num">Errors</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {d.crawl.lanes.map((l) => (
-            <tr key={l.id} className={l.paused || l.done ? 'off' : ''}>
-              <td>{l.label}</td>
-              <td className="dim">{l.paused ? 'paused' : l.done ? 'finished' : l.backoffUntil > Date.now() ? `waiting (${l.query ?? ''})` : (l.query ?? '—')}</td>
-              <td className="num">
-                {l.qi}/{d.crawl.vocabulary}
-              </td>
-              <td className="num">{n(l.added)}</td>
-              <td className="num">{n(l.errors)}</td>
-              <td>
-                {!l.id.startsWith('social') && l.id !== 'arena' && (
-                  <button
-                    className="icon ghost"
-                    aria-label={l.paused ? `Resume ${l.label}` : `Pause ${l.label}`}
-                    onClick={() => void adminCall('/api/admin/lane', { id: l.id, paused: !l.paused }).then(reload)}
-                  >
-                    {l.paused ? <Play size={14} /> : <Pause size={14} />}
-                  </button>
-                )}
-              </td>
+      {c.lanes.length > 0 && (
+        <table className="admin-table">
+          <thead>
+            <tr>
+              <th>Lane</th>
+              <th>Now reading</th>
+              <th className="num">Term</th>
+              <th className="num">Added</th>
+              <th className="num">Errors</th>
+              <th />
             </tr>
-          ))}
-        </tbody>
-      </table>
-      <h2 className="h2">Your crawl terms</h2>
-      <p className="sub">Added after the built-in {n(d.crawl.vocabulary - d.settings.vocab.length)} terms; lanes that finished pick them up right away.</p>
+          </thead>
+          <tbody>
+            {c.lanes.map((l) => (
+              <tr key={l.id} className={l.paused || l.done ? 'off' : ''}>
+                <td>{l.label}</td>
+                <td className="dim">{l.paused ? 'paused' : l.done ? 'finished' : l.backoffUntil > Date.now() ? `waiting (${l.query ?? ''})` : (l.query ?? '—')}</td>
+                <td className="num">
+                  {l.qi}/{c.vocabulary}
+                </td>
+                <td className="num">{n(l.added)}</td>
+                <td className="num" title={l.lastError}>
+                  {n(l.errors)}
+                </td>
+                <td>
+                  {!l.id.startsWith('social') && l.id !== 'arena' && (
+                    <button
+                      className="icon ghost"
+                      aria-label={l.paused ? `Resume ${l.label}` : `Pause ${l.label}`}
+                      onClick={() => void adminCall('/api/admin/lane', { which, id: l.id, paused: !l.paused }).then(reload)}
+                    >
+                      {l.paused ? <Play size={14} /> : <Pause size={14} />}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <h2 className="h2">{which === 'adult' ? '18+ crawl terms' : 'Your crawl terms'}</h2>
+      <p className="sub">Searched after the built-in {n(c.vocabulary - vocab.length)} terms; lanes that finished pick them up right away.</p>
       <form
         className="row"
         onSubmit={async (e) => {
           e.preventDefault();
           if (!terms.trim()) return;
-          await adminCall('/api/admin/vocab', { add: terms });
+          await adminCall('/api/admin/vocab', { which, add: terms });
           setTerms('');
           await reload();
         }}
       >
-        <input className="field grow" value={terms} onChange={(e) => setTerms(e.target.value)} placeholder="e.g. risograph zine, soviet bus stop, protest banner" aria-label="New crawl terms, comma separated" />
+        <input className="field grow" value={terms} onChange={(e) => setTerms(e.target.value)} placeholder={which === 'adult' ? 'Comma separated, e.g. boudoir, fetish photography' : 'Comma separated, e.g. press photo, field hospital, ghost sign'} aria-label="New crawl terms, comma separated" />
         <button className="btn primary">Add</button>
       </form>
       <div className="chips wrap">
-        {d.settings.vocab.map((t) => (
+        {vocab.map((t) => (
           <span key={t} className="chip">
             {t}
-            <button className="icon ghost tiny" aria-label={`Remove ${t}`} onClick={() => void adminCall('/api/admin/vocab', { remove: t }).then(reload)}>
+            <button className="icon ghost tiny" aria-label={`Remove ${t}`} onClick={() => void adminCall('/api/admin/vocab', { which, remove: t }).then(reload)}>
               <X size={12} />
             </button>
           </span>
         ))}
       </div>
-      <WebCrawl />
+      {which === 'main' && <Sites d={d} reload={reload} />}
+      {which === 'main' && <WebCrawl />}
+    </>
+  );
+}
+
+/** The index goal: how many pictures this crawl aims for (it stops there). */
+function GoalEditor({ which, c, reload }: { which: 'main' | 'adult'; c: CrawlState; reload: () => Promise<unknown> }) {
+  const [goal, setGoal] = useState(String(c.target));
+  useEffect(() => setGoal(String(c.target)), [c.target]);
+  return (
+    <form
+      className="row goal"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        await adminCall('/api/admin/target', { which, target: Number(goal) });
+        await reload();
+      }}
+    >
+      <label className="small" htmlFor={`goal-${which}`}>
+        Goal
+      </label>
+      <input id={`goal-${which}`} className="field small num" value={goal} onChange={(e) => setGoal(e.target.value.replace(/\D/g, ''))} inputMode="numeric" />
+      <button className="btn small" disabled={Number(goal) === c.target || (!!c.cap && Number(goal) > c.cap)}>
+        Set
+      </button>
+      {c.cap && Number(goal) > c.cap ? (
+        <span className="small muted">
+          The most is {n(c.cap)}; raise it in <a href="#/admin/rules">Rules</a>
+        </span>
+      ) : null}
+      {c.diskLow ? (
+        <span className="small warn-text">
+          Disk nearly full: crawls paused (<a href="#/admin/rules">Rules</a>)
+        </span>
+      ) : null}
+    </form>
+  );
+}
+
+/** Websites the crawler revisits on its own, one at a time. */
+function Sites({ d, reload }: { d: Overview; reload: () => Promise<unknown> }) {
+  const [url, setUrl] = useState('');
+  const [every, setEvery] = useState<'day' | 'week'>('week');
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <>
+      <h2 className="h2">Websites crawled regularly</h2>
+      <p className="sub">The crawler revisits these on its own (one at a time, same site only, robots.txt respected) and indexes new pictures.</p>
+      <form
+        className="row wrap"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          try {
+            await adminCall('/api/admin/sites', { url, every, run: true });
+            setUrl('');
+            setErr(null);
+            await reload();
+          } catch (x) {
+            setErr((x as Error).message);
+          }
+        }}
+      >
+        <input className="field grow" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.org/archive" aria-label="Website address" />
+        <select className="field small" value={every} onChange={(e) => setEvery(e.target.value as 'day' | 'week')} aria-label="How often">
+          <option value="day">Daily</option>
+          <option value="week">Weekly</option>
+        </select>
+        <button className="btn primary" disabled={!url.trim()}>
+          Add
+        </button>
+      </form>
+      {err && <p className="err small">{err}</p>}
+      {d.settings.sites.length > 0 && (
+        <ul className="admin-list">
+          {d.settings.sites.map((s) => (
+            <li key={s.url}>
+              <div className="li-main">
+                <strong className="clip">{s.url.replace(/^https?:\/\//, '')}</strong>
+                <span className="dim small">
+                  {s.every === 'day' ? 'Daily' : 'Weekly'} · up to {s.pages} pages · {s.lastRun ? `last run ${ago(s.lastRun)}` : 'not run yet'}
+                </span>
+              </div>
+              <div className="li-actions">
+                <Act className="btn small" run={() => adminCall('/api/admin/sites', { url: s.url, every: s.every, run: true }).then(reload)}>
+                  Run now
+                </Act>
+                <button className="icon ghost" aria-label={`Remove ${s.url}`} onClick={() => void adminCall('/api/admin/sites', { url: s.url, remove: true }).then(reload)}>
+                  <X size={14} />
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </>
   );
 }
@@ -511,7 +654,7 @@ function WebCrawl() {
       <h2 className="h2">Crawl a website</h2>
       <p className="sub">Reads a site’s pages and indexes the pictures on it (same site only, robots.txt respected).</p>
       <form
-        className="row wrap"
+        className="row wrap site-form"
         onSubmit={async (e) => {
           e.preventDefault();
           await adminCall('/api/web/start', { seeds, maxPages: Number(pages) || 300, sameSite: true });
@@ -667,5 +810,181 @@ function TakedownsTab({ d, reload }: { d: Overview; reload: () => Promise<unknow
         </table>
       )}
     </>
+  );
+}
+
+interface StoragePart {
+  id: string;
+  label: string;
+  bytes: number;
+  items?: number;
+  files?: number;
+  cap?: number;
+  pending?: boolean;
+}
+
+/** What takes how much room on the server, and what the index goal will cost. */
+function Storage({ d }: { d: Overview }) {
+  const [s, setS] = useState<{ parts: StoragePart[]; disk: { total: number; free: number } | null; bytesPerItem: number } | null>(null);
+  useEffect(() => {
+    let live = true;
+    const load = () => adminCall<NonNullable<typeof s>>('/api/admin/storage').then((x) => live && setS(x), () => {});
+    void load();
+    const iv = setInterval(() => document.visibilityState === 'visible' && void load(), 60_000);
+    return () => {
+      live = false;
+      clearInterval(iv);
+    };
+  }, []);
+  if (!s) return null;
+  const total = s.disk?.total ?? s.parts.reduce((a, p) => a + p.bytes, 0);
+  const used = s.parts.reduce((a, p) => a + p.bytes, 0);
+  const atGoal = s.bytesPerItem * d.crawl.target;
+  const mainNow = s.parts.find((p) => p.id === 'index')?.bytes ?? 0;
+  const growth = Math.max(0, atGoal - mainNow);
+  return (
+    <section className="storage">
+      <h2 className="h2">Storage</h2>
+      <div className="storage-bar" aria-hidden="true">
+        {s.parts.map((p) => (
+          <span key={p.id} className={`sb-${p.id}`} style={{ width: `${Math.max(0.4, (p.bytes / total) * 100)}%` }} />
+        ))}
+      </div>
+      <ul className="storage-list">
+        {s.parts.map((p) => (
+          <li key={p.id}>
+            <span className={`sb-dot sb-${p.id}`} aria-hidden="true" />
+            <span>{p.label}</span>
+            <span className="dim small">
+              {p.items != null ? `${n(p.items)} pictures` : p.files != null ? `${n(p.files)} files` : ''}
+              {p.cap ? ` · cap ${gb(p.cap)}` : ''}
+              {p.pending ? 'measuring…' : ''}
+            </span>
+            <strong className="num">{gb(p.bytes)}</strong>
+          </li>
+        ))}
+      </ul>
+      {s.disk && (
+        <p className="small">
+          <strong>{gb(s.disk.free)}</strong> free of {gb(s.disk.total)} on the server · openchan uses {gb(used)}
+          {growth > 0 && (
+            <>
+              {' '}
+              · reaching the goal of {n(d.crawl.target)} adds about <strong>{gb(growth)}</strong>
+              {growth > s.disk.free * 0.8 ? <span className="err"> (more than there is room for)</span> : null}
+            </>
+          )}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/* ---------- rules: everything openchan applies, each adjustable ---------- */
+
+function RulesTab({ d, reload }: { d: Overview; reload: () => Promise<unknown> }) {
+  const groups = [...new Set(d.rules.map((r) => r.group))];
+  const set = (id: string, value: unknown) => adminCall('/api/admin/rule', { id, value }).then(reload);
+  const reset = (id: string) => adminCall('/api/admin/rule', { id, reset: true }).then(reload);
+  return (
+    <>
+      <p className="sub">
+        Every rule openchan applies to what it shows, crawls and serves. Change one and it applies at once; “fired” counts the last 24 hours. Changed rules say so, with a way back to the default.
+      </p>
+      {groups.map((g) => (
+        <section key={g} className="rules-group">
+          <h2 className="h2">{g}</h2>
+          <ul className="admin-list">
+            {d.rules
+              .filter((r) => r.group === g)
+              .map((r) => (
+                <li key={r.id} className={`rule${r.kind === 'toggle' && r.value === false ? ' off' : ''}`}>
+                  <div className="li-main">
+                    <strong>
+                      {r.label}
+                      {r.locked && <span className="tag">always on</span>}
+                      {r.customised && <span className="tag changed">changed</span>}
+                    </strong>
+                    <span className="dim small">{r.what}</span>
+                    {r.kind === 'words' && <WordsEditor r={r} set={set} />}
+                    <span className="rule-meta small">
+                      {r.counts && <span>fired {n(r.hits24h)}× in 24 h</span>}
+                      {r.customised && (
+                        <button className="linkish" onClick={() => void reset(r.id)}>
+                          Back to default{r.kind === 'number' ? ` (${r.default}${r.unit ?? ''})` : ''}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                  <div className="li-actions">
+                    {r.kind === 'toggle' && (
+                      <button
+                        className={`switch${r.value !== false ? ' on' : ''}`}
+                        role="switch"
+                        aria-checked={r.value !== false}
+                        aria-label={r.label}
+                        disabled={r.locked}
+                        onClick={() => !r.locked && void set(r.id, r.value === false)}
+                      />
+                    )}
+                    {r.kind === 'number' && <NumberRule r={r} set={set} />}
+                  </div>
+                </li>
+              ))}
+          </ul>
+        </section>
+      ))}
+    </>
+  );
+}
+
+function NumberRule({ r, set }: { r: RuleRow; set: (id: string, v: unknown) => Promise<unknown> }) {
+  const [v, setV] = useState(String(r.value ?? r.default ?? ''));
+  useEffect(() => setV(String(r.value ?? r.default ?? '')), [r.value, r.default]);
+  return (
+    <form
+      className="row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void set(r.id, Number(v));
+      }}
+    >
+      <input className="field small num" value={v} onChange={(e) => setV(e.target.value.replace(/[^\d]/g, ''))} inputMode="numeric" aria-label={r.label} />
+      {r.unit && <span className="dim small">{r.unit}</span>}
+      <button className="btn small" disabled={Number(v) === Number(r.value)}>
+        Set
+      </button>
+    </form>
+  );
+}
+
+function WordsEditor({ r, set }: { r: RuleRow; set: (id: string, v: unknown) => Promise<unknown> }) {
+  const words = Array.isArray(r.value) ? (r.value as string[]) : [];
+  const [add, setAdd] = useState('');
+  return (
+    <div className="chips wrap rule-words">
+      {words.map((w) => (
+        <span key={w} className="chip">
+          {w}
+          <button className="icon ghost tiny" aria-label={`Remove ${w}`} onClick={() => void set(r.id, words.filter((x) => x !== w))}>
+            <X size={12} />
+          </button>
+        </span>
+      ))}
+      <form
+        className="row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!add.trim()) return;
+          void set(r.id, [...words, ...add.split(',').map((x) => x.trim()).filter(Boolean)]);
+          setAdd('');
+        }}
+      >
+        <input className="field small rule-add" value={add} onChange={(e) => setAdd(e.target.value)} placeholder="Add words, comma separated" aria-label={`Add to ${r.label}`} />
+        <button className="icon" aria-label="Add">
+          <Plus size={15} />
+        </button>
+      </form>
+    </div>
   );
 }

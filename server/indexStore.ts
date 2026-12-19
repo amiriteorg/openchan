@@ -14,6 +14,8 @@ import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
 import { imageKey, keysOf } from '../src/lib/dedupe';
 import { itemBlocked } from './adminSettings';
+import { forbiddenAdult } from '../src/lib/minors';
+import { hit, ruleNum } from './rules';
 import { categorizeItem, TOPICS } from '../src/lib/categories';
 import { itemAi } from './relevance';
 
@@ -41,7 +43,6 @@ function withTopics<T extends { title?: string; description?: string; tags?: str
   return add.length ? { ...it, tags: [...tags, ...add].slice(0, 24) } : it;
 }
 
-const MAX_ITEMS = Number(process.env.OPENCHAN_INDEX_MAX) || 3_000_000;
 const MAX_QUERIES = 20_000;
 /** Tags that appear on nearly everything and add noise to the tag cloud. */
 const IGNORED_TOP_TAGS = new Set(['web crawl']);
@@ -231,6 +232,8 @@ export class IndexStore {
       CREATE TABLE IF NOT EXISTS keys (k TEXT PRIMARY KEY, rid INTEGER NOT NULL) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS keys_rid ON keys(rid);
       CREATE TABLE IF NOT EXISTS dh (band INTEGER NOT NULL, val INTEGER NOT NULL, rid INTEGER NOT NULL, PRIMARY KEY (band, val, rid)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS dh_rid ON dh(rid);
+      CREATE INDEX IF NOT EXISTS item_queries_rid ON item_queries(rid);
       CREATE TABLE IF NOT EXISTS queries (qkey TEXT PRIMARY KEY, query TEXT NOT NULL, count INTEGER NOT NULL, page_mask INTEGER NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS queries_at ON queries(at);
       CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -542,8 +545,12 @@ export class IndexStore {
   add(item: WebImage, query: string, page = 1): boolean {
     this.ensureLoaded();
     if (!item || typeof item.id !== 'string' || !item.thumbUrl) return false;
-    // taken down: never (re)indexed
+    // taken down: never (re)indexed; adult material near minors: never, in any index
     if (itemBlocked(item)) return false;
+    if (forbiddenAdult(item) || (item.mature !== true && classifyWebImageMature(item) && forbiddenAdult({ ...item, mature: true }))) {
+      hit('minors');
+      return false;
+    }
     if (item.mature !== true && classifyWebImageMature(item)) {
       const tags = item.tags ?? [];
       item = { ...item, mature: true, tags: tags.includes('nsfw') ? tags : [...tags, 'nsfw', 'adult'] };
@@ -558,7 +565,13 @@ export class IndexStore {
           this.mergeInto(dup, { ...item, queries: q ? [q] : [] });
           return false;
         }
-        if (this.size >= MAX_ITEMS) this.pruneOldest(2000);
+        // past the cap the oldest go, a few hundred at a time (never one long stall)
+        const cap = ruleNum('index-cap');
+        if (this.size > cap) {
+          const n = Math.min(this.size - cap + 20, 300);
+          this.pruneOldest(n);
+          hit('index-cap', n);
+        }
         const entry: IndexedImage = {
           ...withTopics(item),
           indexed: true,
@@ -1257,6 +1270,8 @@ function popcount(n: number): number {
 }
 
 export const indexStore = new IndexStore();
+/** The 18+ index: same shape, its own file (data/index-adult.db). */
+export const adultIndex = new IndexStore(path.join(dataDir(), 'index-adult.db'));
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.once(sig, () => {

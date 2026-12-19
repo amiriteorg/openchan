@@ -203,6 +203,57 @@ const EPHEMERA = [
   'demoscene', 'ascii art', 'early web', 'computer graphics', 'glitch art', 'generative art', 'plotter drawing', 'data visualization',
 ];
 
+/**
+ * Reality, unflinching: crime, war, the body, medicine, death and the margins,
+ * and people at work, at rest and in motion. Safe-for-work crawl (nothing
+ * sexual); graphic material is kept, not hidden (README, "What it shows").
+ */
+const REALITY = [
+  // crime and its record
+  'crime scene', 'crime scene photograph', 'police photograph', 'forensic photograph', 'weegee', 'murder scene', 'bank robbery', 'gangster',
+  'prohibition raid', 'arrest', 'police raid', 'courtroom sketch', 'electric chair', 'gallows', 'prison cell', 'chain gang', 'wanted poster',
+  // war
+  'war footage', 'battlefield', 'combat photograph', 'trench warfare', 'bombed city', 'war dead', 'field hospital', 'prisoners of war',
+  'liberation of the camps', 'hiroshima', 'nagasaki', 'vietnam war', 'korean war', 'world war i', 'world war ii', 'civil war photograph',
+  'tank', 'artillery', 'military funeral', 'war crimes', 'ruined city', 'bomb shelter', 'gas mask', 'war refugees', 'child soldiers',
+  // the body
+  'anatomy', 'anatomical atlas', 'dissection', 'skeleton', 'skull', 'vesalius', 'gray\'s anatomy', 'wax anatomical model', 'ecorche',
+  'anatomical theatre', 'muscles', 'nervous system', 'human heart', 'human brain', 'embryology',
+  // medicine
+  'medical photograph', 'surgery', 'operating room', 'x-ray', 'radiograph', 'pathology specimen', 'wound', 'amputation', 'prosthetic limb',
+  'leprosy', 'smallpox', 'tuberculosis', 'polio', 'iron lung', 'field surgery', 'nurse', 'midwife', 'autopsy', 'morgue', 'medical museum',
+  'teratology', 'dermatology', 'burn victim', 'plague doctor', 'vaccination', 'quarantine station',
+  // death and the margins
+  'post-mortem photography', 'death', 'cemetery', 'charnel house', 'ossuary', 'drug use', 'opium den', 'addiction', 'red light district',
+  'freak show', 'circus sideshow', 'body modification', 'scarification', 'tattooed people', 'outsider art', 'asylum patients',
+  // people
+  'portrait of a man', 'portrait of a woman', 'elderly', 'faces', 'crowd', 'street vendors', 'fishermen', 'farmers', 'miners', 'factory girls',
+  'families', 'wedding', 'festival', 'carnival', 'pilgrimage', 'nightlife', 'commuters', 'beggars',
+  // action
+  'boxing', 'wrestling', 'running', 'dance', 'ballet', 'sport photography', 'street fight', 'embrace', 'kiss', 'riot police', 'firefighters',
+  'rescue', 'construction workers', 'welding', 'blacksmith', 'acrobats',
+  // buildings
+  'skyscraper construction', 'demolition', 'abandoned factory', 'housing estate', 'prison building', 'hospital building', 'power station',
+  'bunker', 'gas station', 'motel', 'parking garage', 'shopping mall', 'subway station', 'interior of a church',
+];
+
+/**
+ * The 18+ crawl's own terms first (adult art, photography and illustration),
+ * then the whole main vocabulary asked with the 18+ flag: the crawl keeps only
+ * what the sources mark adult.
+ */
+const ADULT = [
+  'nude', 'nude art', 'nude photography', 'figure study', 'life drawing', 'erotic art', 'erotica', 'boudoir', 'pin-up', 'burlesque',
+  'lingerie', 'fetish', 'bdsm', 'latex', 'shibari', 'rope bondage', 'leather', 'nsfw', 'nsfw art', 'ecchi', 'hentai', 'explicit',
+  'sensual', 'body positive', 'nudism', 'naturism', 'artistic nude', 'classical nude', 'nude sculpture', 'vintage erotica', 'pulp',
+  'stripper', 'cabaret', 'drag', 'queer art', 'gay art', 'lesbian art', 'kink', 'pornographic', 'adult comics',
+];
+
+export function adultVocabulary(): string[] {
+  const seen = new Set<string>();
+  return [...ADULT, ...bulkVocabulary()].filter((q) => !seen.has(q.toLowerCase()) && (seen.add(q.toLowerCase()), true));
+}
+
 export function bulkVocabulary(): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -221,6 +272,6 @@ export function bulkVocabulary(): string[] {
   for (const e of ERAS) for (const s of ERA_SUBJECTS) push(`${e} ${s}`);
   for (const q of TRADES) push(q);
   for (const q of MAKERS) push(q);
-  for (const q of [...RECORD, ...EPHEMERA]) push(q);
+  for (const q of [...RECORD, ...EPHEMERA, ...REALITY]) push(q);
   return out;
 }

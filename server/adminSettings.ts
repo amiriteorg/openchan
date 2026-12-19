@@ -32,10 +32,23 @@ export interface Takedown {
   undoneAt?: number;
 }
 
+/** A website the crawler revisits on its own (Admin → Crawl). */
+export interface CrawlSite {
+  url: string;
+  every: 'day' | 'week';
+  pages: number;
+  lastRun?: number;
+}
+
 export interface AdminSettings {
   disabledSources: string[];
   instances: Record<InstanceKind, string[]>;
   vocab: string[];
+  /** the 18+ crawl's own terms */
+  adultVocab: string[];
+  sites: CrawlSite[];
+  /** rule overrides (server/rules.ts): id → value */
+  rules?: Record<string, boolean | number | string[]>;
   pausedLanes: string[];
   takedowns: Takedown[];
 }
@@ -44,6 +57,8 @@ const EMPTY: AdminSettings = {
   disabledSources: [],
   instances: { mastodon: [], pixelfed: [], lemmy: [], arena: [] },
   vocab: [],
+  adultVocab: [],
+  sites: [],
   pausedLanes: [],
   takedowns: [],
 };

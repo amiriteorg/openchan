@@ -1,6 +1,8 @@
 import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { fromContentWarning, fromLabels } from '../src/lib/warnings';
+import { forbiddenAdult, minorRisk } from '../src/lib/minors';
+import { hit, ruleOn } from './rules';
 import { extraInstances, sourceDisabled } from './adminSettings';
 import { keysOf } from '../src/lib/dedupe';
 import { hasMediaIntent, MEDIA_SOURCES, type Topic } from '../src/lib/categories';
@@ -47,6 +49,8 @@ interface SourceDef {
   requiresKey?: string;
   /** True when the source can return mature items under the 18+ flag. */
   matureCapable?: boolean;
+  /** too slow for a live search (seconds per request): only the crawler asks it, by name */
+  crawlOnly?: boolean;
   adapter: Adapter;
 }
 
@@ -1109,6 +1113,51 @@ interface NasaLink {
   height?: number;
 }
 
+/* ------------------------------------------------------------------ */
+/* Open-i (US National Library of Medicine): clinical photographs        */
+/* ------------------------------------------------------------------ */
+
+interface OpenIItem {
+  uid?: string;
+  title?: string;
+  imgLarge?: string;
+  imgThumb?: string;
+  image?: { caption?: string } | string;
+  pmcid?: string;
+  journal_title?: string;
+  MeSH?: { major?: string[] };
+}
+
+/** Medicine as it looks: clinical photographs (and X-rays when asked) from open-access papers. */
+const openi: Adapter = async (query, page) => {
+  const per = 30;
+  const params = new URLSearchParams({ query, m: String((page - 1) * per + 1), n: String(page * per), it: 'ph,xg' });
+  const data = await fetchJson<{ list?: OpenIItem[] }>(`https://openi.nlm.nih.gov/api/search?${params.toString()}`, { timeout: 30_000 });
+  const items: WebImage[] = [];
+  for (const r of data.list ?? []) {
+    if (!r.imgLarge || !r.uid) continue;
+    const caption = typeof r.image === 'object' ? stripHtml(r.image?.caption ?? '') : '';
+    const full = `https://openi.nlm.nih.gov${r.imgLarge}`;
+    items.push({
+      id: `openi:${r.imgLarge.split('/').pop()}`,
+      source: 'openi',
+      sourceName: 'Open-i (NLM)',
+      nativeId: r.uid,
+      title: truncate(caption || stripHtml(r.title ?? '') || 'Clinical image', 120),
+      description: truncate(stripHtml(r.title ?? ''), 240) || undefined,
+      creator: r.journal_title || undefined,
+      license: 'Open-access paper (PubMed Central) — check the article licence',
+      pageUrl: r.pmcid ? `https://pmc.ncbi.nlm.nih.gov/articles/PMC${r.pmcid}/` : `https://openi.nlm.nih.gov/`,
+      thumbUrl: full,
+      fullUrl: full,
+      width: 512,
+      tags: cleanTags([...(r.MeSH?.major ?? []).slice(0, 5), 'medical', 'clinical photograph'], 7),
+      sourceQuery: query,
+    });
+  }
+  return { items };
+};
+
 const nasa: Adapter = async (query, page, opts) => {
   const params = new URLSearchParams({
     q: query,
@@ -1838,6 +1887,9 @@ const danbooru: Adapter = async (query, page, opts) => {
   const items: WebImage[] = [];
   for (const p of posts) {
     if (!p.id) continue;
+    // every tag, not just the few kept: nothing sexual near minors, ever (src/lib/minors.ts)
+    const allTags = [p.tag_string_general, p.tag_string_character, p.tag_string_copyright, p.tag_string_meta].join(' ').replace(/_/g, ' ');
+    if (p.rating && p.rating !== 'g' && minorRisk(allTags)) continue;
     const preview = p.large_file_url || p.file_url || p.preview_file_url;
     if (!preview) continue;
     const full = p.file_url || preview;
@@ -2304,6 +2356,14 @@ const SOURCE_DEFS: SourceDef[] = [
     adapter: met,
   },
   {
+    id: 'openi',
+    label: 'Open-i (medicine)',
+    blurb: 'Clinical photographs and X-rays from open-access medical papers (US National Library of Medicine).',
+    homepage: 'https://openi.nlm.nih.gov',
+    crawlOnly: true,
+    adapter: openi,
+  },
+  {
     id: 'nasa',
     label: 'NASA',
     blurb: 'Space, Earth science and mission imagery from NASA.',
@@ -2471,6 +2531,7 @@ export async function runSources(
     (d) =>
       isSourceEnabled(d) &&
       (!wanted || wanted.has(d.id)) &&
+      (!d.crawlOnly || !!opts.sourceIds?.includes(d.id)) &&
       // music / podcast / TV / book catalogues only answer media questions
       (!MEDIA_SOURCES.has(d.id) || media || (opts.topic?.sources.includes(d.id) ?? false)),
   );
@@ -2485,6 +2546,16 @@ export async function runSources(
         for (const it of res.items) {
           const mature = it.mature === true || classifyWebImageMature(it);
           if (mature && !runOpts.mature) continue;
+          if (mature && forbiddenAdult({ ...it, mature: true })) {
+            hit('minors');
+            continue;
+          }
+          // Rules → "Warned posts shown blurred" off: warned posts go behind 18+ instead
+          if (it.warning && !ruleOn('blur-warned')) {
+            if (!runOpts.mature) continue;
+            items.push({ ...it, mature: true });
+            continue;
+          }
           items.push(mature && it.mature !== true ? { ...it, mature: true } : it);
         }
         return {

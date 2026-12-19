@@ -427,11 +427,19 @@ export function isAdultUrl(raw: string): boolean {
 const ADULT_MAGAZINE_RE =
   /\b(playboy|penthouse|hustler|oui|swank|cheri|club international|high society|juggs|leg show|score|gallery|genesis|velvet|chic|mayfair|escort|men only|razzle|fiesta|knave|whitehouse|lui|private|perfect 10|nugget|stag|rogue|cavalier|adam|knight|dude|gent|sir!?)\b[^\n]{0,40}\b((19|20)\d\d|vol\.?\s*\d+|issue|magazine|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(tember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b[^\n]{0,60}\(?magazine\)?|\b(playboy|penthouse|hustler)\b/i;
 
+/** Settings from the admin panel's Rules (server only; defaults apply elsewhere). */
+let adultRules: { magazines: boolean; extra: RegExp | null } = { magazines: true, extra: null };
+export function setAdultRules(r: { magazines: boolean; extraWords: string[] }) {
+  const w = r.extraWords.map((x) => x.trim()).filter(Boolean).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  adultRules = { magazines: r.magazines, extra: w.length ? new RegExp(`(^|[^\\p{L}\\p{N}])(${w.join('|')})(?=$|[^\\p{L}\\p{N}])`, 'iu') : null };
+}
+
 export function matureTextScore(text: string): number {
   if (!text) return 0;
   let score = 0;
   if (HARD_RE.test(text)) score += 4;
-  if (ADULT_MAGAZINE_RE.test(text)) score += 4;
+  if (adultRules.magazines && ADULT_MAGAZINE_RE.test(text)) score += 4;
+  if (adultRules.extra?.test(text)) score += 4;
   // Hard words also count as soft; skip double counting is fine for threshold.
   score += Math.min(countSoftWords(text), 3) * 2;
   return score;

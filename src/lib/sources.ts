@@ -94,6 +94,12 @@ export const SOURCE_META: Record<
     tint: '#f58d7c',
     blurb: 'Open-access art and artifacts from the Metropolitan Museum.',
   },
+  openi: {
+    label: 'Open-i (medicine)',
+    short: 'Open-i',
+    tint: '#6fc3b2',
+    blurb: 'Clinical photographs and X-rays from open-access medical papers.',
+  },
   nasa: {
     label: 'NASA',
     short: 'NASA',
