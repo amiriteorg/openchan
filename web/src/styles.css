@@ -838,3 +838,28 @@ input[type='search']::-webkit-search-cancel-button, input[type='search']::-webki
 }
 .post-head { flex-wrap: wrap; }
 .post-head .mod-inline { flex-basis: 100%; }
+
+/* ---------- polish pass ---------- */
+/* bars: enough opacity that captions underneath never read through the labels */
+.bar, .dock { background: color-mix(in srgb, var(--bg) 90%, transparent); }
+/* a switch's hint sits under its label, quietly */
+.switch-row > span:first-child { display: grid; gap: 1px; }
+.switch-row .dim.small { font-size: 12px; font-weight: 450; }
+/* one type scale for page heads */
+.head .title { letter-spacing: -0.02em; }
+.head .sub { max-width: 62ch; }
+/* empty boards: the boards themselves, each a way in */
+.board-starts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 18px; text-align: left; width: min(100%, 760px); }
+.board-start { display: grid; gap: 4px; padding: 14px; border-radius: var(--r); background: var(--surface); border: 1px solid var(--line); }
+.board-start strong { font-size: 15px; }
+.board-start .dim { font-size: 13px; }
+.board-start .btn { justify-self: start; margin-top: 6px; }
+
+/* filters: a row on wide screens; on phones behind one chip */
+.filters-toggle { display: none; }
+@media (max-width: 760px) {
+  .filters { flex-wrap: wrap; }
+  .filters-toggle { display: inline-flex; gap: 6px; margin-left: auto; height: 32px; font-size: 13px; }
+  .filters:not(.open) .row-wrap:has(.filter-row) { display: none; }
+  .filters .row-wrap:has(.filter-row) { flex-basis: 100%; }
+}

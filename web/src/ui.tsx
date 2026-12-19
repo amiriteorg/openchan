@@ -458,14 +458,14 @@ function AccountMenu() {
       <button className="menu-item switch-row" onClick={() => unblurStore.set(!unblur)} role="switch" aria-checked={!unblur}>
         <span>
           Blur warned images
-          <span className="dim small"> graphic, content warnings</span>
+          <span className="dim small">Graphic and content-warned pictures</span>
         </span>
         <span className={`switch${!unblur ? ' on' : ''}`} />
       </button>
       <button className="menu-item switch-row" onClick={() => showAiStore.set(!showAi)} role="switch" aria-checked={showAi}>
         <span>
           AI-generated images
-          <span className="dim small"> {showAi ? 'shown, marked' : 'hidden'}</span>
+          <span className="dim small">{showAi ? 'Shown, marked' : 'Hidden'}</span>
         </span>
         <span className={`switch${showAi ? ' on' : ''}`} />
       </button>

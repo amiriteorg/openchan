@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, ImagePlus, Lock, MessageSquare, Pin as PinIcon, Plus, X } from 'lucide-react';
+import { ArrowLeft, ImagePlus, Lock, MessageSquare, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
 import {
   allCatalogs,
   boards as loadBoards,
@@ -66,6 +66,8 @@ export function Feed({ q }: { q?: string }) {
     setFiltersState(f);
   };
   const fk = filtersKey(filters);
+  /** phones: the filter row folds away until asked for (or while a filter is on) */
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const similar = q?.startsWith('like:');
   const [pins, setPins] = useState<Pin[]>([]);
   const [page, setPage] = useState(1);
@@ -214,8 +216,11 @@ export function Feed({ q }: { q?: string }) {
           </a>
         ))}
       </ScrollRow>
-      <div className="filters">
+      <div className={`filters${filtersOpen || fk ? ' open' : ''}`}>
         {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
+        <button className={`chip filters-toggle${filtersOpen || fk ? ' on' : ''}`} onClick={() => setFiltersOpen(!filtersOpen)} aria-expanded={filtersOpen || !!fk}>
+          <SlidersHorizontal size={14} /> Filters{fk ? ` · ${fk.split('|').length}` : ''}
+        </button>
         <ScrollRow className="filter-row scroll" label="Filters">
           <div className="seg-mini" role="group" aria-label="Size and shape">
             <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
@@ -353,13 +358,23 @@ export function Boards({ board }: { board?: string }) {
         </Empty>
       )}
       {threads?.length === 0 && (
-        <Empty title="No threads yet.">
+        <Empty title={board ? 'No threads here yet.' : 'Quiet in here. Start something.'}>
           {board ? (
             <button className="btn primary" onClick={() => setComposing(true)}>
               <Plus size={16} /> Start one
             </button>
           ) : (
-            <p className="sub">Pick a board above to start a thread.</p>
+            <div className="board-starts">
+              {list.map((b) => (
+                <a key={b._id} className="board-start" href={href.boards(b._id)}>
+                  <strong>
+                    /{b._id}/ {b.settings.name}
+                  </strong>
+                  {b.settings.description && <span className="dim">{b.settings.description}</span>}
+                  <span className="btn small">Open</span>
+                </a>
+              ))}
+            </div>
           )}
         </Empty>
       )}
