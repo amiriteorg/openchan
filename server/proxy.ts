@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { USER_AGENT, safeFetch } from './util';
+import { USER_AGENT, readCapped, safeFetch } from './util';
 import { stripTracking } from '../src/lib/dedupe';
 
 /**
@@ -447,11 +447,14 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
         }
         return { ok: false, status: 413, message: 'Image too large to relay' };
       }
-      const ab = await res.arrayBuffer();
-      if (ab.byteLength > MAX_IMAGE_BYTES) {
-        return { ok: false, status: 413, message: 'Image too large to relay' };
+      // streamed with a cap: a missing Content-Length can't make us buffer an endless body
+      let body: Buffer;
+      try {
+        body = await readCapped(res, MAX_IMAGE_BYTES);
+      } catch (e) {
+        if ((e as { code?: string }).code === 'ETOOLARGE') return { ok: false, status: 413, message: 'Image too large to relay' };
+        throw e;
       }
-      const body = Buffer.from(ab);
       putRaw(rawKey, { body, type });
       return { ok: true, body, type };
     } catch (err) {

@@ -19,7 +19,7 @@ import {
   type ChanPost,
   type Pin,
 } from './api';
-import { href, matureStore, savedStore, showAiStore, timeAgo, userStore, useStore } from './state';
+import { feedCache, href, matureStore, savedStore, showAiStore, timeAgo, userStore, useStore } from './state';
 import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
@@ -82,19 +82,15 @@ export function Feed({ q }: { q?: string }) {
     const g = ++gen.current;
     // stale-while-revalidate: paint the last result for this query instantly
     const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${fk}`;
-    let cached: Pin[] = [];
-    try {
-      cached = JSON.parse(sessionStorage.getItem(cacheKey) || localStorage.getItem(cacheKey) || '[]');
-    } catch {
-      cached = [];
-    }
+    const cached = feedCache.get(cacheKey);
     setPins(cached);
     setPage(1);
     setDone(false);
     setError(null);
     setRelated([]);
     setBusy(!cached.length);
-    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)));
+    // board posts are a bonus on the home feed: if the boards are down, the pictures still come
+    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1))).catch(() => [] as Pin[]);
     // searches paint the index half at once; live sources' pictures join at the end when they arrive
     let full = false;
     if (q && !similar && !cached.length) {
@@ -115,11 +111,7 @@ export function Feed({ q }: { q?: string }) {
         const fresh = [...c.slice(0, 12), ...s];
         addPins(fresh);
         if (!s.length) setDone(true);
-        try {
-          localStorage.setItem(cacheKey, JSON.stringify(fresh.slice(0, 120)));
-        } catch {
-          /* quota */
-        }
+        feedCache.put(cacheKey, fresh);
       })
       .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
       .finally(() => g === gen.current && setBusy(false));
@@ -226,10 +218,12 @@ export function Boards({ board }: { board?: string }) {
   const [threads, setThreads] = useState<ChanPost[] | null>(null);
   const [composing, setComposing] = useState(false);
   const [creatingBoard, setCreatingBoard] = useState(false);
-  useEffect(() => void loadBoards().then(setList), []);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => void loadBoards().then(setList, () => setList([])), []);
   const load = useCallback(() => {
     setThreads(null);
-    (board ? catalog(board) : allCatalogs()).then(setThreads);
+    setFailed(false);
+    (board ? catalog(board) : allCatalogs()).then(setThreads, () => setFailed(true));
   }, [board]);
   useEffect(load, [load]);
   const current = list.find((b) => b._id === board);
@@ -260,7 +254,14 @@ export function Boards({ board }: { board?: string }) {
           </button>
         )}
       </div>
-      {threads === null && <Spinner />}
+      {threads === null && !failed && <Spinner />}
+      {failed && (
+        <Empty title="The boards are unreachable right now.">
+          <button className="btn" onClick={load}>
+            Try again
+          </button>
+        </Empty>
+      )}
       {threads?.length === 0 && (
         <Empty title="No threads yet.">
           {board ? (
@@ -301,7 +302,7 @@ export function Boards({ board }: { board?: string }) {
             newThread
             onPosted={(id) => {
               setComposing(false);
-              location.hash = href.thread(board, id);
+              location.href = href.thread(board, id);
             }}
           />
         </Modal>
@@ -345,16 +346,30 @@ function ThreadCard({ t, showBoard }: { t: ChanPost; showBoard: boolean }) {
 export function Thread({ board, id }: { board: string; id: number }) {
   const [op, setOp] = useState<ChanPost | null>(null);
   const [missing, setMissing] = useState(false);
+  const [unreachable, setUnreachable] = useState(false);
+  const loaded = useRef(false);
   const refresh = useCallback(
     () =>
       loadThread(board, id)
-        .then((t) => (setOp(t), t))
-        .catch(() => (setMissing(true), null)),
+        .then((t) => {
+          loaded.current = true;
+          setUnreachable(false);
+          setOp(t);
+          return t;
+        })
+        .catch((err: Error) => {
+          // only a 404 means gone; a blip while refreshing keeps the thread (and your draft) on screen
+          if (/HTTP 404/.test(err.message)) setMissing(true);
+          else if (!loaded.current) setUnreachable(true);
+          return null;
+        }),
     [board, id],
   );
   useEffect(() => {
     setOp(null);
     setMissing(false);
+    setUnreachable(false);
+    loaded.current = false;
     void refresh();
     const iv = setInterval(() => document.visibilityState === 'visible' && void refresh(), 20000);
     return () => clearInterval(iv);
@@ -365,6 +380,14 @@ export function Thread({ board, id }: { board: string; id: number }) {
   const { open, view } = useLightbox(pins);
 
   if (missing) return <Empty title="This thread is gone."><a className="btn" href={href.boards(board)}>Back to /{board}/</a></Empty>;
+  if (unreachable && !op)
+    return (
+      <Empty title="This thread can't be reached right now.">
+        <button className="btn" onClick={() => void refresh()}>
+          Try again
+        </button>
+      </Empty>
+    );
   if (!op) return <Spinner />;
 
   let pinIndex = 0;

@@ -46,23 +46,90 @@ export function useRoute(): Route {
 
 /* ---------- tiny persisted stores ---------- */
 
+/* ---------- feed cache: last results per search, for an instant first paint ---------- */
+
+const FEEDS_KEY = 'oc.feeds';
+const FEEDS_MAX = 8;
+type FeedEntry = { at: number; pins: Pin[] };
+
+function readFeeds(): Record<string, FeedEntry> {
+  try {
+    const v = JSON.parse(localStorage.getItem(FEEDS_KEY) || '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * A few recent searches, in one bounded key. (It used to be a key per search,
+ * which filled the browser's storage until saves silently stopped sticking.)
+ */
+export const feedCache = {
+  get(key: string): Pin[] {
+    const e = readFeeds()[key];
+    return Array.isArray(e?.pins) ? e.pins : [];
+  },
+  put(key: string, pins: Pin[]) {
+    const all = readFeeds();
+    all[key] = { at: Date.now(), pins: pins.slice(0, 60) };
+    const keep = Object.entries(all)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, FEEDS_MAX);
+    try {
+      localStorage.setItem(FEEDS_KEY, JSON.stringify(Object.fromEntries(keep)));
+    } catch {
+      clearFeedCache(); // never let a cache crowd out saves
+    }
+  },
+};
+
+export function clearFeedCache() {
+  try {
+    localStorage.removeItem(FEEDS_KEY);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k?.startsWith('oc.feed:')) localStorage.removeItem(k);
+    }
+  } catch {
+    /* private mode */
+  }
+}
+// one-time cleanup of the old per-search keys
+try {
+  if (Object.keys(localStorage).some((k) => k.startsWith('oc.feed:'))) clearFeedCache();
+} catch {
+  /* private mode */
+}
+
+/* ---------- tiny persisted stores ---------- */
+
 function persisted<T>(key: string, initial: T) {
   let value: T = initial;
   try {
     const raw = localStorage.getItem(key);
-    if (raw) value = JSON.parse(raw) as T;
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    // a stored "null" or a value of the wrong shape falls back to the default
+    if (parsed !== null && Array.isArray(parsed) === Array.isArray(initial) && typeof parsed === typeof initial) value = parsed as T;
   } catch {
-    /* private mode */
+    /* private mode or corrupt */
   }
   const subs = new Set<() => void>();
   return {
     get: () => value,
     set(next: T) {
       value = next;
+      const raw = JSON.stringify(next);
       try {
-        localStorage.setItem(key, JSON.stringify(next));
+        localStorage.setItem(key, raw);
       } catch {
-        /* ignore */
+        // storage full: drop the disposable feed cache and try once more
+        clearFeedCache();
+        try {
+          localStorage.setItem(key, raw);
+        } catch (err) {
+          console.warn(`openchan: could not keep ${key}`, err);
+        }
       }
       subs.forEach((f) => f());
     },

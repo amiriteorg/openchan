@@ -209,6 +209,8 @@ export class IndexStore {
       CREATE INDEX IF NOT EXISTS items_quality ON items(qscore);
       CREATE INDEX IF NOT EXISTS items_source ON items(source, indexed_at);
       CREATE INDEX IF NOT EXISTS items_probe ON items(probe, probeable, prio, rid);
+      -- narrow copy of the status columns: counting 2M rows reads this, not the wide rows
+      CREATE INDEX IF NOT EXISTS items_stats ON items(probe, failed_at, dupe, ai, tier);
       CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
         title, tags, queries, creator, source, description,
         content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
@@ -793,7 +795,12 @@ export class IndexStore {
    * Search-box suggestions for what's been typed: tags in the index that start
    * with it (most pictures first), then earlier searches that start with it.
    */
-  suggest(prefix: string, clean: (t: string) => string | null, limit = 8): { q: string; n: number }[] {
+  /**
+   * Completions for what's being typed: index tags, then searches made often
+   * enough (5+ times) to be common words rather than one person's query.
+   * `allow` vets every candidate as a whole (the 18+ filter).
+   */
+  suggest(prefix: string, clean: (t: string) => string | null, limit = 8, allow: (text: string) => boolean = () => true): { q: string; n: number }[] {
     this.ensureLoaded();
     const p = prefix.toLowerCase().replace(/\s+/g, ' ').trimStart();
     if (p.trim().length < 2) return [];
@@ -802,14 +809,14 @@ export class IndexStore {
     const out = new Map<string, number>();
     for (const r of tags.sort((a, b) => b.n - a.n)) {
       const t = clean(r.tag);
-      if (t && !out.has(t)) out.set(t, r.n);
+      if (t && !out.has(t) && allow(t)) out.set(t, r.n);
       if (out.size >= limit * 2) break;
     }
     const key = normalizeQueryKey(p);
-    const qs = this.st('SELECT query, count FROM queries WHERE qkey >= ? AND qkey < ? AND count > 0 ORDER BY count DESC LIMIT 20').all(key, `${key}\uffff`) as { query: string; count: number }[];
+    const qs = this.st('SELECT query, count FROM queries WHERE qkey >= ? AND qkey < ? AND count >= 5 ORDER BY count DESC LIMIT 20').all(key, `${key}\uffff`) as { query: string; count: number }[];
     for (const r of qs) {
       const q = r.query.toLowerCase().trim();
-      if (q.length <= 40 && !q.startsWith('like:') && !out.has(q) && clean(q.split(' ').slice(0, 3).join(' '))) out.set(q, r.count);
+      if (q.length <= 40 && !q.startsWith('like:') && !out.has(q) && clean(q.split(' ').slice(0, 3).join(' ')) && allow(q)) out.set(q, r.count);
     }
     // "japanesegarden" is "japanese garden" glued: keep the spaced one
     const spaced = new Set([...out.keys()].filter((k) => k.includes(' ')).map((k) => k.replace(/\s+/g, '')));
@@ -949,7 +956,7 @@ export class IndexStore {
     if (!ids.length) return;
     this.ensureLoaded();
     this.transaction(() => {
-      for (const id of ids) this.st('UPDATE items SET prio = prio + 2 WHERE id = ? AND probe < 2').run(id);
+      for (const id of ids) this.st('UPDATE items SET prio = prio + 2 WHERE id = ? AND probe < 2 AND failed_at IS NULL').run(id);
     });
   }
 
@@ -981,6 +988,8 @@ export class IndexStore {
     this.transaction(() => {
       if (!q) {
         this.update(rid, before, { ...before, probeFailedAt: Date.now() });
+        // a failure goes to the back of the queue, not the front (feeds keep bumping prio)
+        this.st('UPDATE items SET prio = 0 WHERE rid = ?').run(rid);
         return;
       }
       const it: IndexedImage = {
@@ -1011,7 +1020,8 @@ export class IndexStore {
       this.update(rid, before, it);
       this.indexHash(rid, q.dhash);
     });
-    this.qualityCache = null;
+    // no stats invalidation here: this runs several times a second, and each
+    // invalidation made the next status poll re-count all 2M rows
   }
 
   private computeQualityStats() {
@@ -1027,7 +1037,8 @@ export class IndexStore {
   qualityStats() {
     this.ensureLoaded();
     const now = Date.now();
-    if (!this.qualityCache || now - this.qualityCache.at > 15_000) this.qualityCache = { at: now, value: this.computeQualityStats() };
+    // status pages poll this; a few minutes stale is fine, a scan per poll is not
+    if (!this.qualityCache || now - this.qualityCache.at > 300_000) this.qualityCache = { at: now, value: this.computeQualityStats() };
     return this.qualityCache.value;
   }
 

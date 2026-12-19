@@ -241,11 +241,12 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         if decoded == "/feed" {
             return redirect(&format!("/feed/{query}"));
         }
-        // The studio API's state-changing calls (crawl, clear, retag…) are admin-only:
-        // the public app only ever reads /api/search and /api/img.
+        // The studio API is admin-only except for the handful of reads the public app
+        // makes. Writes (crawl, clear, retag…) and heavy or private reads (backup,
+        // index status with recent searches, raw index queries) need an admin.
+        let is_read = req.method() == Method::GET || req.method() == Method::HEAD;
         if decoded.starts_with("/api/")
-            && req.method() != Method::GET
-            && req.method() != Method::HEAD
+            && !(is_read && public_api_read(&decoded))
             && !app.auth.is_admin(req.headers())
         {
             let mut r = (StatusCode::FORBIDDEN, r#"{"error":"admin only"}"#).into_response();
@@ -329,6 +330,12 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
 }
 
 /// Turn a decoded URL path into a safe relative path (no `..`, no root escape).
+/** The /api reads anyone may make: what the web app and the public boards use. */
+fn public_api_read(path: &str) -> bool {
+    matches!(path, "/api/search" | "/api/suggest" | "/api/img" | "/api/sources" | "/api/health")
+        || path.starts_with("/api/public/")
+}
+
 fn safe_rel(decoded: &str) -> Option<String> {
     let p = Path::new(decoded.trim_start_matches('/'));
     let mut out = PathBuf::new();
@@ -724,6 +731,16 @@ async fn proxy_to(app: &App, mut req: Request, upstream: &str, studio: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_api_reads() {
+        for p in ["/api/search", "/api/suggest", "/api/img", "/api/sources", "/api/health", "/api/public/boards", "/api/public/board/x/1"] {
+            assert!(public_api_read(p), "{p} should be public");
+        }
+        for p in ["/api/backup.json", "/api/index/status", "/api/index/search", "/api/index/bulk", "/api/cache/stats", "/api/web/status", "/api//search", "/api/search/../index/status", "/api/searchx"] {
+            assert!(!public_api_read(p), "{p} should need an admin");
+        }
+    }
 
     #[test]
     fn rel_paths() {

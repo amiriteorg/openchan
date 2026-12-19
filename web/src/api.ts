@@ -235,7 +235,12 @@ export const refreshBoards = () => {
   boardsCache = null;
 };
 export function boards(): Promise<Board[]> {
-  boardsCache ??= json<{ boards: Board[] }>('/boards.json').then((d) => d.boards ?? []);
+  boardsCache ??= json<{ boards: Board[] }>('/boards.json')
+    .then((d) => d.boards ?? [])
+    .catch((err) => {
+      boardsCache = null; // a failed fetch is retried next time, not remembered
+      throw err;
+    });
   return boardsCache;
 }
 

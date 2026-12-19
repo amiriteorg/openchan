@@ -629,13 +629,29 @@ function LbImage({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSPropert
   );
 }
 
+/**
+ * The viewer follows the picture, not its position: if the list changes while
+ * it's open (a page loads, you unsave it in Library), the same picture stays on
+ * screen, and one that left the list stays viewable where it was.
+ */
 export function useLightbox(pins: Pin[]) {
-  const [index, setIndex] = useState<number | null>(null);
-  const open = useCallback((i: number) => setIndex(i), []);
-  const view =
-    index === null ? null : (
-      <Lightbox pins={pins} index={index} onIndex={setIndex} onClose={() => setIndex(null)} />
+  const [cur, setCur] = useState<{ pin: Pin; i: number } | null>(null);
+  const open = useCallback((i: number) => pins[i] && setCur({ pin: pins[i], i }), [pins]);
+  let view: ReactNode = null;
+  if (cur) {
+    const found = pins.findIndex((p) => p.id === cur.pin.id);
+    const at = Math.min(cur.i, pins.length);
+    const list = found >= 0 ? pins : [...pins.slice(0, at), cur.pin, ...pins.slice(at)];
+    const index = found >= 0 ? found : at;
+    view = (
+      <Lightbox
+        pins={list}
+        index={index}
+        onIndex={(n) => list[n] && setCur({ pin: list[n], i: n })}
+        onClose={() => setCur(null)}
+      />
     );
+  }
   return { open, view };
 }
 
@@ -796,7 +812,7 @@ function Lightbox({
             <Bookmark size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save'}
           </button>
           <CollectMenu pin={pin} />
-          <DownloadButton pin={pin} />
+          <DownloadButton key={pin.id} pin={pin} />
           {!pin.thread && (
             <a className="btn" href={href.feed(`like:${pin.id}`)} onClick={onClose} title="More like this">
               <Sparkles size={15} /> Similar

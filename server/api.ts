@@ -21,10 +21,11 @@ import { keysOf } from '../src/lib/dedupe';
 import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
 import { rerank } from './rerank';
-import { readableTag, relatedTerms } from './suggest';
+import { readableTag, relatedTerms, safeSuggestion } from './suggest';
 
 const webHost = (it: WebImage) => (it.source === 'web' ? (it.sourceName || '').toLowerCase().replace(/^www\./, '') : undefined);
 import { webCrawler } from './webCrawler';
+import { withDeadline } from './util';
 import { PublicStoreError, publicStore } from './publicStore';
 
 type Next = (err?: unknown) => void;
@@ -74,6 +75,8 @@ const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
 function startQualityWorker() {
   if (qualityStarted || process.env.OPENCHAN_QUALITY === '0') return;
   qualityStarted = true;
+  // a stray rejection gets logged instead of taking the whole server (images, search, crawls) down
+  process.on('unhandledRejection', (err) => console.error('[unhandled rejection]', err));
   const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 16, 1), 24);
   const HOST_GAP = 350;
   // big image CDNs take a few requests at once; everyone else gets one at a time
@@ -119,7 +122,15 @@ function startQualityWorker() {
   };
   const lane = async () => {
     for (;;) {
-      const it = take();
+      let it: ReturnType<typeof take>;
+      try {
+        it = take();
+      } catch (err) {
+        // a database hiccup mustn't kill the worker (or the process)
+        console.error('[quality] take failed', err);
+        await new Promise((r) => setTimeout(r, 30_000));
+        continue;
+      }
       if (!it) {
         await new Promise((r) => setTimeout(r, queue.length ? 250 : 20_000));
         continue;
@@ -129,11 +140,15 @@ function startQualityWorker() {
       inFlight.add(it.id);
       qualityState.running = true;
       try {
-        indexStore.applyQuality(it.id, await analyzeQuality(it));
+        indexStore.applyQuality(it.id, await withDeadline(analyzeQuality(it), 60_000, 'probe'));
         qualityState.done++;
         hostFails.delete(host);
       } catch {
-        indexStore.applyQuality(it.id, null);
+        try {
+          indexStore.applyQuality(it.id, null);
+        } catch (err) {
+          console.error('[quality] could not record failure', err);
+        }
         qualityState.failed++;
         const f = (hostFails.get(host) ?? 0) + 1;
         hostFails.set(host, f);
@@ -162,7 +177,10 @@ function startQualityWorker() {
     // one-time repair: near-duplicate links made with a broken bit count (fixed in 2026-12)
     if (!indexStore.getMeta('dupeFix1')) {
       const t0 = Date.now();
-      void indexStore.rebuildDupes().then((n) => indexStore.setMeta('dupeFix1', { at: Date.now(), ms: Date.now() - t0, dupes: n }));
+      void indexStore
+        .rebuildDupes()
+        .then((n) => indexStore.setMeta('dupeFix1', { at: Date.now(), ms: Date.now() - t0, dupes: n }))
+        .catch((err) => console.error('[index] duplicate repair failed', err));
     }
   }, 5_000);
 }
@@ -532,7 +550,8 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.statusCode = status;
   corsHeaders(res);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
+  // routes that are safe to cache say so before sending; everything else is no-store
+  if (!res.hasHeader('Cache-Control')) res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Length', String(Buffer.byteLength(body)));
   res.end(body);
 }
@@ -695,7 +714,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     const q = (url.searchParams.get('q') || '').slice(0, 60);
     try {
       res.setHeader('Cache-Control', 'public, max-age=300');
-      const suggestions = indexStore.suggest(q, readableTag, 8);
+      const suggestions = indexStore.suggest(q, readableTag, 8, safeSuggestion);
       // browsers' search-engine suggestions use the OpenSearch shape: [query, [completions]]
       if (url.searchParams.get('format') === 'opensearch') sendJson(res, 200, [q, suggestions.map((x) => x.q)]);
       else sendJson(res, 200, { q, suggestions });
@@ -737,8 +756,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         minQuality: minQuality || undefined,
         tier,
         sort,
-        limit: Number.isFinite(limit) ? limit : 48,
-        offset: Number.isFinite(offset) ? offset : 0,
+        // deep offsets make SQLite rank every match first: cap both
+        limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 200) : 48,
+        offset: Number.isFinite(offset) ? Math.min(Math.max(offset, 0), 5000) : 0,
       });
       sendJson(res, 200, result);
     } catch (err) {

@@ -2,7 +2,7 @@ import sharp from 'sharp';
 import { seedVariant } from './proxy';
 import { GRID_WIDTH, gridOrigin } from '../src/lib/gridImage';
 import type { ImageQuality, IndexedImage } from '../src/types';
-import { USER_AGENT, safeFetch } from './util';
+import { USER_AGENT, readCapped, safeFetch } from './util';
 import { aiFromBytes, aiVerdict } from '../src/lib/ai';
 
 /**
@@ -23,17 +23,16 @@ async function download(url: string, referer?: string): Promise<Buffer> {
     headers: { 'User-Agent': USER_AGENT, Accept: 'image/avif,image/webp,image/*,*/*;q=0.5', ...(referer ? { Referer: referer } : {}) },
     signal: AbortSignal.timeout(12000),
   });
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-  const len = Number(res.headers.get('content-length') || 0);
-  if (len > MAX_BYTES) throw new Error('too large');
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-    total += chunk.byteLength;
-    if (total > MAX_BYTES) throw new Error('too large');
-    chunks.push(Buffer.from(chunk));
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {}); // free the connection
+    throw new Error(`HTTP ${res.status}`);
   }
-  return Buffer.concat(chunks);
+  const len = Number(res.headers.get('content-length') || 0);
+  if (len > MAX_BYTES) {
+    await res.body.cancel().catch(() => {});
+    throw new Error('too large');
+  }
+  return readCapped(res, MAX_BYTES);
 }
 
 function laplacianVariance(px: Buffer, w: number, h: number): number {

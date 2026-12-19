@@ -4,7 +4,10 @@ import { indexStore } from './indexStore';
 import { ARENA_CHANNELS, getSourceInfos, runSources } from './sources';
 import { ARENA_API, arenaHeaders, arenaImage, channelsIn, type V3Page } from './arena';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
-import { fetchJson } from './util';
+import { fetchJson, withDeadline } from './util';
+
+/** Longest a lane waits on one request before treating it as hung and moving on. */
+const LANE_DEADLINE_MS = 90_000;
 import { bulkVocabulary } from './bulkVocab';
 import { textOf } from './relevance';
 
@@ -75,6 +78,8 @@ interface LaneState {
   added: number;
   errors: number;
   backoffUntil: number;
+  /** set while a request is out: a stuck lane shows how long it's been waiting */
+  inflightSince?: number;
   lastError?: string;
   /** what the lane is reading now, when it isn't a vocabulary term */
   current?: string;
@@ -214,9 +219,13 @@ class BulkCrawler {
       };
       try {
         if (ch.page > 0) {
-          const data = await fetchJson<V3Page>(
-            `${ARENA_API}/channels/${encodeURIComponent(ch.key)}/contents?per=100&page=${ch.page}`,
-            { timeout: 15_000, headers: arenaHeaders() },
+          const data = await withDeadline(
+            fetchJson<V3Page>(`${ARENA_API}/channels/${encodeURIComponent(ch.key)}/contents?per=100&page=${ch.page}`, {
+              timeout: 15_000,
+              headers: arenaHeaders(),
+            }),
+            LANE_DEADLINE_MS,
+            'arena',
           );
           const items: WebImage[] = [];
           for (const b of data.data ?? []) {
@@ -229,9 +238,13 @@ class BulkCrawler {
           const more = data.meta?.has_more_pages && ch.page < ARENA_PAGES;
           indexStore.queueUpdate('arena', ch.key, more ? ch.page + 1 : 0, false);
         } else {
-          const data = await fetchJson<V3Page>(
-            `${ARENA_API}/channels/${encodeURIComponent(ch.key)}/connections?per=100`,
-            { timeout: 15_000, headers: arenaHeaders() },
+          const data = await withDeadline(
+            fetchJson<V3Page>(`${ARENA_API}/channels/${encodeURIComponent(ch.key)}/connections?per=100`, {
+              timeout: 15_000,
+              headers: arenaHeaders(),
+            }),
+            LANE_DEADLINE_MS,
+            'arena',
           );
           follow(channelsIn(data));
           indexStore.queueUpdate('arena', ch.key, 0, true);
@@ -285,11 +298,17 @@ class BulkCrawler {
       lane.requests++;
       let advance = false;
       try {
-        const [out] = await runSources(query, lane.page, {
-          mature: false,
-          sourceIds: [def.id],
-          perPage: def.perPage || undefined,
-        });
+        lane.inflightSince = Date.now();
+        // every adapter has its own timeouts; this is the backstop if one never settles
+        const [out] = await withDeadline(
+          runSources(query, lane.page, {
+            mature: false,
+            sourceIds: [def.id],
+            perPage: def.perPage || undefined,
+          }),
+          LANE_DEADLINE_MS,
+          def.id,
+        );
         if (!out) {
           advance = true;
         } else if (out.error) {
@@ -313,6 +332,8 @@ class BulkCrawler {
         lane.errors++;
         lane.lastError = err instanceof Error ? err.message : 'error';
         lane.backoffUntil = Date.now() + 60_000;
+      } finally {
+        lane.inflightSince = undefined;
       }
       if (advance) {
         lane.qi++;
@@ -331,7 +352,7 @@ class BulkCrawler {
       for (const topic of TOPICS) {
         if (this.stopRequested) break;
         try {
-          const outs = await runSources(topic.id, 1, { mature: false, topic, sourceIds: SOCIAL });
+          const outs = await withDeadline(runSources(topic.id, 1, { mature: false, topic, sourceIds: SOCIAL }), LANE_DEADLINE_MS * 2, 'social');
           for (const o of outs) {
             const lane = this.lanes.get(`social:${o.id}`) ?? {
               id: `social:${o.id}`, label: `${o.label} (topics)`, qi: 0, page: 1, requests: 0, found: 0, added: 0, errors: 0, backoffUntil: 0, done: false,

@@ -1,5 +1,7 @@
+import dns from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
+import { Agent, fetch as undiciFetch } from 'undici';
 export const USER_AGENT =
   'OpenChan/1.0 (open visual research studio; local moodboard app)';
 
@@ -7,18 +9,39 @@ export async function fetchJson<T>(
   url: string,
   opts: { timeout?: number; headers?: Record<string, string> } = {},
 ): Promise<T> {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': USER_AGENT,
-      Accept: 'application/json',
-      ...opts.headers,
-    },
-    signal: AbortSignal.timeout(opts.timeout ?? 7500),
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+  // A plain timer we hold on to (AbortSignal.timeout has been seen never to fire in
+  // long-running processes); it covers the body read too, not just the headers.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(new Error('timeout')), opts.timeout ?? 7500);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json',
+        ...opts.headers,
+      },
+      signal: ctl.signal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {}); // free the connection
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } finally {
+    clearTimeout(timer);
   }
-  return (await res.json()) as T;
+}
+
+/**
+ * Settle within `ms` no matter what: a promise that never settles (a hung socket,
+ * a lost abort) becomes a timeout error, so a loop waiting on it carries on.
+ */
+export function withDeadline<T>(work: Promise<T>, ms: number, label = 'deadline'): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out (${label})`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 const ENTITIES: Record<string, string> = {
@@ -121,25 +144,54 @@ export function keywordsOf(query: string, max = 4): string[] {
 /* ------------------------------------------------------------------ */
 
 
-function v4Private(ip: string): boolean {
-  const [a, b] = ip.split('.').map(Number);
-  return (
-    a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && (b === 168 || b === 0)) ||
-    (a === 198 && (b === 18 || b === 19))
-  );
-}
+/**
+ * Every range that isn't the public internet: loopback, private, link-local
+ * (cloud metadata lives at 169.254.169.254), CGNAT, multicast, documentation,
+ * benchmarking. Node's BlockList also matches IPv4-mapped IPv6 in any spelling
+ * (::ffff:127.0.0.1 and ::ffff:7f00:1 alike), which string matching missed.
+ */
+const BLOCKED = new net.BlockList();
+for (const [addr, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3],
+] as const) BLOCKED.addSubnet(addr, prefix, 'ipv4');
+for (const [addr, prefix] of [
+  ['::', 96], // unspecified, loopback and the deprecated IPv4-compatible block
+  // (IPv4-mapped ::ffff:x is matched against the IPv4 ranges above by BlockList itself)
+  ['64:ff9b::', 96], ['64:ff9b:1::', 48], // NAT64 can reach private IPv4
+  ['100::', 64], ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], // discard, Teredo, docs, 6to4
+  ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+] as const) BLOCKED.addSubnet(addr, prefix, 'ipv6');
 
 export function isPrivateAddress(ip: string): boolean {
-  if (net.isIPv4(ip)) return v4Private(ip);
-  const x = ip.toLowerCase();
-  const mapped = x.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (mapped) return v4Private(mapped[1]);
-  return x === '::' || x === '::1' || /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || x.startsWith('64:ff9b:') || x.startsWith('ff');
+  const family = net.isIP(ip);
+  if (!family) return true; // not an address at all: refuse
+  return BLOCKED.check(ip, family === 4 ? 'ipv4' : 'ipv6');
 }
+
+/**
+ * DNS lookup that refuses private answers. Used at connect time, so a host
+ * can't pass the check with a public address and then connect to a private one
+ * (DNS rebinding): the address checked is the address dialled.
+ */
+function guardedLookup(
+  hostname: string,
+  options: dns.LookupOptions,
+  cb: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void,
+) {
+  dns.lookup(hostname, { ...options, all: true }, (err, addrs) => {
+    if (err) return cb(err, '');
+    const list = addrs as dns.LookupAddress[];
+    if (!list.length || list.some((a) => isPrivateAddress(a.address))) {
+      return cb(Object.assign(new Error(`blocked: private address for ${hostname}`), { code: 'EBLOCKED' }), '');
+    }
+    if (options.all) cb(null, list);
+    else cb(null, list[0].address, list[0].family);
+  });
+}
+
+const guardedAgent = new Agent({ connect: { lookup: guardedLookup as never }, connections: 64 });
 
 /** Throws unless the URL is http(s), has no credentials and every resolved address is public. */
 export async function assertPublicUrl(raw: string): Promise<URL> {
@@ -160,7 +212,11 @@ export async function safeFetch(raw: string, init: RequestInit = {}, maxRedirect
   let current = raw;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     await assertPublicUrl(current);
-    const res = await fetch(current, { ...init, redirect: 'manual' });
+    const res = (await undiciFetch(current, {
+      ...(init as object),
+      redirect: 'manual',
+      dispatcher: guardedAgent,
+    })) as unknown as Response;
     if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
       try {
         await res.body?.cancel();
@@ -173,4 +229,20 @@ export async function safeFetch(raw: string, init: RequestInit = {}, maxRedirect
     return res;
   }
   throw new Error('too many redirects');
+}
+
+/** Read a response body, giving up (and closing it) once it passes `max` bytes. */
+export async function readCapped(res: Response, max: number): Promise<Buffer> {
+  if (!res.body) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    total += chunk.byteLength;
+    if (total > max) {
+      await res.body.cancel().catch(() => {});
+      throw Object.assign(new Error('too large'), { code: 'ETOOLARGE' });
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
 }
