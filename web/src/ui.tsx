@@ -145,7 +145,7 @@ function useSuggestions(q: string, enabled = true): string[] {
       return;
     }
     let live = true;
-    const t = setTimeout(() => suggest(q).then((s) => live && setList(s.filter((x) => x !== q.trim().toLowerCase()).slice(0, 7))), 110);
+    const t = setTimeout(() => suggest(q, matureStore.get()).then((s) => live && setList(s.filter((x) => x !== q.trim().toLowerCase()).slice(0, 7))), 110);
     return () => {
       live = false;
       clearTimeout(t);
@@ -459,7 +459,6 @@ function AccountMenu() {
       </button>
       <div className="menu-sep" />
       <a className="menu-item" href="/boards.html">Classic boards</a>
-      <a className="menu-item" href="/feed/">Studio (moodboards, crawler)</a>
     </div>
   );
 

@@ -220,15 +220,16 @@ export async function searchPage(
 
 /** Search-box suggestions (tags and earlier searches that start with what's typed). */
 const suggestCache = new Map<string, Promise<string[]>>();
-export function suggest(q: string): Promise<string[]> {
+export function suggest(q: string, mature = false): Promise<string[]> {
   const k = q.toLowerCase().replace(/\s+/g, ' ').trimStart();
   if (k.trim().length < 2) return Promise.resolve([]);
-  let p = suggestCache.get(k);
+  const ck = `${mature ? 1 : 0}:${k}`;
+  let p = suggestCache.get(ck);
   if (!p) {
-    p = json<{ suggestions: { q: string }[] }>(`/api/suggest?q=${encodeURIComponent(k)}`)
+    p = json<{ suggestions: { q: string }[] }>(`/api/suggest?q=${encodeURIComponent(k)}${mature ? '&mature=1' : ''}`)
       .then((d) => d.suggestions.map((s) => s.q))
       .catch(() => []);
-    suggestCache.set(k, p);
+    suggestCache.set(ck, p);
     if (suggestCache.size > 300) suggestCache.delete(suggestCache.keys().next().value!);
   }
   return p;

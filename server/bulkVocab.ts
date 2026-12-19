@@ -2,8 +2,9 @@ import { TOPICS } from '../src/lib/categories';
 
 /**
  * Search vocabulary for the bulk crawler: creative topics first (what the feed
- * shows), then a broad visual vocabulary. Safe-for-work only: nothing here is
- * meant to surface adult material, and the crawler runs with mature=false.
+ * shows), then a broad visual vocabulary, then the documentary record. The
+ * crawler itself runs with mature=false (it stores what it finds unattended);
+ * explicit material comes live from the sources when 18+ is on.
  */
 
 const DESIGN = [
@@ -165,6 +166,38 @@ const MAKERS = [
   'leather texture', 'felt', 'wool', 'cork', 'bamboo', 'rattan', 'wicker', 'stone wall', 'cobblestone', 'slate', 'granite', 'travertine',
 ];
 
+/**
+ * The world as it is: protest, war, labour, poverty, disaster, satire,
+ * subcultures. openchan doesn't sweep reality under the rug (README, "What it
+ * shows"); museums and archives hold a great deal of it. Appended last, so the
+ * lanes that finished the earlier lists simply carry on here.
+ */
+const RECORD = [
+  'protest', 'demonstration', 'protest sign', 'riot', 'strike', 'picket line', 'labor union', 'civil rights march', 'suffrage',
+  'anti-war protest', 'occupation', 'barricade', 'police', 'prison', 'refugees', 'refugee camp', 'migration', 'border wall', 'checkpoint',
+  'war photography', 'photojournalism', 'press photo', 'news photo', 'trench', 'bomb damage', 'air raid', 'ruins', 'war memorial',
+  'soldiers', 'wartime poster', 'political cartoon', 'satire', 'caricature', 'election poster', 'campaign poster', 'propaganda leaflet',
+  'pamphlet', 'manifesto', 'banner', 'flag', 'revolution', 'coup', 'parliament', 'courtroom', 'execution', 'famine', 'poverty',
+  'slum', 'tenement', 'homelessness', 'child labor', 'factory workers', 'coal mine', 'steelworks', 'shipyard', 'sweatshop', 'dock workers',
+  'disaster', 'flood', 'earthquake', 'wildfire', 'hurricane damage', 'industrial accident', 'pollution', 'oil spill', 'nuclear test',
+  'hospital', 'operating theatre', 'asylum', 'epidemic', 'plague', 'quarantine', 'funeral', 'cemetery', 'memento mori', 'death mask',
+  'graffiti', 'street art', 'zine', 'punk flyer', 'gig flyer', 'rave flyer', 'club flyer', 'squat', 'subculture', 'tattoo', 'tattoo flash',
+  'skinheads', 'mods and rockers', 'hip hop', 'breakdance', 'skateboarding', 'raves', 'nightclub', 'drag', 'ballroom', 'pride march',
+  'abandoned building', 'urban exploration', 'industrial ruins', 'ghost town', 'favela', 'night market', 'street market', 'bus station',
+  'everyday life', 'working class', 'kitchen table', 'family photo', 'snapshot', 'found photo', 'mugshot', 'id photo', 'passport photo',
+];
+
+/** More of what designers collect, and the ephemera around it. */
+const EPHEMERA = [
+  'swiss style', 'isotype', 'sign painting', 'ghost sign', 'neon sign', 'hand-painted sign', 'shop sign', 'storefront', 'matchbook',
+  'ticket stub', 'postage stamp', 'banknote', 'currency design', 'stamp design', 'sticker', 'band t-shirt', 'menu design', 'wine label',
+  'beer label', 'cigarette pack', 'tin toy', 'vintage packaging', 'cereal box', 'record label', 'cassette', 'vhs cover', 'video game box',
+  'pinball', 'arcade', 'comic book cover', 'pulp magazine', 'paperback cover', 'trading card', 'playing cards', 'board game', 'catalogue',
+  'mail order catalog', 'advertisement', 'billboard', 'transit map', 'bus stop', 'street furniture', 'manhole cover', 'typewriter',
+  'font specimen', 'wood type', 'blackletter', 'brush lettering', 'kinetic typography', 'motion graphics', 'web brutalism', 'pixel art',
+  'demoscene', 'ascii art', 'early web', 'computer graphics', 'glitch art', 'generative art', 'plotter drawing', 'data visualization',
+];
+
 export function bulkVocabulary(): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -183,5 +216,6 @@ export function bulkVocabulary(): string[] {
   for (const e of ERAS) for (const s of ERA_SUBJECTS) push(`${e} ${s}`);
   for (const q of TRADES) push(q);
   for (const q of MAKERS) push(q);
+  for (const q of [...RECORD, ...EPHEMERA]) push(q);
   return out;
 }

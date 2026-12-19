@@ -173,11 +173,38 @@ async function readAlias(key: string): Promise<string | null> {
     return null;
   }
 }
+/**
+ * Alias files are tiny but each costs a disk block and an inode: unique URLs
+ * could pile up millions of them outside the byte budget. Keep a count, oldest
+ * first, and trim past the cap.
+ */
+const MAX_ALIAS_FILES = Number(process.env.OPENCHAN_IMG_ALIAS_MAX) || 400_000;
+const aliasFiles = new Map<string, number>(); // file name → mtime, oldest first
+let trimmingAliases = false;
+async function trimAliases() {
+  if (trimmingAliases || aliasFiles.size <= MAX_ALIAS_FILES) return;
+  trimmingAliases = true;
+  try {
+    const drop = aliasFiles.size - Math.floor(MAX_ALIAS_FILES * 0.9);
+    let n = 0;
+    for (const name of aliasFiles.keys()) {
+      if (n++ >= drop) break;
+      aliasFiles.delete(name);
+      await fs.rm(path.join(DISK_DIR, name), { force: true }).catch(() => {});
+    }
+  } finally {
+    trimmingAliases = false;
+  }
+}
 async function writeAlias(key: string, contentKey: string) {
   setAlias(key, contentKey);
   try {
     await fs.mkdir(DISK_DIR, { recursive: true });
     await fs.writeFile(aliasFile(key), contentKey);
+    const name = path.basename(aliasFile(key));
+    aliasFiles.delete(name);
+    aliasFiles.set(name, Date.now());
+    if (aliasFiles.size > MAX_ALIAS_FILES) void trimAliases();
   } catch {
     /* best effort */
   }
@@ -325,6 +352,7 @@ async function scanDisk(): Promise<void> {
     const names = await fs.readdir(DISK_DIR);
     const aliasCutoff = Date.now() - 30 * 86400_000;
     const found: { base: string; size: number; mtime: number }[] = [];
+    const aliasFound: { name: string; mtime: number }[] = [];
     for (let i = 0; i < names.length; i += 500) {
       await Promise.all(
         names.slice(i, i + 500).map(async (n) => {
@@ -334,6 +362,7 @@ async function scanDisk(): Promise<void> {
           if (!st) return;
           if (isBin) found.push({ base: n.slice(0, -4), size: st.size, mtime: st.mtimeMs });
           else if (st.mtimeMs < aliasCutoff) await fs.rm(path.join(DISK_DIR, n), { force: true }).catch(() => {});
+          else aliasFound.push({ name: n, mtime: st.mtimeMs });
         }),
       );
     }
@@ -344,6 +373,14 @@ async function scanDisk(): Promise<void> {
     stats.diskBytes = 0;
     for (const f of found) noteDisk(f.base, f.size);
     for (const [base, bytes] of written) noteDisk(base, bytes);
+    const recent = [...aliasFiles];
+    aliasFiles.clear();
+    for (const a of aliasFound.sort((x, y) => x.mtime - y.mtime)) aliasFiles.set(a.name, a.mtime);
+    for (const [name, t] of recent) {
+      aliasFiles.delete(name);
+      aliasFiles.set(name, t);
+    }
+    void trimAliases();
   } catch {
     // no cache directory yet
   }
@@ -540,7 +577,7 @@ function variantKey(base: string, transform: ImageTransform | undefined): string
 
 async function relay(
   raw: string,
-  opts: { referer?: string; cacheKey: string; transform?: ImageTransform },
+  opts: { referer?: string; cacheKey: string; transform?: ImageTransform; cell?: string; known?: () => boolean },
 ): Promise<ProxyResult> {
   const key = opts.cacheKey;
   const mem = getCached(aliases.get(key) ?? key);
@@ -570,6 +607,9 @@ async function relay(
       stats.diskHits++;
       return { ok: true, body: disk.body, type: disk.type, etag: disk.etag, cache: 'disk' };
     }
+    // nothing cached: fetching from outside is where the rules apply
+    if (opts.known && !opts.known()) return { ok: false, status: 403, message: 'Not an image openchan has found' };
+    if (!takeFetchBudget(opts.cell)) return { ok: false, status: 429, message: 'Too many new images at once; try again in a minute' };
     const rawRes = await fetchRaw(raw, { referer: opts.referer });
     if (!rawRes.ok) return rawRes;
     // 3. same bytes already stored for another URL? reuse that variant
@@ -603,16 +643,42 @@ async function relay(
   }
 }
 
+/*
+ * Who may make the server fetch something new. A cached picture is always
+ * served; a fetch from outside is not free (bandwidth, a resize, a year of
+ * edge caching under openchan.app), so:
+ * - any-host mode only fetches pictures openchan itself found (in the index,
+ *   or in a recent search result): it is not an open proxy for any URL;
+ * - each network gets a budget of fresh fetches per minute.
+ */
+let anyHostKnown: (url: string) => boolean = () => true;
+export function setAnyHostPolicy(known: (url: string) => boolean) {
+  anyHostKnown = known;
+}
+const FETCH_BUDGET = Number(process.env.OPENCHAN_IMG_FETCHES_PER_MIN) || 600;
+const budgets = new Map<string, { n: number; at: number }>();
+export function takeFetchBudget(cell: string | undefined, now = Date.now()): boolean {
+  if (!cell) return true; // our own warm-up and probes
+  let b = budgets.get(cell);
+  if (!b || now - b.at > 60_000) {
+    b = { n: 0, at: now };
+    budgets.set(cell, b);
+    if (budgets.size > 50_000) budgets.delete(budgets.keys().next().value as string);
+  }
+  return ++b.n <= FETCH_BUDGET;
+}
+
 /** Relay an image from an allowlisted search-source host. */
 export async function fetchProxiedImage(
   rawIn: string,
   transform?: ImageTransform,
+  cell?: string,
 ): Promise<ProxyResult> {
   const raw = stripTracking(rawIn);
   if (!isAllowedImageUrl(raw)) {
     return { ok: false, status: 403, message: 'Image host not allowed' };
   }
-  return relay(raw, { cacheKey: variantKey(raw, transform), transform });
+  return relay(raw, { cacheKey: variantKey(raw, transform), transform, cell });
 }
 
 /** Relay an image from any http(s) host (web-crawler images; optional Referer). */
@@ -620,6 +686,7 @@ export async function fetchAnyImage(
   rawIn: string,
   referer?: string,
   transform?: ImageTransform,
+  cell?: string,
 ): Promise<ProxyResult> {
   const raw = stripTracking(rawIn);
   if (!isAnyImageUrl(raw)) {
@@ -631,6 +698,8 @@ export async function fetchAnyImage(
     referer: ref,
     cacheKey: variantKey(base, transform),
     transform,
+    cell,
+    known: () => anyHostKnown(raw),
   });
 }
 

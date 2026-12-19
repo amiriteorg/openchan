@@ -71,6 +71,13 @@ export function itemAi(it: WebImage): AiVerdict {
   return v.verdict;
 }
 
+/**
+ * What the feed leaves out. This is about noise, never about viewpoint:
+ * openchan does not hide political, violent, cruel or unpopular material
+ * (see "What it shows" in the README). Explicit and graphic images are
+ * behind the 18+ switch, decided at the source adapters, not dropped here.
+ * Don't add filters by subject or opinion to this function.
+ */
 export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hideAi?: boolean; keepOrder?: boolean }) {
   const dropped: Record<DropReason, number> = { spam: 0, 'text-shot': 0, small: 0, 'low-quality': 0, 'off-topic': 0, repeat: 0, ai: 0, 'cross-post': 0, 'same-post': 0, series: 0 };
   const series = new Set<string>();

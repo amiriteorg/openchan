@@ -54,3 +54,27 @@ describe('seeding the image cache from the quality probe', () => {
     expect(await proxy.seedVariant('https://evil.example/x.jpg', false, await picture(), 'image/jpeg', GRID_WIDTH)).toBe(false);
   });
 });
+
+describe('who can make the server fetch an image', () => {
+  it('any-host mode fetches only pictures openchan found', async () => {
+    proxy.setAnyHostPolicy((u) => u.includes('known.example'));
+    const r = await proxy.fetchAnyImage('https://stranger.example/x.jpg', undefined, undefined, 'cell-a');
+    expect(r).toMatchObject({ ok: false, status: 403 });
+    proxy.setAnyHostPolicy(() => true);
+  });
+  it('each network gets a budget of fresh fetches a minute; our own warm-up has none', () => {
+    const t = 1_000_000;
+    let ok = 0;
+    for (let i = 0; i < 700; i++) if (proxy.takeFetchBudget('cell-b', t)) ok++;
+    expect(ok).toBe(600);
+    expect(proxy.takeFetchBudget('cell-b', t + 61_000)).toBe(true);
+    expect(proxy.takeFetchBudget(undefined, t)).toBe(true);
+  });
+  it('only known source hosts in the plain mode, and never private addresses', () => {
+    expect(proxy.isAllowedImageUrl('https://upload.wikimedia.org/a.jpg')).toBe(true);
+    expect(proxy.isAllowedImageUrl('https://iiif.archive.org/image/iiif/3/x%2Fy.jpg/full/!720,2880/0/default.jpg')).toBe(true);
+    expect(proxy.isAllowedImageUrl('https://evil.example/a.jpg')).toBe(false);
+    expect(proxy.isAllowedImageUrl('http://127.0.0.1:7000/a.jpg')).toBe(false);
+    expect(proxy.isAnyImageUrl('file:///etc/passwd')).toBe(false);
+  });
+});

@@ -28,3 +28,15 @@ describe('worthIndexing', () => {
   it('keeps images with unknown size', () => expect(worthIndexing({ ...base, width: undefined, height: undefined })).toBe(true));
   it('drops spam', () => expect(worthIndexing({ ...base, title: 'Book a call for a free quote on your small business website' })).toBe(false));
 });
+
+describe('crawl vocabulary', () => {
+  it('carries on past the old end with the documentary record and ephemera', async () => {
+    const { bulkVocabulary } = await import('../server/bulkVocab');
+    const v = bulkVocabulary();
+    expect(v.length).toBeGreaterThan(1586 + 150);
+    expect(v.indexOf('protest')).toBeGreaterThan(1500);
+    expect(v).toContain('war photography');
+    expect(v).toContain('ghost sign');
+    expect(new Set(v.map((x) => x.toLowerCase())).size).toBe(v.length);
+  });
+});

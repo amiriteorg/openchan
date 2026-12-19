@@ -12,7 +12,7 @@ import type {
 } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { getSourceInfos } from './sources';
-import { keysOf } from '../src/lib/dedupe';
+import { imageKey, keysOf } from '../src/lib/dedupe';
 import { categorizeItem, TOPICS } from '../src/lib/categories';
 import { itemAi } from './relevance';
 
@@ -1109,6 +1109,17 @@ export class IndexStore {
       this.db?.exec('PRAGMA wal_checkpoint(PASSIVE)');
     } catch {
       // ignore
+    }
+  }
+
+  /** Is this picture (by any of its URLs) in the index? */
+  knowsImage(url: string): boolean {
+    const k = imageKey(url);
+    if (!k) return false;
+    try {
+      return !!this.st('SELECT 1 FROM keys WHERE k = ?').get(k);
+    } catch {
+      return false;
     }
   }
 

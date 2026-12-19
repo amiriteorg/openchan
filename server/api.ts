@@ -13,7 +13,8 @@ import type {
 import { crawler } from './crawler';
 import { bulkCrawler } from './bulk';
 import { indexStore } from './indexStore';
-import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, prefetchImages } from './proxy';
+import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, prefetchImages, setAnyHostPolicy } from './proxy';
+import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
@@ -296,7 +297,28 @@ export function indexForQuery(query: string, page: number, mature: boolean, hide
  * the grid: every tile at the size phones and retina screens ask for, and the
  * viewer image for the first few (the ones people open).
  */
+/**
+ * Pictures handed out in recent search results: the any-host image mode only
+ * fetches those, or ones in the index (see setAnyHostPolicy in proxy.ts).
+ */
+const recentImageKeys = new Set<string>();
+function rememberResultImages(results: WebImage[]) {
+  for (const it of results)
+    for (const u of [it.thumbUrl, it.fullUrl, it.originalUrl]) {
+      const k = imageKey(u);
+      if (!k) continue;
+      recentImageKeys.delete(k);
+      recentImageKeys.add(k);
+    }
+  while (recentImageKeys.size > 200_000) recentImageKeys.delete(recentImageKeys.values().next().value as string);
+}
+setAnyHostPolicy((url) => {
+  const k = imageKey(url);
+  return !!k && (recentImageKeys.has(k) || indexStore.knowsImage(url));
+});
+
 function warmResultImages(results: WebImage[]) {
+  rememberResultImages(results);
   const jobs: { url: string; any: boolean; width: number }[] = [];
   results.slice(0, 30).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
   results.slice(0, 4).forEach((it) => jobs.push({ ...fullOrigin(it), width: FULL_WIDTH }));
@@ -721,7 +743,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     const q = (url.searchParams.get('q') || '').slice(0, 60);
     try {
       res.setHeader('Cache-Control', 'public, max-age=300');
-      const suggestions = indexStore.suggest(q, readableTag, 8, safeSuggestion);
+      // other people's adult searches are only offered to those who switched 18+ on
+      const mature = url.searchParams.get('mature') === '1';
+      const suggestions = indexStore.suggest(q, readableTag, 8, mature ? () => true : safeSuggestion);
       // browsers' search-engine suggestions use the OpenSearch shape: [query, [completions]]
       if (url.searchParams.get('format') === 'opensearch') sendJson(res, 200, [q, suggestions.map((x) => x.q)]);
       else sendJson(res, 200, { q, suggestions });
@@ -933,9 +957,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
           ? 'webp'
           : undefined;
     const transform = width || quality || format ? { width, quality, format } : undefined;
+    const cell = clientCell(req);
     const result = any
-      ? await fetchAnyImage(target, ref, transform)
-      : await fetchProxiedImage(target, transform);
+      ? await fetchAnyImage(target, ref, transform, cell)
+      : await fetchProxiedImage(target, transform, cell);
     if (!result.ok) {
       res.statusCode = result.status;
       corsHeaders(res);
@@ -963,6 +988,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     res.setHeader('Content-Length', String(result.body.byteLength));
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    // an SVG opened on its own is a document: no scripts, no forms, no same-origin powers
+    if (result.type === 'image/svg+xml') res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:");
     res.end(result.body);
     return true;
   }

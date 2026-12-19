@@ -96,8 +96,8 @@ export function refine(query: string, tag: string): string {
 }
 
 /**
- * Suggestions are shown to everyone, as they type, before any 18+ choice applies:
- * nothing with an adult word in it (hard or soft), whatever the toggle says.
+ * With 18+ off, suggestions carry no adult word (hard or soft): they appear
+ * unasked, as you type. With 18+ on, nothing is held back (the API skips this).
  */
 const EXTRA_ADULT = /\b(nsfw|nude|nudes|nudity|nudis\w*|naked|porn\w*|hentai|xxx|sex\w*|erotic\w*|lewd|fetish\w*|onlyfans|boobs?|tits?|nipples?|genitals?|ecchi|r18|18\+)\b/i;
 export function safeSuggestion(text: string): boolean {
