@@ -140,3 +140,40 @@ export function itemBlocked(it: { id: string; thumbUrl?: string; fullUrl?: strin
     hostBlocked(hostOfUrl(it.pageUrl))
   );
 }
+
+/* ---------- API keys pasted in the admin panel ---------- */
+
+/*
+ * Kept apart from admin.json, in data/source-keys.json (owner-only), and loaded
+ * into the environment at startup. A key already set in the server's own
+ * environment (sources.env) wins. Keys never leave the server again: the panel
+ * only ever learns whether one is set.
+ */
+const keysFile = () => path.join(process.env.OPENCHAN_DATA_DIR || path.join(process.cwd(), 'data'), 'source-keys.json');
+let savedKeys: Record<string, string> = {};
+const fromEnvFile = new Set<string>();
+(function loadKeys() {
+  try {
+    savedKeys = JSON.parse(fs.readFileSync(keysFile(), 'utf8')) as Record<string, string>;
+  } catch {
+    savedKeys = {};
+  }
+  for (const [name, value] of Object.entries(savedKeys)) {
+    if (process.env[name]) fromEnvFile.add(name);
+    else process.env[name] = value;
+  }
+})();
+
+export const KEY_NAME = /^[A-Z][A-Z0-9_]{2,40}$/;
+export function setSourceKey(name: string, value: string): void {
+  if (!KEY_NAME.test(name)) throw new Error('bad key name');
+  const v = value.trim();
+  if (v) savedKeys[name] = v;
+  else delete savedKeys[name];
+  const f = keysFile();
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(`${f}.tmp`, JSON.stringify(savedKeys), { mode: 0o600 });
+  fs.renameSync(`${f}.tmp`, f);
+  if (v) process.env[name] = v;
+  else if (!fromEnvFile.has(name)) delete process.env[name];
+}

@@ -4,6 +4,7 @@ import type { IndexedImage, WebSourceId } from '../src/types';
 import {
   adminSettings,
   hostOfUrl,
+  setSourceKey,
   TAKEDOWN_REASONS,
   updateSettings,
   type InstanceKind,
@@ -153,6 +154,19 @@ export async function handleAdminApi(
       if (b.enabled === false) x.disabledSources.push(id);
     });
     sendJson(res, 200, { ok: true, disabledSources: adminSettings().disabledSources });
+    return true;
+  }
+
+  if (path === '/api/admin/source-key') {
+    const b = await post();
+    if (!b) return true;
+    const src = getSourceInfos().find((x) => x.id === b.id);
+    if (!src?.requiresKey) return sendJson(res, 404, { error: 'That source takes no key' }), true;
+    const key = typeof b.key === 'string' ? b.key.trim() : '';
+    if (key.length > 300 || /\s/.test(key)) return sendJson(res, 400, { error: 'That doesn’t look like an API key' }), true;
+    setSourceKey(src.requiresKey, key);
+    bulkCrawler.ensureLanes();
+    sendJson(res, 200, { ok: true, configured: !!key });
     return true;
   }
 

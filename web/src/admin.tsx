@@ -231,6 +231,48 @@ function OverviewTab({ d, reload }: { d: Overview; reload: () => Promise<unknown
   );
 }
 
+/** Where to get each source's free key (opens in a new tab). */
+const KEY_PAGES: Record<string, string> = {
+  pexels: 'https://www.pexels.com/api/new/',
+  unsplash: 'https://unsplash.com/oauth/applications/new',
+  pixabay: 'https://pixabay.com/api/docs/',
+  giphy: 'https://developers.giphy.com/dashboard/',
+  tmdb: 'https://www.themoviedb.org/settings/api',
+};
+
+function KeyForm({ s, reload }: { s: SourceRow; reload: () => Promise<unknown> }) {
+  const [key, setKey] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <form
+      className="row key-form"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!key.trim()) return;
+        try {
+          await adminCall('/api/admin/source-key', { id: s.id, key });
+          setKey('');
+          setErr(null);
+          await reload();
+        } catch (x) {
+          setErr((x as Error).message);
+        }
+      }}
+    >
+      <input className="field small grow" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={`Paste ${s.requiresKey}`} aria-label={`${s.label} API key`} />
+      <button className="btn small primary" disabled={!key.trim()}>
+        Save
+      </button>
+      {KEY_PAGES[s.id] && (
+        <a className="small u" href={KEY_PAGES[s.id]} target="_blank" rel="noreferrer">
+          Get a free key
+        </a>
+      )}
+      {err && <span className="err small">{err}</span>}
+    </form>
+  );
+}
+
 function SourcesTab({ d, reload }: { d: Overview; reload: () => Promise<unknown> }) {
   const [testQ, setTestQ] = useState('poster');
   const [tests, setTests] = useState<Record<string, { ms: number; count: number; error: string | null; sample: { thumbUrl: string; title: string }[] }>>({});
@@ -251,11 +293,12 @@ function SourcesTab({ d, reload }: { d: Overview; reload: () => Promise<unknown>
                 <strong>{s.label}</strong>
                 <span className="dim small">
                   {needsKey
-                    ? `needs ${s.requiresKey} on the server`
+                    ? 'Off until it has an API key'
                     : h
-                      ? `${h.error ? `failed: ${h.error}` : `${h.count} results in ${(h.ms / 1000).toFixed(1)} s`} · ${ago(h.at)}`
+                      ? `${h.error === 'still loading' ? `answered late (${(h.ms / 1000).toFixed(1)} s)` : h.error ? `failed: ${h.error}` : `${h.count} results in ${(h.ms / 1000).toFixed(1)} s`} · ${ago(h.at)}`
                       : 'no searches yet'}
                 </span>
+                {needsKey && <KeyForm s={s} reload={reload} />}
                 {t && (
                   <div className="li-test">
                     <span className="small">{t.error ? `Error: ${t.error}` : `${t.count} results in ${(t.ms / 1000).toFixed(1)} s`}</span>
@@ -271,13 +314,18 @@ function SourcesTab({ d, reload }: { d: Overview; reload: () => Promise<unknown>
                 {!s.disabled && !needsKey && (
                   <Act run={async () => setTests({ ...tests, [s.id]: await adminCall('/api/admin/source-test', { id: s.id, q: testQ }) })}>Test</Act>
                 )}
-                <button
+                {s.requiresKey && s.keyConfigured && (
+                  <button className="btn small ghost" title="Remove the saved key" onClick={() => confirm(`Remove the ${s.label} key?`) && void adminCall('/api/admin/source-key', { id: s.id, key: '' }).then(reload)}>
+                    Key ✓
+                  </button>
+                )}
+                {!needsKey && <button
                   className={`switch${!s.disabled ? ' on' : ''}`}
                   role="switch"
                   aria-checked={!s.disabled}
                   aria-label={`${s.label} on`}
                   onClick={() => void adminCall('/api/admin/source', { id: s.id, enabled: s.disabled }).then(reload)}
-                />
+                />}
               </div>
             </li>
           );

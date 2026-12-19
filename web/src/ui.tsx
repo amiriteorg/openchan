@@ -478,7 +478,6 @@ function AccountMenu() {
       <a className="menu-item" href={href.log()}>
         Moderation log
       </a>
-      <a className="menu-item" href="/boards.html">Classic boards</a>
     </div>
   );
 
@@ -575,6 +574,33 @@ export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : 1);
 
 /* ---------- pin tile ---------- */
 
+/*
+ * Pictures start loading about two screens before they scroll in. Safari's own
+ * lazy loading waits until a tile is nearly visible, so a quick flick on a phone
+ * outran it and showed rows of colour blocks. One shared observer for every tile.
+ */
+const nearCallbacks = new Map<Element, () => void>();
+let nearObserver: IntersectionObserver | null = null;
+function whenNear(el: Element, cb: () => void): () => void {
+  nearObserver ??= new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        nearCallbacks.get(e.target)?.();
+        nearCallbacks.delete(e.target);
+        nearObserver!.unobserve(e.target);
+      }
+    },
+    { rootMargin: '150% 0px 250% 0px' },
+  );
+  nearCallbacks.set(el, cb);
+  nearObserver.observe(el);
+  return () => {
+    nearCallbacks.delete(el);
+    nearObserver?.unobserve(el);
+  };
+}
+
 export function Tile({
   pin,
   index,
@@ -592,6 +618,9 @@ export function Tile({
 }) {
   const saved = useIsSaved(pin);
   const veiled = useVeiled(pin);
+  const figRef = useRef<HTMLElement>(null);
+  const [near, setNear] = useState(index < 10);
+  useEffect(() => (near || !figRef.current ? undefined : whenNear(figRef.current, () => setNear(true))), [near]);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   // one quiet retry: a slow source often answers the second time (the proxy kept working on it)
@@ -604,6 +633,7 @@ export function Tile({
   const retry = attempt ? `${pin.thumb.includes('?') ? '&' : '?'}retry=${attempt}` : '';
   return (
     <figure
+      ref={figRef}
       className="tile"
       data-pin={pin.id}
       style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
@@ -629,11 +659,11 @@ export function Tile({
         }}
       >
         <img
-          src={pin.thumb + retry}
-          srcSet={retry ? undefined : pin.srcset}
+          src={near ? pin.thumb + retry : undefined}
+          srcSet={near && !retry ? pin.srcset : undefined}
           sizes={GRID_SIZES}
           alt=""
-          loading={index < 8 ? 'eager' : 'lazy'}
+          loading="eager"
           fetchPriority={index < 4 ? 'high' : 'auto'}
           decoding="async"
           className={`${loaded ? 'in' : ''}${veiled ? ' veiled' : ''}`}

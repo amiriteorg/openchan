@@ -894,3 +894,6 @@ html.on-canvas .main { padding: 0; max-width: none; }
 }
 .report-form form { display: grid; gap: 8px; }
 .report-form .fine { text-align: left; margin: 0; }
+.key-form { margin-top: 6px; gap: 8px; flex-wrap: wrap; }
+.key-form .field { max-width: 280px; }
+.u { text-decoration: underline; text-underline-offset: 2px; }

@@ -36,3 +36,24 @@ describe('takedowns', () => {
     expect(itemBlocked(item())).toBe(false);
   });
 });
+
+describe('API keys pasted in the admin panel', () => {
+  it('are stored owner-only, set for this process, and removable', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-keys-'));
+    const before = process.env.OPENCHAN_DATA_DIR;
+    process.env.OPENCHAN_DATA_DIR = dir;
+    const { setSourceKey } = await import('../server/adminSettings');
+    setSourceKey('TESTSRC_API_KEY', ' abc123 ');
+    expect(process.env.TESTSRC_API_KEY).toBe('abc123');
+    const file = path.join(dir, 'source-keys.json');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ TESTSRC_API_KEY: 'abc123' });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    setSourceKey('TESTSRC_API_KEY', '');
+    expect(process.env.TESTSRC_API_KEY).toBeUndefined();
+    expect(() => setSourceKey('lower-case', 'x')).toThrow();
+    process.env.OPENCHAN_DATA_DIR = before;
+  });
+});

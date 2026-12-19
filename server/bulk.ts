@@ -140,18 +140,7 @@ class BulkCrawler {
     this.startSize = indexStore.size;
     this.lanes.clear();
     indexStore.setMeta('bulk:wanted', { running: true, target: this.target });
-    const enabled = new Set(getSourceInfos().filter((s) => s.enabled).map((s) => s.id));
-    const labels = new Map(getSourceInfos().map((s) => [s.id, s.label]));
-    for (const def of LANES) {
-      if (!enabled.has(def.id)) continue;
-      const cur = indexStore.getMeta<Cursor>(`bulk:${def.id}`) ?? { qi: 0, page: 1 };
-      const lane: LaneState = {
-        id: def.id, label: labels.get(def.id) ?? def.id, qi: cur.qi, page: cur.page,
-        requests: 0, found: 0, added: 0, errors: 0, backoffUntil: 0, done: cur.qi >= this.vocab.length,
-      };
-      this.lanes.set(def.id, lane);
-      void this.runLane(def, lane);
-    }
+    this.ensureLanes();
     void this.runSocial();
     void this.runArena();
     // lanes that had already finished get new terms from the index
@@ -205,6 +194,23 @@ class BulkCrawler {
         lane.done = false;
         void this.runLane(def, lane);
       }
+    }
+  }
+
+  /** A lane for every enabled keyword source (a source that just got its API key joins a running crawl). */
+  ensureLanes() {
+    if (!this.running) return;
+    const enabled = new Set(getSourceInfos().filter((s) => s.enabled).map((s) => s.id));
+    const labels = new Map(getSourceInfos().map((s) => [s.id, s.label]));
+    for (const def of LANES) {
+      if (!enabled.has(def.id) || this.lanes.has(def.id)) continue;
+      const cur = indexStore.getMeta<Cursor>(`bulk:${def.id}`) ?? { qi: 0, page: 1 };
+      const lane: LaneState = {
+        id: def.id, label: labels.get(def.id) ?? def.id, qi: cur.qi, page: cur.page,
+        requests: 0, found: 0, added: 0, errors: 0, backoffUntil: 0, done: cur.qi >= this.vocab.length,
+      };
+      this.lanes.set(def.id, lane);
+      void this.runLane(def, lane);
     }
   }
 

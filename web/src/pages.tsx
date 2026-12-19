@@ -544,9 +544,6 @@ export function Thread({ board, id }: { board: string; id: number }) {
           />
         </div>
       )}
-      <p className="fine">
-        <a href={`/${board}/thread/${id}.html`}>Classic view</a>
-      </p>
       {view}
     </div>
   );
