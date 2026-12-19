@@ -62,7 +62,7 @@ describe('never hang, never buffer forever', () => {
 
 describe('search suggestions are safe for everyone', () => {
   it('drops adult words, hard or soft', () => {
-    for (const t of ['nsfw', 'nude', 'nude girl', 'porn', 'pornography', 'hentai', 'naked', 'xxx', 'erotic art', 'sexy', 'lingerie', 'r18']) {
+    for (const t of ['nsfw', 'nude', 'nude girl', 'porn', 'pornography', 'hentai', 'naked', 'xxx', 'erotic art', 'sexy', 'lingerie', 'r18', 'nudist', 'nudism']) {
       expect(safeSuggestion(t), t).toBe(false);
     }
   });
