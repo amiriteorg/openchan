@@ -8,6 +8,8 @@
 #   $OPT/mongodb         MongoDB 7.0 server binaries
 #   $OPT/root            dpkg-extracted debs: redis, graphicsmagick, imagemagick, ffmpeg, fonts
 #   $HOME/.cargo         Rust toolchain (rustup, stable)
+# `ls -d … | head -1` below picks the one versioned dir dpkg extracted (fixed names):
+# shellcheck disable=SC2012
 set -euo pipefail
 
 OPT="${OPT:-/work/opt}"

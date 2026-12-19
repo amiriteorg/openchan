@@ -13,8 +13,8 @@ browser ──► Cloudflare Worker `openchan-edge`  (custom domains, HTTPS, edg
               │  /auth/…      → accounts (SQLite: passkeys via webauthn-rs, Argon2id passwords, sessions)
               │  /            → web app (web/dist, served from disk)      ← the product: Feed · Boards · Saved
               │  /_/…         → web app assets (hashed, immutable)
-              │  /api/…       → search + image proxy (Node, :4174)       ← open-web sources + chan images
-              │  /feed/…      → legacy studio (moodboard editors, crawler) on :4174
+              │  /api/…       → openchan-api: search + image proxy (Node, :4174, server/main.ts)
+              │  /feed/…      → legacy studio, only if it runs on :4174 instead (OPENCHAN_STUDIO=1)
               │  everything else → jschan: static html/json/files from disk, dynamic via :7000
               │  uploads: SHA-256 + dHash blocklist → 403 before jschan · pseudonymous IPv6 · no access log
               ▼
@@ -43,7 +43,7 @@ through jschan's `/forms/` endpoint), and Saved (on-device). jschan's own pages 
   `/api/index/search?minQuality=60&sort=quality&tier=excellent`, status at `/api/index/quality`.
 - **SSRF guard:** every server-side fetch of a user- or source-supplied URL (`safeFetch`) resolves DNS,
   refuses private/loopback/link-local/metadata ranges and re-checks each redirect hop.
-- **Admin-only studio API:** non-GET `/api/*` (crawl, clear, retag) needs a signed-in account listed in
+- **Admin-only API writes:** non-GET `/api/*` (crawl, clear, retag) needs a signed-in account listed in
   `GATE_ADMIN_USERS` (comma-separated, in `gate.env`).
 
 - **Deduplication** (`src/lib/dedupe.ts`, tested by `npm run test:dedupe`): one canonical key per
@@ -65,7 +65,7 @@ only). Ownership is stored in `accounts.sqlite` (`boards` table).
 No email, phone or IP; posting is never linked to an account — it only syncs Saved. Sign up with a
 passkey (WebAuthn, user verification required) and/or a username + password (Argon2id m=19 MiB t=2 p=1).
 Sessions: 256-bit token in an `HttpOnly; Secure; SameSite=Lax` cookie (`oc_session`, 30 days), stored
-as SHA-256 only, stripped before anything is proxied to jschan or the studio. State-changing calls must
+as SHA-256 only, stripped before anything is proxied to jschan or the API. State-changing calls must
 be JSON with an `Origin` of https://openchan.app; limits: 40 auth calls / 10 min per network cell,
 10 sign-in attempts / 15 min per username. `ochan.app` 301s to `openchan.app` so passkeys have one
 relying party. Data: `/work/openchan-data/accounts.sqlite` (include it in backups).
@@ -78,7 +78,7 @@ relying party. Data: `/work/openchan-data/accounts.sqlite` (include it in backup
 | `/work/jschan` | jschan checkout (unmodified upstream + `configs/secrets.js`, `ecosystem.openchan.config.js`, `openchan-config.js`) |
 | `/work/openchan-next` | this repo's `gate/` (built at `gate/target/release/openchan-gate`) and `deploy/jschan/` scripts |
 | `/work/openchan-data` | `secrets.env`, `gate.env`, `blocklist.txt`, `admin-credentials.txt` (all 600), `mongo/`, `redis/`, `logs/`, `backups/` |
-| `/work/openchan` | the Node search/image API + legacy studio (vite preview on :4174, `OPENCHAN_BASE=/feed/`) |
+| `/work/openchan` | full repo checkout running the Node search/image API: `node --experimental-strip-types server/main.ts` (process name `openchan-api`, 127.0.0.1:4174, data in `data/`: `index.db`, `public.json`, `image-cache/`). `API_DIR` in start.sh |
 | `/work/openchan-next/web/dist` | the web app build (`WEB_ROOT` in `gate.env`) |
 
 ## Operations
@@ -88,18 +88,22 @@ relying party. Data: `/work/openchan-data/accounts.sqlite` (include it in backup
 /work/openchan-next/deploy/jschan/start.sh
 
 # health
-curl -s https://openchan.app/.gate/health      # backend_up, blocklist_entries, files_scanned/blocked
+curl -s https://openchan.app/.gate/health      # 503 + "degraded": ["jschan"|"api"] if a part is down
+curl -s http://127.0.0.1:4174/api/health       # the API alone (on the box)
 curl -s https://openchan.app/.gate/whoami      # your own pseudonym (never a real IP)
 
 # logs
-tail -f /work/openchan-data/logs/{gate,jschan}.log
+tail -f /work/openchan-data/logs/{gate,jschan,api}.log
 
 # block a file: append a line, picked up within 30 s (no restart)
 echo 'sha256:<64 hex>  # reason/ticket' >> /work/openchan-data/blocklist.txt
 echo 'dhash:<16 hex>   # near-duplicate match, distance ≤ 4' >> /work/openchan-data/blocklist.txt
 # blocked attempts → /work/openchan-data/logs/quarantine.jsonl (hashes + target only, never the file)
 
-# backups (also nightly 03:30 via pm2): mongodump + files + blocklist, 14-day rotation
+# backups (also nightly 03:30 via pm2): mongodump + files + blocklist + accounts + API data
+# (the multi-GB search index only with BACKUP_INDEX=1),
+# age-encrypted, 14-day rotation. Needs AGE_RECIPIENT (env or /work/openchan-data/backup.env);
+# optional RSYNC_TARGET=user@host:/path/ copies each snapshot off the box.
 /work/openchan-next/deploy/jschan/backup.sh
 ```
 
@@ -111,15 +115,22 @@ block bypass forced for anonymizers only, anonymous board creation disabled for 
 
 ## Updating
 
-- **Web app:** `npx vite build --config web/vite.config.ts`, copy `web/dist` to `/work/openchan-next/web/dist`. No restart.
+- **Web app:** `npm ci && npm run build:app` (→ `web/dist`), copy `web/dist` to `/work/openchan-next/web/dist`. No restart.
+- **API (server/):** in `/work/openchan`: `git pull --ff-only && npm ci`, then
+  `pkill -x openchan-api; /work/openchan-next/deploy/jschan/start.sh` (SIGTERM drains in-flight requests ≤ 10 s).
+  Needs Node ≥ 22.15 (type stripping + `module.registerHooks`). Switching from the old vite-preview studio:
+  `pkill -f '[v]ite.js preview --host 127.0.0.1 --port 4174'` first, or the API can't bind :4174.
 - **jschan look:** edit `deploy/jschan/overlay/…`, then `deploy/jschan/apply-overlay.sh` on the box (bump `?v=oc3` in `overlay/views/includes/head.pug` when the theme changes).
 
 - **Gate:** copy `gate/` to `/work/openchan-next/gate`, `cargo build --release` (source `/work/opt/env.sh`),
   then `pkill -x openchan-gate && /work/openchan-next/deploy/jschan/start.sh`. Downtime ≈ 1 s.
+  The gate refuses to start without `GATE_IDENT_SECRET` (unless `GATE_DEV=1`) and listens on 127.0.0.1:4180 by
+  default (`GATE_LISTEN`). Check without printing it: `grep -c '^GATE_IDENT_SECRET=.\{16,\}' /work/openchan-data/gate.env` → `1`.
 - **jschan:** follow upstream's update notes in `/work/jschan` (`git pull`, `npm ci`, `npx gulp migrate && npx gulp`),
   then `pkill -f '[p]m2-runtime' && start.sh`.
-- **Worker:** `cd deploy/cloudflare-worker && CLOUDFLARE_ACCOUNT_ID=<your account id> npx wrangler deploy` (copy `wrangler.example.toml` to `wrangler.toml` and fill in your tunnel ID first`.
-  Secret `CELL_SALT` keys the IP hashes; rotating it resets every ban and rate limit.
+- **Worker:** `cd deploy/cloudflare-worker && CLOUDFLARE_ACCOUNT_ID=<your account id> npx wrangler deploy` (copy `wrangler.example.toml` to `wrangler.toml` and fill in your tunnel ID first).
+  Secret `CELL_SALT` keys the IP hashes (`npx wrangler secret put CELL_SALT`); without it the Worker answers
+  500 "misconfigured". `npx wrangler secret list` shows whether it is set. Rotating it resets every ban and rate limit.
 
 ## Fresh install (any Debian 13 box, no root needed)
 
@@ -127,7 +138,10 @@ block bypass forced for anonymizers only, anonymous board creation disabled for 
 deploy/jschan/install-userland.sh       # toolchain → /work/opt
 git clone --depth 1 https://gitgud.io/fatchan/jschan.git /work/jschan
 (cd gate && cargo build --release)      # or copy the repo to /work/openchan-next first
+npm ci && npm run build:app             # API deps + web app → web/dist (WEB_ROOT); API_DIR = this checkout
 deploy/jschan/setup.sh                  # secrets, npm ci, gulp reset (WIPES DB, refuses to re-run), OpenChan config
+# Anubis: unpack a release tarball from github.com/TecharoHQ/anubis/releases into /work/opt/anubis/
+#   (start.sh runs /work/opt/anubis/anubis-*/bin/anubis if present)
 deploy/jschan/start.sh
 ```
 

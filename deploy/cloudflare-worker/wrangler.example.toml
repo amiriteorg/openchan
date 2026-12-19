@@ -12,8 +12,11 @@ routes = [
 
 # Cloudflare Tunnel running on the origin, reached through Workers VPC.
 # The Worker calls env.ORIGIN.fetch("http://127.0.0.1:4173/...") and the tunnel
-# forwards to the OpenChan Vite preview server / API inside the sandbox.
+# forwards to Anubis → openchan-gate on the origin.
 [[vpc_networks]]
 binding = "ORIGIN"
 tunnel_id = "<your-tunnel-id>"
 remote = true
+
+# Required secret (the Worker answers 500 "misconfigured" without it):
+#   npx wrangler secret put CELL_SALT

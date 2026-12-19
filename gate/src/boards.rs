@@ -18,9 +18,42 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const RESERVED: &[&str] = &[
-    "api", "auth", "feed", "account", "file", "css", "js", "forms", "captcha", "randombanner", "socket", "overboard",
-    "boards", "news", "rules", "faq", "login", "register", "create", "logout", "mypermissions", "csrf", "globalmanage",
-    "static", "banner", "flag", "asset", "gate", "index", "catalog", "thread", "manage", "admin", "mod", "openchan", "www",
+    "api",
+    "auth",
+    "feed",
+    "account",
+    "file",
+    "css",
+    "js",
+    "forms",
+    "captcha",
+    "randombanner",
+    "socket",
+    "overboard",
+    "boards",
+    "news",
+    "rules",
+    "faq",
+    "login",
+    "register",
+    "create",
+    "logout",
+    "mypermissions",
+    "csrf",
+    "globalmanage",
+    "static",
+    "banner",
+    "flag",
+    "asset",
+    "gate",
+    "index",
+    "catalog",
+    "thread",
+    "manage",
+    "admin",
+    "mod",
+    "openchan",
+    "www",
 ];
 
 pub struct JschanAdmin {
@@ -41,7 +74,13 @@ pub struct NewBoard {
 fn enc(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", utf8_percent_encode(k, NON_ALPHANUMERIC), utf8_percent_encode(v, NON_ALPHANUMERIC)))
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                utf8_percent_encode(k, NON_ALPHANUMERIC),
+                utf8_percent_encode(v, NON_ALPHANUMERIC)
+            )
+        })
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -98,7 +137,9 @@ impl JschanAdmin {
 
     async fn login(&self, client: &Client<HttpConnector, Body>) -> Result<String, String> {
         let form = enc(&[("username", &self.user), ("password", &self.password)]);
-        let (_, headers, _) = self.call(client, Method::POST, "/forms/login", Some(form), None, "/login.html").await?;
+        let (_, headers, _) = self
+            .call(client, Method::POST, "/forms/login", Some(form), None, "/login.html")
+            .await?;
         let sid = headers
             .get_all(header::SET_COOKIE)
             .iter()
@@ -112,15 +153,25 @@ impl JschanAdmin {
     }
 
     async fn csrf(&self, client: &Client<HttpConnector, Body>, sid: &str) -> Option<String> {
-        let (_, _, v) = self.call(client, Method::GET, "/csrf.json", None, Some(sid), "/create.html").await.ok()?;
+        let (_, _, v) = self
+            .call(client, Method::GET, "/csrf.json", None, Some(sid), "/create.html")
+            .await
+            .ok()?;
         v.get("token").and_then(|t| t.as_str()).map(str::to_string)
     }
 
     /// Returns Ok(uri) or Err((status, message)).
-    pub async fn create(&self, client: &Client<HttpConnector, Body>, nb: &NewBoard) -> Result<String, (StatusCode, String)> {
+    pub async fn create(
+        &self,
+        client: &Client<HttpConnector, Body>,
+        nb: &NewBoard,
+    ) -> Result<String, (StatusCode, String)> {
         let uri = nb.uri.trim().to_ascii_lowercase();
         if uri.is_empty() || uri.len() > 16 || !uri.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-            return Err((StatusCode::BAD_REQUEST, "Board address: 1–16 letters or numbers.".into()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Board address: 1–16 letters or numbers.".into(),
+            ));
         }
         if RESERVED.contains(&uri.as_str()) {
             return Err((StatusCode::BAD_REQUEST, "That address is reserved.".into()));
@@ -141,12 +192,27 @@ impl JschanAdmin {
                 *self.session.lock().unwrap() = None;
                 continue;
             };
-            let form = enc(&[("_csrf", &token), ("uri", &uri), ("name", &name), ("description", &description)]);
+            let form = enc(&[
+                ("_csrf", &token),
+                ("uri", &uri),
+                ("name", &name),
+                ("description", &description),
+            ]);
             let (status, headers, v) = self
-                .call(client, Method::POST, "/forms/create", Some(form), Some(&sid), "/create.html")
+                .call(
+                    client,
+                    Method::POST,
+                    "/forms/create",
+                    Some(form),
+                    Some(&sid),
+                    "/create.html",
+                )
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-            let location = headers.get(header::LOCATION).and_then(|l| l.to_str().ok()).unwrap_or("");
+            let location = headers
+                .get(header::LOCATION)
+                .and_then(|l| l.to_str().ok())
+                .unwrap_or("");
             if status.is_success() || (status.is_redirection() && !location.contains("login")) {
                 return Ok(uri);
             }
@@ -172,8 +238,10 @@ impl JschanAdmin {
 pub fn json_response(status: StatusCode, v: Value) -> axum::response::Response {
     let mut r = axum::response::Response::new(Body::from(v.to_string()));
     *r.status_mut() = status;
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 

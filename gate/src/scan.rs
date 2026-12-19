@@ -202,7 +202,9 @@ impl Scanner {
     /// The permit moves into the blocking task, so a dropped request can't
     /// free its slot while the scan still runs.
     pub async fn scan(self: &Arc<Self>, target: String, parts: Vec<Part>) -> Outcome {
-        let Ok(permit) = self.permits.clone().acquire_owned().await else { return Outcome::Blocked };
+        let Ok(permit) = self.permits.clone().acquire_owned().await else {
+            return Outcome::Blocked;
+        };
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -243,7 +245,9 @@ fn limits() -> image::Limits {
 }
 
 fn reader(data: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
-    let mut r = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+    let mut r = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
     r.format()?;
     r.limits(limits());
     Some(r)
@@ -329,11 +333,19 @@ pub async fn multipart_parts(body: Bytes, boundary: String) -> Result<Vec<Part>,
                 .headers()
                 .get_all(axum::http::header::CONTENT_DISPOSITION)
                 .iter()
-                .any(|v| String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase().contains("filename"))
-            || field.headers().get_all(axum::http::header::CONTENT_TYPE).iter().any(|v| {
-                let t = String::from_utf8_lossy(v.as_bytes()).trim().to_ascii_lowercase();
-                !(t.is_empty() || t.starts_with("text/plain"))
-            });
+                .any(|v| {
+                    String::from_utf8_lossy(v.as_bytes())
+                        .to_ascii_lowercase()
+                        .contains("filename")
+                })
+            || field
+                .headers()
+                .get_all(axum::http::header::CONTENT_TYPE)
+                .iter()
+                .any(|v| {
+                    let t = String::from_utf8_lossy(v.as_bytes()).trim().to_ascii_lowercase();
+                    !(t.is_empty() || t.starts_with("text/plain"))
+                });
         let data = field.bytes().await.map_err(BadBody::Parse)?;
         if !data.is_empty() {
             out.push(Part { file, data });
@@ -365,10 +377,12 @@ mod tests {
             *p = image::Rgb([(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8]);
         }
         let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         let big = image::imageops::resize(&img, 128, 96, image::imageops::FilterType::Triangle);
         let mut png2 = Vec::new();
-        big.write_to(&mut std::io::Cursor::new(&mut png2), image::ImageFormat::Png).unwrap();
+        big.write_to(&mut std::io::Cursor::new(&mut png2), image::ImageFormat::Png)
+            .unwrap();
         let a = dhash(&png).unwrap().unwrap();
         let b = dhash(&png2).unwrap().unwrap();
         assert!((a ^ b).count_ones() <= 4, "{a:x} vs {b:x}");
@@ -417,10 +431,16 @@ mod tests {
         assert_eq!(dhash(&bomb_png(64, 64)), Ok(None));
         // and a huge-image file part refuses the whole post
         let s = Scanner::new(None, 4, None);
-        let parts = vec![Part { file: true, data: Bytes::from(bomb_png(30_000, 30_000)) }];
+        let parts = vec![Part {
+            file: true,
+            data: Bytes::from(bomb_png(30_000, 30_000)),
+        }];
         assert_eq!(s.scan_parts("/forms/board/b/post", &parts), Outcome::TooLarge);
         // the same bytes in a text field only get an exact-hash check
-        let parts = vec![Part { file: false, data: Bytes::from(bomb_png(30_000, 30_000)) }];
+        let parts = vec![Part {
+            file: false,
+            data: Bytes::from(bomb_png(30_000, 30_000)),
+        }];
         assert_eq!(s.scan_parts("/forms/board/b/post", &parts), Outcome::Clean);
     }
 
@@ -438,7 +458,10 @@ mod tests {
     }
 
     fn parse(b: Bytes) -> Result<Vec<Part>, BadBody> {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(multipart_parts(b, B.to_string()))
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(multipart_parts(b, B.to_string()))
     }
 
     #[test]
@@ -461,10 +484,22 @@ mod tests {
         let png = b"\x89PNG fake";
         let b = body(&[
             ("Content-Disposition: form-data; name=\"message\"", b"hi"),
-            ("Content-Disposition: form-data; name=\"file\"; filename*=UTF-8''x.png", png),
-            ("Content-Disposition: form-data; name=\"file\"\r\nContent-Type: application/octet-stream", b"raw"),
-            ("Content-Disposition: form-data; name=\"file\"\r\nContent-Type: image/png", b"typed"),
-            ("Content-Disposition: form-data; name=\"file\"; FILENAME=\"a.jpg\"", b"upper"),
+            (
+                "Content-Disposition: form-data; name=\"file\"; filename*=UTF-8''x.png",
+                png,
+            ),
+            (
+                "Content-Disposition: form-data; name=\"file\"\r\nContent-Type: application/octet-stream",
+                b"raw",
+            ),
+            (
+                "Content-Disposition: form-data; name=\"file\"\r\nContent-Type: image/png",
+                b"typed",
+            ),
+            (
+                "Content-Disposition: form-data; name=\"file\"; FILENAME=\"a.jpg\"",
+                b"upper",
+            ),
         ]);
         let parts = parse(b).unwrap();
         let files: Vec<bool> = parts.iter().map(|p| p.file).collect();
@@ -484,7 +519,10 @@ mod tests {
         // garbage, no delimiters at all
         assert!(parse(Bytes::from_static(b"not multipart at all")).is_err());
         // truncated: no closing delimiter
-        let full = body(&[("Content-Disposition: form-data; name=\"file\"; filename=\"a.png\"", b"data")]);
+        let full = body(&[(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.png\"",
+            b"data",
+        )]);
         assert!(parse(full.slice(..full.len() - 8)).is_err());
         // broken part headers
         let b = format!("--{B}\r\nContent-Disposition form-data\r\n\r\nx\r\n--{B}--\r\n");

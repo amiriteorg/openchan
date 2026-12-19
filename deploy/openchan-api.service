@@ -1,0 +1,26 @@
+[Unit]
+Description=openchan-api (Node search + image API: /api/* behind openchan-gate)
+After=network.target
+
+[Service]
+Type=simple
+User=openchan
+WorkingDirectory=/opt/openchan/app
+Environment=NODE_ENV=production OPENCHAN_API_PORT=4174 JSCHAN_URL=http://127.0.0.1:4180
+# optional image-source API keys (ARENA_TOKEN, OPENVERSE_CLIENT_ID, …)
+EnvironmentFile=-/opt/openchan/data/sources.env
+# process renames itself `openchan-api`; SIGTERM drains in-flight requests (≤ 10 s)
+ExecStart=/usr/bin/node --experimental-strip-types server/main.ts
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# index.db, public.json and image-cache/ live in ./data
+ReadWritePaths=/opt/openchan/app/data
+# listens on 127.0.0.1:4174 only (OPENCHAN_API_HOST/PORT); no access log
+
+[Install]
+WantedBy=multi-user.target

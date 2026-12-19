@@ -43,7 +43,22 @@ const PENDING_TTL: Duration = Duration::from_secs(300);
 const LOGIN_PER_CELL: usize = 10;
 const LOGIN_PER_USER: usize = 100;
 const LOGIN_WINDOW: Duration = Duration::from_secs(900);
-const RESERVED: &[&str] = &["admin", "administrator", "root", "mod", "mods", "moderator", "openchan", "ochan", "anonymous", "anon", "system", "staff", "support", "jschan"];
+const RESERVED: &[&str] = &[
+    "admin",
+    "administrator",
+    "root",
+    "mod",
+    "mods",
+    "moderator",
+    "openchan",
+    "ochan",
+    "anonymous",
+    "anon",
+    "system",
+    "staff",
+    "support",
+    "jschan",
+];
 
 struct PendingReg {
     at: Instant,
@@ -75,7 +90,10 @@ pub struct Auth {
 }
 
 fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn random_hex(n: usize) -> String {
@@ -89,22 +107,33 @@ fn sha_hex(s: &str) -> String {
 }
 
 fn argon() -> Argon2<'static> {
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19 * 1024, 2, 1, None).expect("argon2 params"))
+    Argon2::new(
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(19 * 1024, 2, 1, None).expect("argon2 params"),
+    )
 }
 
 fn hash_password(pw: &str) -> String {
     let salt = SaltString::generate(&mut PwRng);
-    argon().hash_password(pw.as_bytes(), &salt).expect("argon2 hash").to_string()
+    argon()
+        .hash_password(pw.as_bytes(), &salt)
+        .expect("argon2 hash")
+        .to_string()
 }
 
 fn verify_password(pw: &str, phc: &str) -> bool {
-    PasswordHash::new(phc).map(|h| argon().verify_password(pw.as_bytes(), &h).is_ok()).unwrap_or(false)
+    PasswordHash::new(phc)
+        .map(|h| argon().verify_password(pw.as_bytes(), &h).is_ok())
+        .unwrap_or(false)
 }
 
 fn json_res(status: StatusCode, v: Value) -> Response {
     let mut r = (status, v.to_string()).into_response();
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 fn ok(v: Value) -> Response {
@@ -126,17 +155,26 @@ fn clear_cookie() -> HeaderValue {
 }
 
 pub fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|c| {
-        c.split(';').find_map(|kv| {
-            let (k, v) = kv.trim().split_once('=')?;
-            (k == name).then(|| v.to_string())
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| {
+            c.split(';').find_map(|kv| {
+                let (k, v) = kv.trim().split_once('=')?;
+                (k == name).then(|| v.to_string())
+            })
         })
-    })
 }
 
 fn valid_username(u: &str) -> Result<String, &'static str> {
     let u = u.trim().to_ascii_lowercase();
-    if u.len() < 3 || u.len() > 24 || !u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+    if u.len() < 3
+        || u.len() > 24
+        || !u
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
         return Err("Usernames are 3–24 characters: a–z, 0–9 and _.");
     }
     if RESERVED.contains(&u.as_str()) {
@@ -169,7 +207,9 @@ impl Auth {
             .collect();
         let bootstrap = std::env::var("GATE_ADMIN_BOOTSTRAP").is_ok_and(|v| v == "1");
         if bootstrap {
-            tracing::warn!("GATE_ADMIN_BOOTSTRAP is set: admin names can be registered; unset it once the admin account exists");
+            tracing::warn!(
+                "GATE_ADMIN_BOOTSTRAP is set: admin names can be registered; unset it once the admin account exists"
+            );
         }
         let me = Arc::new(Self::build(Connection::open(db_path)?, hosts, admins, bootstrap)?);
         let sweeper = me.clone();
@@ -183,7 +223,12 @@ impl Auth {
         Ok(me)
     }
 
-    fn build(conn: Connection, hosts: &[&str], admins: Vec<String>, admin_bootstrap: bool) -> anyhow_like::Result<Self> {
+    fn build(
+        conn: Connection,
+        hosts: &[&str],
+        admins: Vec<String>,
+        admin_bootstrap: bool,
+    ) -> anyhow_like::Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS users(
@@ -228,10 +273,23 @@ impl Auth {
     }
 
     fn sweep(&self) {
-        let _ = self.db.lock().unwrap().execute("DELETE FROM sessions WHERE expires < ?1", params![now()]);
-        self.pending_reg.lock().unwrap().retain(|_, p| p.at.elapsed() < PENDING_TTL);
-        self.pending_auth.lock().unwrap().retain(|_, p| p.at.elapsed() < PENDING_TTL);
-        self.limits.lock().unwrap().retain(|_, v| v.last().is_some_and(|t| t.elapsed() < Duration::from_secs(3600)));
+        let _ = self
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM sessions WHERE expires < ?1", params![now()]);
+        self.pending_reg
+            .lock()
+            .unwrap()
+            .retain(|_, p| p.at.elapsed() < PENDING_TTL);
+        self.pending_auth
+            .lock()
+            .unwrap()
+            .retain(|_, p| p.at.elapsed() < PENDING_TTL);
+        self.limits
+            .lock()
+            .unwrap()
+            .retain(|_, v| v.last().is_some_and(|t| t.elapsed() < Duration::from_secs(3600)));
     }
 
     /// Sliding-window limiter. Returns false when the key is over budget.
@@ -329,7 +387,11 @@ impl Auth {
         self.db
             .lock()
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM boards WHERE user_id = ?1", params![user_id], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM boards WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
             .unwrap_or(0)
     }
 
@@ -342,7 +404,8 @@ impl Auth {
 
     /// Signed-in account listed in GATE_ADMIN_USERS.
     pub fn is_admin(&self, headers: &HeaderMap) -> bool {
-        self.session_user(headers).is_some_and(|(_, name)| self.admins.iter().any(|a| a == &name))
+        self.session_user(headers)
+            .is_some_and(|(_, name)| self.admins.iter().any(|a| a == &name))
     }
 
     fn new_session(&self, user_id: &str) -> String {
@@ -392,14 +455,20 @@ impl Auth {
     fn me_json(&self, user_id: &str) -> Value {
         let db = self.db.lock().unwrap();
         let user = db
-            .query_row("SELECT username, created, pw_hash IS NOT NULL FROM users WHERE id = ?1", params![user_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))
-            })
+            .query_row(
+                "SELECT username, created, pw_hash IS NOT NULL FROM users WHERE id = ?1",
+                params![user_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+            )
             .optional()
             .ok()
             .flatten();
-        let Some((username, created, has_pw)) = user else { return json!({ "user": null }) };
-        let mut st = db.prepare("SELECT id, name, created, last_used FROM passkeys WHERE user_id = ?1 ORDER BY created").unwrap();
+        let Some((username, created, has_pw)) = user else {
+            return json!({ "user": null });
+        };
+        let mut st = db
+            .prepare("SELECT id, name, created, last_used FROM passkeys WHERE user_id = ?1 ORDER BY created")
+            .unwrap();
         let keys: Vec<Value> = st
             .query_map(params![user_id], |r| {
                 Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "created": r.get::<_, i64>(2)?, "lastUsed": r.get::<_, Option<i64>>(3)? }))
@@ -467,7 +536,11 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             return fail(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a few minutes.");
         }
     }
-    let limit = if path == "/auth/saved" || path == "/auth/collections" { 1_200_000 } else { 64 * 1024 };
+    let limit = if path == "/auth/saved" || path == "/auth/collections" {
+        1_200_000
+    } else {
+        64 * 1024
+    };
     let body = match axum::body::to_bytes(req.into_body(), limit).await {
         Ok(b) => b,
         Err(_) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "Request too large."),
@@ -478,7 +551,9 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         ("GET", "/auth/me") => ok(me.map(|(id, _)| auth.me_json(&id)).unwrap_or(json!({ "user": null }))),
 
         ("POST", "/auth/register") => {
-            let Ok(c) = serde_json::from_slice::<Creds>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Ok(c) = serde_json::from_slice::<Creds>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             let username = match valid_username(&c.username) {
                 Ok(u) => u,
                 Err(e) => return fail(StatusCode::BAD_REQUEST, e),
@@ -500,16 +575,25 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         }
 
         ("POST", "/auth/login") => {
-            let Ok(c) = serde_json::from_slice::<Creds>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Ok(c) = serde_json::from_slice::<Creds>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             let username = c.username.trim().to_ascii_lowercase();
             if !auth.login_allowed(&username, cell) {
-                return fail(StatusCode::TOO_MANY_REQUESTS, "Too many attempts for this account. Wait 15 minutes.");
+                return fail(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many attempts for this account. Wait 15 minutes.",
+                );
             }
             let row: Option<(String, Option<String>)> = auth
                 .db
                 .lock()
                 .unwrap()
-                .query_row("SELECT id, pw_hash FROM users WHERE username = ?1", params![username], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(
+                    "SELECT id, pw_hash FROM users WHERE username = ?1",
+                    params![username],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()
                 .ok()
                 .flatten();
@@ -518,7 +602,9 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                 _ => (None, auth.dummy_hash.clone()),
             };
             let pw = c.password.clone();
-            let good = tokio::task::spawn_blocking(move || verify_password(&pw, &phc)).await.unwrap();
+            let good = tokio::task::spawn_blocking(move || verify_password(&pw, &phc))
+                .await
+                .unwrap();
             match (good, id) {
                 (true, Some(id)) => {
                     auth.login_ok(&username, cell);
@@ -531,14 +617,22 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
 
         ("POST", "/auth/logout") => {
             if let Some(token) = read_cookie(&headers, COOKIE) {
-                let _ = auth.db.lock().unwrap().execute("DELETE FROM sessions WHERE token_hash = ?1", params![sha_hex(&token)]);
+                let _ = auth
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM sessions WHERE token_hash = ?1", params![sha_hex(&token)]);
             }
             with_cookie(ok(json!({ "user": null })), clear_cookie())
         }
 
         ("POST", "/auth/password") => {
-            let Some((id, username)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
-            let Ok(c) = serde_json::from_slice::<PwChange>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Some((id, username)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
+            let Ok(c) = serde_json::from_slice::<PwChange>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             if let Err(e) = valid_password(&c.new, &username) {
                 return fail(StatusCode::BAD_REQUEST, e);
             }
@@ -551,7 +645,10 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                 .flatten();
             if let Some(phc) = current {
                 let cur = c.current.clone();
-                if !tokio::task::spawn_blocking(move || verify_password(&cur, &phc)).await.unwrap() {
+                if !tokio::task::spawn_blocking(move || verify_password(&cur, &phc))
+                    .await
+                    .unwrap()
+                {
                     return fail(StatusCode::UNAUTHORIZED, "Current password is wrong.");
                 }
             }
@@ -561,18 +658,28 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             let _ = db.execute("UPDATE users SET pw_hash = ?1 WHERE id = ?2", params![hash, id]);
             // sign out every other session
             if let Some(token) = read_cookie(&headers, COOKIE) {
-                let _ = db.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2", params![id, sha_hex(&token)]);
+                let _ = db.execute(
+                    "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+                    params![id, sha_hex(&token)],
+                );
             }
             drop(db);
             ok(auth.me_json(&id))
         }
 
         ("POST", "/auth/passkey/register/start") => {
-            let u = serde_json::from_slice::<UsernameOnly>(&body).unwrap_or(UsernameOnly { username: String::new() });
+            let u = serde_json::from_slice::<UsernameOnly>(&body).unwrap_or(UsernameOnly {
+                username: String::new(),
+            });
             let (user_id, username, existing, exclude) = match &me {
                 Some((id, name)) => {
                     let ex: Vec<CredentialID> = auth.passkeys_of(id).iter().map(|(_, p)| p.cred_id().clone()).collect();
-                    (Uuid::parse_str(id).unwrap_or_else(|_| Uuid::new_v4()), name.clone(), true, Some(ex))
+                    (
+                        Uuid::parse_str(id).unwrap_or_else(|_| Uuid::new_v4()),
+                        name.clone(),
+                        true,
+                        Some(ex),
+                    )
                 }
                 None => {
                     let name = match valid_username(&u.username) {
@@ -585,13 +692,22 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                     (Uuid::new_v4(), name, false, None)
                 }
             };
-            let Some(rp) = auth.rp(host) else { return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.") };
+            let Some(rp) = auth.rp(host) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.");
+            };
             match rp.start_passkey_registration(user_id, &username, &username, exclude) {
                 Ok((options, state)) => {
                     let sid = random_hex(16);
                     auth.pending_reg.lock().unwrap().insert(
                         sid.clone(),
-                        PendingReg { at: Instant::now(), host: host.to_string(), user_id, username, existing, state },
+                        PendingReg {
+                            at: Instant::now(),
+                            host: host.to_string(),
+                            user_id,
+                            username,
+                            existing,
+                            state,
+                        },
                     );
                     ok(json!({ "state": sid, "options": options }))
                 }
@@ -600,7 +716,9 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         }
 
         ("POST", "/auth/passkey/register/finish") => {
-            let Ok(f) = serde_json::from_slice::<RegFinish>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Ok(f) = serde_json::from_slice::<RegFinish>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             let Some(p) = auth.pending_reg.lock().unwrap().remove(&f.state) else {
                 return fail(StatusCode::BAD_REQUEST, "That passkey request expired. Try again.");
             };
@@ -610,7 +728,9 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             if p.existing && me.as_ref().map(|(id, _)| id.as_str()) != Some(p.user_id.to_string().as_str()) {
                 return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
             }
-            let Some(rp) = auth.rp(host) else { return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.") };
+            let Some(rp) = auth.rp(host) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.");
+            };
             let passkey = match rp.finish_passkey_registration(&f.credential, &p.state) {
                 Ok(k) => k,
                 Err(_) => return fail(StatusCode::BAD_REQUEST, "The passkey could not be verified."),
@@ -619,8 +739,15 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             if !p.existing && (!auth.name_open(&p.username) || auth.create_user(&uid, &p.username, None).is_err()) {
                 return fail(StatusCode::CONFLICT, "That username is taken.");
             }
-            let cred = serde_json::to_value(passkey.cred_id()).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-            let name = if f.name.trim().is_empty() { "Passkey".to_string() } else { f.name.trim().chars().take(40).collect() };
+            let cred = serde_json::to_value(passkey.cred_id())
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let name = if f.name.trim().is_empty() {
+                "Passkey".to_string()
+            } else {
+                f.name.trim().chars().take(40).collect()
+            };
             let saved = auth.db.lock().unwrap().execute(
                 "INSERT INTO passkeys(user_id, cred_id, data, name, created) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![uid, cred, serde_json::to_string(&passkey).unwrap(), name, now()],
@@ -637,7 +764,9 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         }
 
         ("POST", "/auth/passkey/login/start") => {
-            let Ok(u) = serde_json::from_slice::<UsernameOnly>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Ok(u) = serde_json::from_slice::<UsernameOnly>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             // no per-username budget: nothing here can be guessed, and one
             // would let anyone lock the owner out (the per-cell limit applies)
             let username = u.username.trim().to_ascii_lowercase();
@@ -645,21 +774,39 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                 .db
                 .lock()
                 .unwrap()
-                .query_row("SELECT id FROM users WHERE username = ?1", params![username], |r| r.get(0))
+                .query_row("SELECT id FROM users WHERE username = ?1", params![username], |r| {
+                    r.get(0)
+                })
                 .optional()
                 .ok()
                 .flatten();
-            let keys: Vec<Passkey> = uid.as_deref().map(|id| auth.passkeys_of(id)).unwrap_or_default().into_iter().map(|(_, p)| p).collect();
+            let keys: Vec<Passkey> = uid
+                .as_deref()
+                .map(|id| auth.passkeys_of(id))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
             if keys.is_empty() {
-                return fail(StatusCode::BAD_REQUEST, "No passkey for that username. Try your password.");
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "No passkey for that username. Try your password.",
+                );
             }
-            let Some(rp) = auth.rp(host) else { return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.") };
+            let Some(rp) = auth.rp(host) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.");
+            };
             match rp.start_passkey_authentication(&keys) {
                 Ok((options, state)) => {
                     let sid = random_hex(16);
                     auth.pending_auth.lock().unwrap().insert(
                         sid.clone(),
-                        PendingAuth { at: Instant::now(), host: host.to_string(), user_id: uid.unwrap(), state },
+                        PendingAuth {
+                            at: Instant::now(),
+                            host: host.to_string(),
+                            user_id: uid.unwrap(),
+                            state,
+                        },
                     );
                     ok(json!({ "state": sid, "options": options }))
                 }
@@ -668,14 +815,18 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         }
 
         ("POST", "/auth/passkey/login/finish") => {
-            let Ok(f) = serde_json::from_slice::<AuthFinish>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Ok(f) = serde_json::from_slice::<AuthFinish>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             let Some(p) = auth.pending_auth.lock().unwrap().remove(&f.state) else {
                 return fail(StatusCode::BAD_REQUEST, "That sign-in request expired. Try again.");
             };
             if p.at.elapsed() > PENDING_TTL || p.host != host {
                 return fail(StatusCode::BAD_REQUEST, "That sign-in request expired. Try again.");
             }
-            let Some(rp) = auth.rp(host) else { return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.") };
+            let Some(rp) = auth.rp(host) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "Passkeys unavailable.");
+            };
             let result = match rp.finish_passkey_authentication(&f.credential, &p.state) {
                 Ok(r) => r,
                 Err(_) => return fail(StatusCode::UNAUTHORIZED, "The passkey could not be verified."),
@@ -694,15 +845,30 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         }
 
         ("DELETE", pk) if pk.starts_with("/auth/passkey/") => {
-            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
+            let Some((id, _)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
             let Ok(pid) = pk.trim_start_matches("/auth/passkey/").parse::<i64>() else {
                 return fail(StatusCode::BAD_REQUEST, "Bad request.");
             };
             let db = auth.db.lock().unwrap();
-            let has_pw: bool = db.query_row("SELECT pw_hash IS NOT NULL FROM users WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or(false);
-            let n: i64 = db.query_row("SELECT COUNT(*) FROM passkeys WHERE user_id = ?1", params![id], |r| r.get(0)).unwrap_or(0);
+            let has_pw: bool = db
+                .query_row(
+                    "SELECT pw_hash IS NOT NULL FROM users WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let n: i64 = db
+                .query_row("SELECT COUNT(*) FROM passkeys WHERE user_id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
             if !has_pw && n <= 1 {
-                return fail(StatusCode::BAD_REQUEST, "Add a password or another passkey first, or you'd be locked out.");
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "Add a password or another passkey first, or you'd be locked out.",
+                );
             }
             let _ = db.execute("DELETE FROM passkeys WHERE id = ?1 AND user_id = ?2", params![pid, id]);
             drop(db);
@@ -710,54 +876,96 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         }
 
         ("GET", "/auth/saved") => {
-            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
-            let s: String = auth.db.lock().unwrap().query_row("SELECT saved FROM users WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or_else(|_| "[]".into());
+            let Some((id, _)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
+            let s: String = auth
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT saved FROM users WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap_or_else(|_| "[]".into());
             ok(json!({ "saved": serde_json::from_str::<Value>(&s).unwrap_or(json!([])) }))
         }
 
         ("PUT", "/auth/saved") => {
-            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
-            let Ok(v) = serde_json::from_slice::<Value>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
-            let Some(list) = v.get("saved").and_then(|s| s.as_array()) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Some((id, _)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
+            let Some(list) = v.get("saved").and_then(|s| s.as_array()) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             if list.len() > 2000 || !list.iter().all(|p| p.is_object()) {
                 return fail(StatusCode::BAD_REQUEST, "Too many saved items.");
             }
-            let _ = auth.db.lock().unwrap().execute("UPDATE users SET saved = ?1 WHERE id = ?2", params![Value::Array(list.clone()).to_string(), id]);
+            let _ = auth.db.lock().unwrap().execute(
+                "UPDATE users SET saved = ?1 WHERE id = ?2",
+                params![Value::Array(list.clone()).to_string(), id],
+            );
             ok(json!({ "ok": true }))
         }
 
         ("GET", "/auth/collections") => {
-            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
-            let s: String = auth.db.lock().unwrap().query_row("SELECT prefs FROM users WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
+            let Some((id, _)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
+            let s: String = auth
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT prefs FROM users WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap_or_else(|_| "{}".into());
             let prefs = serde_json::from_str::<Value>(&s).unwrap_or(json!({}));
             ok(json!({ "collections": prefs.get("collections").cloned().unwrap_or(json!([])) }))
         }
 
         ("PUT", "/auth/collections") => {
-            let Some((id, _)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
-            let Ok(v) = serde_json::from_slice::<Value>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
-            let Some(list) = v.get("collections").and_then(|s| s.as_array()) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Some((id, _)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
+            let Some(list) = v.get("collections").and_then(|s| s.as_array()) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             if list.len() > 200 || !list.iter().all(|c| c.is_object()) {
                 return fail(StatusCode::BAD_REQUEST, "Too many collections.");
             }
             let db = auth.db.lock().unwrap();
-            let s: String = db.query_row("SELECT prefs FROM users WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
+            let s: String = db
+                .query_row("SELECT prefs FROM users WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap_or_else(|_| "{}".into());
             let mut prefs = serde_json::from_str::<Value>(&s).unwrap_or(json!({}));
             if !prefs.is_object() {
                 prefs = json!({});
             }
             prefs["collections"] = Value::Array(list.clone());
-            let _ = db.execute("UPDATE users SET prefs = ?1 WHERE id = ?2", params![prefs.to_string(), id]);
+            let _ = db.execute(
+                "UPDATE users SET prefs = ?1 WHERE id = ?2",
+                params![prefs.to_string(), id],
+            );
             ok(json!({ "ok": true }))
         }
 
         ("POST", "/auth/delete") => {
-            let Some((id, username)) = me else { return fail(StatusCode::UNAUTHORIZED, "Sign in first.") };
-            let Ok(u) = serde_json::from_slice::<UsernameOnly>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            let Some((id, username)) = me else {
+                return fail(StatusCode::UNAUTHORIZED, "Sign in first.");
+            };
+            let Ok(u) = serde_json::from_slice::<UsernameOnly>(&body) else {
+                return fail(StatusCode::BAD_REQUEST, "Bad request.");
+            };
             if u.username.trim().to_ascii_lowercase() != username {
                 return fail(StatusCode::BAD_REQUEST, "Type your username to confirm.");
             }
-            let _ = auth.db.lock().unwrap().execute("DELETE FROM users WHERE id = ?1", params![id]);
+            let _ = auth
+                .db
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM users WHERE id = ?1", params![id]);
             with_cookie(ok(json!({ "user": null })), clear_cookie())
         }
 
@@ -767,7 +975,11 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
 
 /// Remove our session cookie from requests proxied to jschan / the studio.
 pub fn strip_session(cookie: &str) -> Option<String> {
-    let kept: Vec<&str> = cookie.split(';').map(str::trim).filter(|kv| !kv.starts_with("oc_session=") && !kv.is_empty()).collect();
+    let kept: Vec<&str> = cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|kv| !kv.starts_with("oc_session=") && !kv.is_empty())
+        .collect();
     (!kept.is_empty()).then(|| kept.join("; "))
 }
 
@@ -813,7 +1025,15 @@ mod tests {
 
     fn test_auth(admins: &[&str], bootstrap: bool) -> Arc<Auth> {
         let admins = admins.iter().map(|s| s.to_string()).collect();
-        Arc::new(Auth::build(Connection::open_in_memory().unwrap(), &["openchan.app"], admins, bootstrap).unwrap())
+        Arc::new(
+            Auth::build(
+                Connection::open_in_memory().unwrap(),
+                &["openchan.app"],
+                admins,
+                bootstrap,
+            )
+            .unwrap(),
+        )
     }
 
     fn post(path: &str, body: Value) -> Request {
@@ -844,7 +1064,14 @@ mod tests {
         let r = handle(&a, post("/auth/register", pw), "/auth/register", "openchan.app", "c1").await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
         let pk = json!({ "username": "boss_x" });
-        let r = handle(&a, post("/auth/passkey/register/start", pk), "/auth/passkey/register/start", "openchan.app", "c1").await;
+        let r = handle(
+            &a,
+            post("/auth/passkey/register/start", pk),
+            "/auth/passkey/register/start",
+            "openchan.app",
+            "c1",
+        )
+        .await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
         assert!(!a.username_taken("boss_x"));
         // an ordinary name still signs up
@@ -874,7 +1101,14 @@ mod tests {
         let a = test_auth(&[], false);
         while a.login_allowed("victim", "attacker") {}
         let pk = json!({ "username": "victim" });
-        let r = handle(&a, post("/auth/passkey/login/start", pk), "/auth/passkey/login/start", "openchan.app", "attacker").await;
+        let r = handle(
+            &a,
+            post("/auth/passkey/login/start", pk),
+            "/auth/passkey/login/start",
+            "openchan.app",
+            "attacker",
+        )
+        .await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST); // "no passkey", not 429
         let pw = json!({ "username": "victim", "password": "whatever at all" });
         let r = handle(&a, post("/auth/login", pw), "/auth/login", "openchan.app", "attacker").await;
@@ -891,7 +1125,10 @@ mod tests {
         assert!(!a.login_allowed("victim", "fresh"));
         // other accounts are unaffected, and a refused try charges nothing
         assert!(a.login_allowed("other", "fresh"));
-        assert_eq!(a.limits.lock().unwrap().get("pw-cell:fresh:victim").map_or(0, Vec::len), 0);
+        assert_eq!(
+            a.limits.lock().unwrap().get("pw-cell:fresh:victim").map_or(0, Vec::len),
+            0
+        );
     }
 
     #[test]

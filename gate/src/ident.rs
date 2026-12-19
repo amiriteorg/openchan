@@ -42,10 +42,16 @@ fn stretch(secret: &[u8], label: &[u8], input: &[u8]) -> [u8; 32] {
 
 pub fn from_headers(secret: &[u8], cell: Option<&str>, client: Option<&str>, tor: bool) -> Ident {
     if tor {
-        return Ident { ip: None, country: "T1" };
+        return Ident {
+            ip: None,
+            country: "T1",
+        };
     }
     let (Some(cell), Some(client)) = (cell.and_then(hex_bytes), client.and_then(hex_bytes)) else {
-        return Ident { ip: None, country: "T1" };
+        return Ident {
+            ip: None,
+            country: "T1",
+        };
     };
     let c = stretch(secret, b"cell", &cell);
     let i = stretch(secret, b"client", &client);
@@ -53,7 +59,10 @@ pub fn from_headers(secret: &[u8], cell: Option<&str>, client: Option<&str>, tor
     b[0] = 0xfd;
     b[1..8].copy_from_slice(&c[..7]);
     b[8..16].copy_from_slice(&i[..8]);
-    Ident { ip: Some(Ipv6Addr::from(b)), country: "XX" }
+    Ident {
+        ip: Some(Ipv6Addr::from(b)),
+        country: "XX",
+    }
 }
 
 #[cfg(test)]
@@ -62,8 +71,12 @@ mod tests {
 
     #[test]
     fn same_cell_shares_prefix() {
-        let a = from_headers(b"s", Some("aabbccddeeff"), Some("01020304"), false).ip.unwrap();
-        let b = from_headers(b"s", Some("aabbccddeeff"), Some("05060708"), false).ip.unwrap();
+        let a = from_headers(b"s", Some("aabbccddeeff"), Some("01020304"), false)
+            .ip
+            .unwrap();
+        let b = from_headers(b"s", Some("aabbccddeeff"), Some("05060708"), false)
+            .ip
+            .unwrap();
         assert_eq!(a.segments()[..4], b.segments()[..4]);
         assert_ne!(a, b);
         assert_eq!(a.segments()[0] >> 8, 0xfd);

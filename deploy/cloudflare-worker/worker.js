@@ -14,7 +14,7 @@
 async function keyedHash(secret, label, value) {
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret || "openchan-default-salt"),
+    new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -43,6 +43,10 @@ const STATIC_RE = /\.(png|jpe?g|webp|gif|apng|bmp|jfif|pjpeg|ico|svg|mp4|webm|mo
 
 export default {
   async fetch(request, env, ctx) {
+    // Fail closed: without the secret salt the IP hashes would be guessable.
+    if (!env.CELL_SALT) {
+      return new Response("misconfigured", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
     const incoming = new URL(request.url);
     if (incoming.protocol === "http:") {
       incoming.protocol = "https:";
@@ -72,7 +76,11 @@ export default {
       }
     }
 
-    const target = new URL(incoming.pathname + incoming.search, "http://127.0.0.1:4173");
+    // Fixed origin; path and query are set as components, so a path like
+    // "//evil.com/x" can never be parsed as another host.
+    const target = new URL("http://127.0.0.1:4173/");
+    target.pathname = incoming.pathname;
+    target.search = incoming.search;
     const headers = new Headers(request.headers);
     const ip = request.headers.get("cf-connecting-ip") || "";
     const country = request.headers.get("cf-ipcountry") || "";

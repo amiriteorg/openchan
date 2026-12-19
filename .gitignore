@@ -18,3 +18,15 @@ openchan-plan.md
 deploy/LOCAL.md
 deploy/cloudflare-worker/wrangler.toml
 deploy/cloudflare-worker/.wrangler/
+
+# secrets and local databases
+.tunnel-token
+*.env
+!*.env.example
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

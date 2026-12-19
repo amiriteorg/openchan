@@ -18,6 +18,29 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build:app
+      - name: standalone API starts under plain node
+        run: |
+          mkdir -p "$RUNNER_TEMP/api" && cd "$RUNNER_TEMP/api"
+          OPENCHAN_QUALITY=0 OPENCHAN_PREWARM=0 OPENCHAN_DATA_DIR="$PWD/data" \
+            node --experimental-strip-types "$GITHUB_WORKSPACE/server/main.ts" &
+          for _ in $(seq 1 30); do curl -fsS -m 2 http://127.0.0.1:4174/api/health && break; sleep 1; done
+          curl -fsS -m 2 -o /dev/null http://127.0.0.1:4174/api/health
+          kill %1
+      - name: npm audit (production deps, non-blocking)
+        run: npm audit --omit=dev --audit-level=high
+        continue-on-error: true
+
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: worker syntax
+        run: node --check deploy/cloudflare-worker/worker.js
+      - name: shellcheck
+        run: find deploy -name '*.sh' -print0 | xargs -0 shellcheck
 
   gate:
     runs-on: ubuntu-latest
@@ -27,7 +50,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: gate
-      - run: cargo test --release
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

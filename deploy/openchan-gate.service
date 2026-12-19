@@ -1,6 +1,6 @@
 [Unit]
 Description=openchan-gate (Rust front door for jschan: static, proxy, upload hash gate, pseudonymous IPs)
-After=network.target jschan.service
+After=network.target jschan.service openchan-api.service
 
 [Service]
 Type=simple
