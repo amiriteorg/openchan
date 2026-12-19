@@ -185,6 +185,11 @@ const RECORD = [
   'skinheads', 'mods and rockers', 'hip hop', 'breakdance', 'skateboarding', 'raves', 'nightclub', 'drag', 'ballroom', 'pride march',
   'abandoned building', 'urban exploration', 'industrial ruins', 'ghost town', 'favela', 'night market', 'street market', 'bus station',
   'everyday life', 'working class', 'kitchen table', 'family photo', 'snapshot', 'found photo', 'mugshot', 'id photo', 'passport photo',
+  // press archives (most mirrored on Wikimedia Commons and Europeana)
+  'press photograph', 'news photograph', 'bain news service', 'harris & ewing', 'world telegram', 'new york world-telegram',
+  'farm security administration', 'office of war information', 'bundesarchiv bild', 'anefo', 'nationaal archief', 'reportage',
+  'street scene', 'demonstrators', 'strikers', 'eviction', 'bread line', 'soup kitchen', 'air raid shelter', 'evacuees', 'internment',
+  'civil rights', 'anti-apartheid', 'berlin wall', 'student protest', 'coal strike', 'general strike', 'labour day', 'may day parade',
 ];
 
 /** More of what designers collect, and the ephemera around it. */

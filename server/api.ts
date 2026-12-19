@@ -82,11 +82,11 @@ function startQualityWorker() {
   qualityStarted = true;
   // a stray rejection gets logged instead of taking the whole server (images, search, crawls) down
   process.on('unhandledRejection', (err) => console.error('[unhandled rejection]', err));
-  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 16, 1), 24);
+  const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 28, 1), 40);
   const HOST_GAP = 350;
   // big image CDNs take a few requests at once; everyone else gets one at a time
   const CDN = /(^|\.)(staticflickr\.com|cloudfront\.net|are\.na|archive\.org|wikimedia\.org|europeana\.eu|artic\.edu|clevelandart\.org|vam\.ac\.uk|wellcomecollection\.org|nasa\.gov|wallhaven\.cc|bsky\.app|cdn\.bsky\.app|metmuseum\.org)$/;
-  const hostCap = (h: string) => (CDN.test(h) ? 4 : 1);
+  const hostCap = (h: string) => (CDN.test(h) ? 6 : 2);
   const busyHosts = new Map<string, number>();
   const hostFreeAt = new Map<string, number>();
   // a host that keeps failing (403s, timeouts) rests for a while instead of tying up lanes
@@ -442,7 +442,7 @@ async function search(
     // the local index (a million crawled pictures, probed for quality) is searched alongside
     let local: WebImage[] = [];
     try {
-      const raw = topic
+      let raw = topic
         ? indexStore.search({
             tag: topic.id,
             mature,
@@ -454,6 +454,26 @@ async function search(
             offset: (page - 1) * PAGE_FROM_INDEX,
           }).items
         : indexForQuery(query, page, mature, hideAi, filters);
+      // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
+      // their own index words always get half their page that way; others only when tags run short
+      if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
+      if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
+        // a few distinctive words, not every term: an OR over very common words would scan half the index
+        const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
+        const more = indexStore.search({
+          q: words,
+          any: true,
+          mature,
+          hideAi,
+          ...indexFilters(filters),
+          // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
+          sort: 'quality',
+          limit: PAGE_FROM_INDEX - raw.length,
+          offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
+        }).items;
+        const ids = new Set(raw.map((i) => i.id));
+        raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
+      }
       const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
       local = gate(
         raw.filter((i) => unseen(i) && !identityKeys(i).some((k) => liveKeys.has(k)) && (identityKeys(i).forEach((k) => liveKeys.add(k)), true)),

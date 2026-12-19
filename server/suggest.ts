@@ -103,3 +103,25 @@ const EXTRA_ADULT = /\b(nsfw|nude|nudes|nudity|nudis\w*|naked|porn\w*|hentai|xxx
 export function safeSuggestion(text: string): boolean {
   return !EXTRA_ADULT.test(text) && matureTextScore(text) === 0;
 }
+
+/** Too generic to steer a crawl: every source answers "people" or "metal" with anything at all. */
+const VAGUE = new Set([
+  'people', 'person', 'man', 'woman', 'men', 'women', 'metal', 'wood', 'paper', 'glass', 'stone', 'water', 'light', 'day', 'night',
+  'view', 'views', 'background', 'detail', 'details', 'collection', 'museum', 'archive', 'archives', 'library', 'public', 'domain',
+  'social', 'fediverse', 'forum', 'misc', 'other', 'general', 'various', 'untitled', 'unknown', 'images', 'photos', 'pictures',
+  'free', 'stock', 'wallpaper', 'wallpapers', 'digital', 'original', 'small', 'large', 'big', 'little', 'top', 'side', 'front', 'back',
+  'inspiration', 'aesthetic', 'mood', 'vibes', 'openup', 'travel', 'life', 'world', 'thing', 'things', 'stuff',
+]);
+
+/** A tag worth searching every source for: specific, readable, not a colour or a format word, safe for work. */
+export function crawlableTag(raw: string): string | null {
+  const t = readableTag(raw);
+  if (!t || !safeSuggestion(t)) return null;
+  const words = t.split(' ');
+  if (words.some((w) => WORDISH.has(w))) return null;
+  if (BROAD.has(t) || COLOURS.has(t) || VAGUE.has(t) || DERIVED.has(t)) return null;
+  // one short word is rarely a subject ("art", "car" pass the other checks but say little);
+  // three words or more is usually a provider's name or a cut-off label
+  if ((words.length === 1 && t.length < 4) || words.length > 2 || t.length >= 26) return null;
+  return t;
+}

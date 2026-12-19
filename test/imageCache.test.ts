@@ -78,3 +78,14 @@ describe('who can make the server fetch an image', () => {
     expect(proxy.isAnyImageUrl('file:///etc/passwd')).toBe(false);
   });
 });
+
+describe('what the quality check downloads', () => {
+  it('archive.org: a resized IIIF copy, keeping the real size; Openverse: the original file', async () => {
+    const { probeSource } = await import('../server/quality');
+    const ia = 'https://archive.org/download/x/photo.jpg';
+    expect(probeSource({ source: 'archive', fullUrl: ia, thumbUrl: ia, width: 6000, height: 4000 })).toEqual({ url: expect.stringContaining('iiif.archive.org'), derivative: true });
+    expect(probeSource({ source: 'archive', fullUrl: ia, thumbUrl: ia })).toEqual({ url: ia, derivative: false });
+    expect(probeSource({ source: 'openverse', fullUrl: 'https://api.openverse.org/v1/images/x/thumb/', thumbUrl: '', originalUrl: 'https://live.staticflickr.com/1/2_3_b.jpg' }).url).toBe('https://live.staticflickr.com/1/2_3_b.jpg');
+    expect(probeSource({ source: 'met', fullUrl: 'https://images.metmuseum.org/a.jpg', thumbUrl: '' })).toEqual({ url: 'https://images.metmuseum.org/a.jpg', derivative: false });
+  });
+});

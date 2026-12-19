@@ -40,3 +40,11 @@ describe('crawl vocabulary', () => {
     expect(new Set(v.map((x) => x.toLowerCase())).size).toBe(v.length);
   });
 });
+
+describe('terms grown from the index', () => {
+  it('keep specific subjects, drop stopwords, colours and vague words', async () => {
+    const { crawlableTag } = await import('../server/suggest');
+    for (const ok of ['art deco', 'lighthouse', 'tram', 'bauhaus', 'street market']) expect(crawlableTag(ok)).toBe(ok);
+    for (const bad of ['and', 'white', 'design', 'people', 'metal', 'nsfw', 'img 2041', 'photooftheday']) expect(crawlableTag(bad)).toBeNull();
+  });
+});

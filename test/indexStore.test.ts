@@ -255,3 +255,21 @@ describe('IndexStore legacy import', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe('quality-check queue', () => {
+  let store: IndexStore;
+  beforeEach(() => {
+    store = new IndexStore(':memory:');
+  });
+  afterEach(() => store.close());
+  it('draws from every source, not just the one being crawled hardest', () => {
+    for (let i = 0; i < 300; i++) store.add(img({ id: `arena:${i}`, source: 'arena', title: `a ${i}` }), 'seed', 1);
+    for (let i = 0; i < 10; i++) store.add(img({ id: `met:${i}`, source: 'met', title: `m ${i}` }), 'seed', 1);
+    for (let i = 0; i < 10; i++) store.add(img({ id: `nasa:${i}`, source: 'nasa', title: `n ${i}` }), 'seed', 1);
+    const next = store.nextToProbe(60);
+    const by = (s: string) => next.filter((x) => x.source === s).length;
+    expect(by('met')).toBe(10);
+    expect(by('nasa')).toBe(10);
+    expect(next.length).toBe(60);
+  });
+});

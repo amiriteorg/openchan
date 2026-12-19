@@ -34,7 +34,7 @@ import {
 
 export const TOPICS = [
   'Web design', 'UI', 'Typography', 'Posters', 'Branding', 'Packaging', 'Fashion', 'Streetwear', 'Interiors',
-  'Architecture', 'Illustration', 'Photography', '3D', 'Textures', 'Color', 'Art', 'Film', 'Nature', 'Space', 'Vintage', 'Dark',
+  'Architecture', 'Illustration', 'Photography', 'Documentary', '3D', 'Textures', 'Color', 'Art', 'Film', 'Nature', 'Space', 'Vintage', 'Dark',
 ];
 
 function useMedia(query: string) {

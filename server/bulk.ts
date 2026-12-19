@@ -11,6 +11,7 @@ const LANE_DEADLINE_MS = 90_000;
 import { bulkVocabulary } from './bulkVocab';
 import { textOf } from './relevance';
 import { adminSettings, extraInstances, lanePaused } from './adminSettings';
+import { crawlableTag } from './suggest';
 
 /**
  * Bulk crawler: fills the index from every keyword source, one lane per source.
@@ -153,6 +154,8 @@ class BulkCrawler {
     }
     void this.runSocial();
     void this.runArena();
+    // lanes that had already finished get new terms from the index
+    if ([...this.lanes.values()].some((l) => l.done)) setTimeout(() => this.growVocab(), 60_000);
     return { ok: true };
   }
 
@@ -160,7 +163,36 @@ class BulkCrawler {
   private fullVocab(): string[] {
     const base = bulkVocabulary();
     const seen = new Set(base.map((q) => q.toLowerCase()));
-    return [...base, ...adminSettings().vocab.filter((q) => !seen.has(q.toLowerCase()) && (seen.add(q.toLowerCase()), true))];
+    // auto terms saved before the stricter filter are dropped here (once), the rest keep their order
+    const saved = indexStore.getMeta<string[]>('bulk:autoVocab') ?? [];
+    const auto = saved.filter((t) => crawlableTag(t) === t.toLowerCase());
+    if (auto.length !== saved.length) indexStore.setMeta('bulk:autoVocab', auto);
+    const extra = [...adminSettings().vocab, ...auto];
+    return [...base, ...extra.filter((q) => !seen.has(q.toLowerCase()) && (seen.add(q.toLowerCase()), true))];
+  }
+
+  private lastGrow = 0;
+  /**
+   * The vocabulary grows from the index itself: when lanes run out of terms,
+   * the index's most common subject tags that haven't been searched yet become
+   * the next ones (safe-for-work only, like the rest of the bulk crawl). Kept,
+   * append-only, so every lane's cursor stays where it was.
+   */
+  growVocab() {
+    if (!this.running || Date.now() - this.lastGrow < 30 * 60_000) return;
+    this.lastGrow = Date.now();
+    const seen = new Set(this.vocab.map((q) => q.toLowerCase()));
+    const fresh: string[] = [];
+    for (const { tag } of indexStore.topTags(8000)) {
+      const t = crawlableTag(tag);
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      fresh.push(t);
+      if (fresh.length >= 400) break;
+    }
+    if (!fresh.length) return;
+    indexStore.setMeta('bulk:autoVocab', [...(indexStore.getMeta<string[]>('bulk:autoVocab') ?? []), ...fresh]);
+    this.extendVocab();
   }
 
   /** New terms from the admin panel: lanes that had finished pick them up at once. */
@@ -377,7 +409,11 @@ class BulkCrawler {
         lane.page = 1;
       }
       indexStore.setMeta(`bulk:${def.id}`, { qi: lane.qi, page: lane.page } satisfies Cursor);
-      if (lane.qi >= this.vocab.length) lane.done = true;
+      if (lane.qi >= this.vocab.length) {
+        lane.done = true;
+        // out of terms: grow the vocabulary from the index (this lane restarts with the rest)
+        setTimeout(() => this.growVocab(), 1000);
+      }
     }
     this.maybeFinish();
   }

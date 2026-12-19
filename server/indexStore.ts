@@ -212,6 +212,8 @@ export class IndexStore {
       CREATE INDEX IF NOT EXISTS items_quality ON items(qscore);
       CREATE INDEX IF NOT EXISTS items_source ON items(source, indexed_at);
       CREATE INDEX IF NOT EXISTS items_probe ON items(probe, probeable, prio, rid);
+      -- per-source probe queue: lets the quality worker draw from every source at once
+      CREATE INDEX IF NOT EXISTS items_probe_src ON items(source, probe, probeable, prio, rid);
       -- narrow copy of the status columns: counting 2M rows reads this, not the wide rows
       CREATE INDEX IF NOT EXISTS items_stats ON items(probe, failed_at, dupe, ai, tier);
       CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
@@ -970,14 +972,60 @@ export class IndexStore {
   }
 
   /** Items that still need (or should retry) a quality probe: wanted first, then newest. */
+  private probeSources: { at: number; list: string[] } | null = null;
+
+  /**
+   * The next pictures to quality-check. What the feed is showing goes first;
+   * the rest is drawn round-robin across sources, so one source being crawled
+   * hard (one host, a few lanes at a time) can't leave the other lanes idle.
+   */
   nextToProbe(n: number): IndexedImage[] {
     this.ensureLoaded();
     const retryAfter = Date.now() - 7 * 86400_000;
     const rows = this.st(
       `SELECT rid, data FROM items INDEXED BY items_probe
-       WHERE probe = 0 AND probeable = 1 AND (failed_at IS NULL OR failed_at < ?)
+       WHERE probe = 0 AND probeable = 1 AND prio > 0 AND (failed_at IS NULL OR failed_at < ?)
        ORDER BY prio DESC, rid DESC LIMIT ?`,
-    ).all(retryAfter, n) as Row[];
+    ).all(retryAfter, Math.ceil(n / 4)) as Row[];
+    if (!this.probeSources || Date.now() - this.probeSources.at > 600_000) {
+      // skip-scan: one index seek per source, not a pass over millions of rows
+      const list = this.st(
+        `WITH RECURSIVE s(src) AS (
+           SELECT min(source) FROM items INDEXED BY items_probe_src
+           UNION ALL
+           SELECT (SELECT min(source) FROM items INDEXED BY items_probe_src WHERE source > s.src) FROM s WHERE s.src IS NOT NULL
+         ) SELECT src FROM s WHERE src IS NOT NULL`,
+      ).all() as { src: string }[];
+      this.probeSources = { at: Date.now(), list: list.map((r) => r.src) };
+    }
+    const sources = this.probeSources.list;
+    if (sources.length && rows.length < n) {
+      const per = Math.max(4, Math.ceil((n - rows.length) / sources.length));
+      const have = new Set(rows.map((r) => r.rid));
+      const bySource = sources.map(
+        (src) =>
+          this.st(
+            `SELECT rid, data FROM items INDEXED BY items_probe_src
+             WHERE source = ? AND probe = 0 AND probeable = 1 AND (failed_at IS NULL OR failed_at < ?)
+             ORDER BY prio DESC, rid DESC LIMIT ?`,
+          ).all(src, retryAfter, per) as Row[],
+      );
+      for (let i = 0; i < per && rows.length < n; i++)
+        for (const list of bySource) {
+          const r = list[i];
+          if (r && !have.has(r.rid) && rows.length < n) (have.add(r.rid), rows.push(r));
+        }
+    }
+    // small sources ran dry: top up from the main queue
+    if (rows.length < n) {
+      const have = new Set(rows.map((r) => r.rid));
+      const more = this.st(
+        `SELECT rid, data FROM items INDEXED BY items_probe
+         WHERE probe = 0 AND probeable = 1 AND (failed_at IS NULL OR failed_at < ?)
+         ORDER BY prio DESC, rid DESC LIMIT ?`,
+      ).all(retryAfter, n * 2) as Row[];
+      for (const r of more) if (rows.length < n && !have.has(r.rid)) (have.add(r.rid), rows.push(r));
+    }
     if (rows.length < n) {
       // second pass: items probed before AI evidence was collected
       rows.push(...(this.st(
@@ -1119,6 +1167,11 @@ export class IndexStore {
   lookup(q: string): IndexedImage | undefined {
     if (!q) return undefined;
     return this.get(q) ?? (/^https?:/.test(q) ? this.findByKeys({ originalUrl: q, fullUrl: q, thumbUrl: q })?.item : undefined);
+  }
+
+  /** The most used tags (for growing the crawl vocabulary from what the index already holds). */
+  topTags(limit: number, minCount = 25): { tag: string; n: number }[] {
+    return this.st('SELECT tag, n FROM tag_counts WHERE n >= ? ORDER BY n DESC LIMIT ?').all(minCount, limit) as { tag: string; n: number }[];
   }
 
   /** Takedowns: one row by id; returns whether it existed. */

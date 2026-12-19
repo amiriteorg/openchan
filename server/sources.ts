@@ -387,7 +387,7 @@ function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: Ma
         sourceName: label,
         via: `@${acct}`,
         nativeId: `${s.id}:${i}`,
-        title: truncate(m.description || text || `Post by @${acct}`, 90),
+        title: truncate(stripHtml(m.description ?? '') || text || `Post by @${acct}`, 90),
         creator: s.account?.display_name || `@${acct}`,
         date: s.created_at,
         license: 'Shared on the fediverse — credit the poster',

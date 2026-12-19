@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import { seedVariant } from './proxy';
-import { GRID_WIDTH, gridOrigin } from '../src/lib/gridImage';
+import { GRID_WIDTH, archiveResized, gridOrigin } from '../src/lib/gridImage';
 import type { ImageQuality, IndexedImage } from '../src/types';
 import { USER_AGENT, readCapped, safeFetch } from './util';
 import { aiFromBytes, aiVerdict } from '../src/lib/ai';
@@ -99,15 +99,42 @@ function hueName(r: number, g: number, b: number): string {
   return 'pink';
 }
 
-export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 'referer' | 'source'>): Promise<ImageQuality> {
-  const url = item.fullUrl || item.thumbUrl;
+/**
+ * What to download to judge a picture. Usually the file itself; but Openverse's
+ * own image endpoint is throttled (use the Flickr / Wikimedia original it points
+ * to), and archive.org originals are 5–8 MB (judge a 1600 px copy from its IIIF
+ * server, and keep the real size from archive.org's metadata).
+ */
+export function probeSource(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 'originalUrl' | 'source' | 'width' | 'height'>): { url: string; derivative: boolean } {
+  const url = item.fullUrl || item.thumbUrl || '';
+  if (item.source === 'openverse' && item.originalUrl && /(^|\.)(staticflickr\.com|upload\.wikimedia\.org)$/.test(hostOf(item.originalUrl)))
+    return { url: item.originalUrl, derivative: false };
+  const resized = archiveResized(url, 1600);
+  if (resized !== url && Number(item.width) > 0 && Number(item.height) > 0) return { url: resized, derivative: true };
+  return { url, derivative: false };
+}
+const hostOf = (u: string) => {
+  try {
+    return new URL(u).hostname;
+  } catch {
+    return '';
+  }
+};
+
+export async function analyze(
+  item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 'referer' | 'source' | 'originalUrl' | 'width' | 'height'>,
+): Promise<ImageQuality> {
+  const { url, derivative } = probeSource(item);
   if (!url || !/^https?:/.test(url)) throw new Error('no remote url');
   const buf = await download(url, item.referer);
   const img = sharp(buf, { failOn: 'none', animated: false, limitInputPixels: 268_000_000 });
   const meta = await img.metadata();
-  const width = meta.autoOrient?.width ?? meta.width ?? 0;
-  const height = meta.autoOrient?.height ?? meta.height ?? 0;
-  if (!width || !height) throw new Error('not an image');
+  const fileW = meta.autoOrient?.width ?? meta.width ?? 0;
+  const fileH = meta.autoOrient?.height ?? meta.height ?? 0;
+  if (!fileW || !fileH) throw new Error('not an image');
+  // a resized copy was judged: the picture's real size is the source's
+  const width = derivative ? Number(item.width) : fileW;
+  const height = derivative ? Number(item.height) : fileH;
   // we hold the picture now: leave its grid tile in the image cache for later
   const grid = gridOrigin(item);
   void seedVariant(grid.url, grid.any, buf, `image/${meta.format ?? 'jpeg'}`, GRID_WIDTH).catch(() => false);
@@ -144,7 +171,7 @@ export async function analyze(item: Pick<IndexedImage, 'fullUrl' | 'thumbUrl' | 
   const graphic = uniqueColors < Math.min(600, n * 0.12);
 
   const bytes = buf.length;
-  const bpp = (bytes * 8) / (width * height);
+  const bpp = (bytes * 8) / (fileW * fileH);
   const mp = (width * height) / 1e6;
   const longEdge = Math.max(width, height);
   const dom = stats.dominant ?? { r: 128, g: 128, b: 128 };

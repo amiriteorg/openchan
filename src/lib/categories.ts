@@ -10,7 +10,7 @@
 export type TopicId =
   | 'web design' | 'ui' | 'typography' | 'posters' | 'branding' | 'packaging' | 'fashion' | 'streetwear'
   | 'interiors' | 'architecture' | 'illustration' | 'photography' | '3d' | 'textures' | 'color' | 'art'
-  | 'film' | 'nature' | 'space' | 'vintage' | 'dark';
+  | 'film' | 'nature' | 'space' | 'vintage' | 'dark' | 'documentary';
 
 export interface Topic {
   id: TopicId;
@@ -34,6 +34,8 @@ export interface Topic {
   broad?: string[];
   /** a design discipline: being on topic outweighs how big or sharp a picture is */
   design?: boolean;
+  /** words that find this topic's pictures in the index when they aren't tagged yet */
+  indexWords?: string;
 }
 
 const SOCIAL = ['mastodon', 'pixelfed', 'bluesky', 'misskey', 'lemmy'];
@@ -170,6 +172,23 @@ export const TOPICS: Topic[] = [
     sources: [...SOCIAL, 'flickr', 'wikimedia', 'artic', 'met', 'cleveland', 'archive', 'openchan'],
     query: 'photography',
     visual: true,
+  },
+  {
+    // the world as it is: press photos, protest, war, work, the street (README, "What it shows")
+    id: 'documentary',
+    terms: [
+      'photojournalism', 'documentary photography', 'documentary', 'press photo', 'press photograph', 'news photo', 'news photograph',
+      'reportage', 'protest', 'demonstration', 'demonstrators', 'strike', 'riot', 'march', 'rally', 'police', 'soldiers', 'war',
+      'refugees', 'refugee', 'migrants', 'border', 'disaster', 'aftermath', 'ruins', 'poverty', 'workers', 'factory', 'miners',
+      'street photography', 'everyday life', 'news', 'election', 'parliament', 'occupation', 'bain news service', 'harris & ewing',
+      'world telegram', 'bundesarchiv', 'anefo', 'nationaal archief', 'farm security administration',
+    ],
+    negative: ['war of the worlds', 'star wars', 'warhammer', 'war thunder', 'march hare'],
+    tags: ['photojournalism', 'documentaryphotography', 'streetphotography', 'protest', 'reportage', 'news', 'presse', 'pressphoto'],
+    instances: ['photog.social'],
+    sources: [...SOCIAL, 'wikimedia', 'europeana', 'archive', 'flickr', 'openverse', 'nasa'],
+    query: 'photojournalism',
+    indexWords: 'photojournalism reportage protest protesters demonstrators strikers refugees riot rally',
   },
   {
     id: '3d',
