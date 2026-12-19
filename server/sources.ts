@@ -543,7 +543,7 @@ const misskey: Adapter = async (query, page, opts) => {
 
 let ovToken: { token: string; expiresAt: number } | null = null;
 
-async function openverseToken(): Promise<string | null> {
+export async function openverseToken(): Promise<string | null> {
   const id = process.env.OPENVERSE_CLIENT_ID;
   const secret = process.env.OPENVERSE_CLIENT_SECRET;
   if (!id || !secret) return null;

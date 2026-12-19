@@ -419,10 +419,19 @@ export function isAdultUrl(raw: string): boolean {
 }
 
 /** Weighted adult-text score. Hard word = 4. Soft word = 2 each. */
+/**
+ * Scans of men's magazines (Internet Archive has whole runs): the titles read
+ * innocently ("Gallery - July 2006"), so match the mastheads next to "magazine"
+ * or an issue date.
+ */
+const ADULT_MAGAZINE_RE =
+  /\b(playboy|penthouse|hustler|oui|swank|cheri|club international|high society|juggs|leg show|score|gallery|genesis|velvet|chic|mayfair|escort|men only|razzle|fiesta|knave|whitehouse|lui|private|perfect 10|nugget|stag|rogue|cavalier|adam|knight|dude|gent|sir!?)\b[^\n]{0,40}\b((19|20)\d\d|vol\.?\s*\d+|issue|magazine|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(tember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b[^\n]{0,60}\(?magazine\)?|\b(playboy|penthouse|hustler)\b/i;
+
 export function matureTextScore(text: string): number {
   if (!text) return 0;
   let score = 0;
   if (HARD_RE.test(text)) score += 4;
+  if (ADULT_MAGAZINE_RE.test(text)) score += 4;
   // Hard words also count as soft; skip double counting is fine for threshold.
   score += Math.min(countSoftWords(text), 3) * 2;
   return score;

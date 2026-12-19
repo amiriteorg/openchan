@@ -17,17 +17,51 @@ interface GridSource {
   source: string;
   thumbUrl?: string;
   fullUrl?: string;
+  originalUrl?: string;
+}
+
+/**
+ * Openverse's own thumbnail endpoint throttles a busy server to nothing (429s,
+ * even for signing in). Its pictures mostly live on Flickr and Wikimedia,
+ * which serve their files freely: draw those from the file itself.
+ */
+const OPEN_FILE_HOST = /^(live|farm\d+)\.staticflickr\.com$|^upload\.wikimedia\.org$/;
+function direct(it: GridSource): string | undefined {
+  if (it.source !== 'openverse' || !it.originalUrl) return undefined;
+  try {
+    return OPEN_FILE_HOST.test(new URL(it.originalUrl).hostname) ? it.originalUrl : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Internet Archive files are usually the camera or scanner original (5–8 MB,
+ * 4000–6000 px): fetching one to draw a tile took 10–30 s and often timed out.
+ * Archive.org's IIIF server hands out a resized copy of the same file in a few
+ * seconds. `!w,h` fits inside the box and never upscales.
+ */
+const IA_FILE = /^https:\/\/archive\.org\/download\/([^/?#]+)\/([^?#]+\.(?:jpe?g|png|gif|tiff?|webp|jp2|bmp))$/i;
+export function archiveResized(url: string, w: number): string {
+  const m = IA_FILE.exec(url);
+  if (!m) return url;
+  return `https://iiif.archive.org/image/iiif/3/${m[1]}%2F${m[2].split('/').join('%2F')}/full/!${w},${w * 4}/0/default.jpg`;
 }
 
 /** The remote URL a grid tile is drawn from, and whether it needs the any-host proxy mode. */
 export function gridOrigin(it: GridSource): { url: string; any: boolean } {
-  return { url: it.thumbUrl || it.fullUrl || '', any: ANY_HOST_SOURCES.has(it.source) };
+  return { url: archiveResized(direct(it) || it.thumbUrl || it.fullUrl || '', GRID_WIDTH), any: ANY_HOST_SOURCES.has(it.source) };
 }
 
 /** The viewer's remote URL. */
 export function fullOrigin(it: GridSource): { url: string; any: boolean } {
-  return { url: it.fullUrl || it.thumbUrl || '', any: ANY_HOST_SOURCES.has(it.source) };
+  return { url: archiveResized(direct(it) || it.fullUrl || it.thumbUrl || '', FULL_WIDTH), any: ANY_HOST_SOURCES.has(it.source) };
 }
 
-export const proxyPath = (url: string, w: number, any = false) =>
-  `/api/img?url=${encodeURIComponent(url)}${any ? '&any=1' : ''}&w=${w}`;
+/** The untouched file, for downloads. */
+export function originalOrigin(it: GridSource): { url: string; any: boolean } {
+  return { url: it.originalUrl || it.fullUrl || it.thumbUrl || '', any: ANY_HOST_SOURCES.has(it.source) };
+}
+
+export const proxyPath = (url: string, w?: number, any = false) =>
+  `/api/img?url=${encodeURIComponent(url)}${any ? '&any=1' : ''}${w ? `&w=${w}` : ''}`;

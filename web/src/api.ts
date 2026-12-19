@@ -1,5 +1,5 @@
 import { imageKey, keysOf } from '../../src/lib/dedupe';
-import { FULL_WIDTH, GRID_WIDTH, GRID_WIDTHS, fullOrigin, gridOrigin, proxyPath } from '../../src/lib/gridImage';
+import { FULL_WIDTH, GRID_WIDTH, GRID_WIDTHS, fullOrigin, gridOrigin, originalOrigin, proxyPath } from '../../src/lib/gridImage';
 
 /* Data layer: one Pin shape for everything the grid shows, whether it comes
    from the open-web search API or from a jschan board. */
@@ -9,6 +9,8 @@ export interface Pin {
   thumb: string;
   srcset?: string;
   full: string;
+  /** the untouched file, for downloads (the viewer's copy may be resized) */
+  orig?: string;
   w?: number;
   h?: number;
   title: string;
@@ -126,12 +128,14 @@ function webPin(it: WebImage): Pin {
   const chan = it.source === 'openchan' ? it.pageUrl.match(/^\/(\w+)\/thread\/(\d+)\.html/) : null;
   const grid = gridOrigin(it);
   const big = fullOrigin(it);
+  const raw = originalOrigin(it);
   return {
     id: it.id,
     // the server pre-caches exactly these variants (src/lib/gridImage.ts)
     thumb: local ? it.thumbUrl : proxyPath(grid.url, GRID_WIDTH, grid.any),
     srcset: local ? undefined : GRID_WIDTHS.map((w) => `${proxyPath(grid.url, w, grid.any)} ${w}w`).join(', '),
     full: it.fullUrl.startsWith('/') ? it.fullUrl : proxyPath(big.url, FULL_WIDTH, big.any),
+    orig: raw.url.startsWith('/') ? raw.url : proxyPath(raw.url, undefined, raw.any),
     // the probe measured the real file; metadata sizes are sometimes a preview's
     w: it.quality?.width || it.width,
     h: it.quality?.height || it.height,

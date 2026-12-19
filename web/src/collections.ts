@@ -139,6 +139,7 @@ export async function exportCollage(c: Collection, palette: string[]): Promise<B
 
 /** Original-resolution URL for a pin (drops the proxy's resize so you get the source file). */
 export function originalUrl(p: Pin): string {
+  if (p.orig) return p.orig;
   if (p.full.startsWith('/api/img?')) {
     const u = new URL(p.full, location.origin);
     u.searchParams.delete('w');

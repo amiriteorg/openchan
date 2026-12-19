@@ -31,7 +31,6 @@ export function PostSheet() {
         <Spinner />
       ) : board ? (
         <Composer
-          key={board}
           board={board}
           newThread
           initialFiles={files}

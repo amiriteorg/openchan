@@ -66,6 +66,22 @@ describe('IndexStore (SQLite)', () => {
     expect(res.items[0].title).toBe('Swiss poster, 1962');
   });
 
+  it('pages a loose search without repeating the all-words matches', () => {
+    for (let i = 0; i < 5; i++) store.add(img({ title: `red barn number ${i}` }), 'seed', 1);
+    for (let i = 0; i < 5; i++) store.add(img({ title: `old barn number ${i}` }), 'seed', 1);
+    const all = store.search({ q: 'red barn', limit: 50 });
+    expect(all.items).toHaveLength(5);
+    const some = store.search({ q: 'red barn', any: true, notAll: true, limit: 50 });
+    expect(some.items).toHaveLength(5);
+    const allIds = new Set(all.items.map((i) => i.id));
+    expect(some.items.some((i) => allIds.has(i.id))).toBe(false);
+  });
+
+  it('falls back to prefixes on later pages too', () => {
+    for (let i = 0; i < 6; i++) store.add(img({ title: `brutalist tower ${i}` }), 'seed', 1);
+    expect(store.search({ q: 'brutali', limit: 3, offset: 3 }).items).toHaveLength(3);
+  });
+
   it('matches word prefixes and ignores diacritics', () => {
     store.add(img({ title: 'Café typography specimens' }), 'x');
     expect(store.search({ q: 'cafe typo' }).total).toBe(1);

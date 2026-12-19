@@ -35,7 +35,7 @@ interface LaneDef {
 const LANES: LaneDef[] = [
   { id: 'wikimedia', gap: 5000, pages: 12, perPage: 30 },
   // Openverse stops at 240 results a query: four pages of 50
-  { id: 'openverse', gap: 6000, pages: 4, perPage: 50 },
+  { id: 'openverse', gap: 15000, pages: 4, perPage: 50 },
   { id: 'europeana', gap: 3000, pages: 10, perPage: 100 },
   { id: 'artic', gap: 1200, pages: 10, perPage: 100 },
   { id: 'cleveland', gap: 1200, pages: 10, perPage: 100 },

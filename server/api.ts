@@ -15,6 +15,7 @@ import { bulkCrawler } from './bulk';
 import { indexStore } from './indexStore';
 import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, prefetchImages } from './proxy';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
+import { looksMatureText } from '../src/lib/webCrawl';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
 import { analyze as analyzeQuality } from './quality';
 import { keysOf } from '../src/lib/dedupe';
@@ -274,14 +275,18 @@ export function passesFilters(it: WebImage, f: Filters): boolean {
 const PAGE_FROM_INDEX = 120;
 
 /** Free-text matches from the index: every word first, then pictures that share most of them. */
-function indexForQuery(query: string, page: number, mature: boolean, hideAi: boolean, filters: Filters): IndexedImage[] {
+/**
+ * Free-text matches from the index, read as one list that pages cleanly:
+ * pictures matching every word, then those matching only some. The second
+ * half excludes the first in the query itself, so page 3 never repeats page 1.
+ */
+export function indexForQuery(query: string, page: number, mature: boolean, hideAi: boolean, filters: Filters, store = indexStore): IndexedImage[] {
   const base = { q: query, mature, hideAi, ...indexFilters(filters), limit: PAGE_FROM_INDEX };
-  const exact = indexStore.search({ ...base, offset: (page - 1) * PAGE_FROM_INDEX });
+  const start = (page - 1) * PAGE_FROM_INDEX;
+  const exact = store.search({ ...base, offset: start });
   const words = query.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 1).length;
-  if (words < 2 || exact.items.length >= PAGE_FROM_INDEX / 2) return exact.items as IndexedImage[];
-  const exactTotal = exact.total;
-  const anyOffset = Math.max(0, (page - 1) * PAGE_FROM_INDEX - exactTotal);
-  const loose = indexStore.search({ ...base, any: true, offset: anyOffset, limit: PAGE_FROM_INDEX - exact.items.length });
+  if (words < 2 || exact.items.length >= PAGE_FROM_INDEX) return exact.items as IndexedImage[];
+  const loose = store.search({ ...base, any: true, notAll: true, offset: Math.max(0, start - exact.total), limit: PAGE_FROM_INDEX - exact.items.length });
   const ids = new Set(exact.items.map((i) => i.id));
   return [...exact.items, ...loose.items.filter((i) => !ids.has(i.id))] as IndexedImage[];
 }
@@ -295,7 +300,7 @@ function warmResultImages(results: WebImage[]) {
   const jobs: { url: string; any: boolean; width: number }[] = [];
   results.slice(0, 30).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
   results.slice(0, 4).forEach((it) => jobs.push({ ...fullOrigin(it), width: FULL_WIDTH }));
-  results.slice(30, 120).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
+  results.slice(30, 240).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
   prefetchImages(jobs);
 }
 
@@ -434,7 +439,9 @@ async function search(
 
     // keep first paint light: a page is at most 240 images
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
-    const results: WebImage[] = rerank([...fresh, ...local], { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
+    // a last check at serving time: the classifier improves, and older index rows keep their old verdict
+    const safe = mature ? [...fresh, ...local] : [...fresh, ...local].filter((it) => !looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`));
+    const results: WebImage[] = rerank(safe, { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
     const response: SearchResponse = {

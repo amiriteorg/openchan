@@ -135,6 +135,8 @@ export interface SearchParams {
   q?: string;
   /** match every word as a prefix (the fallback when the precise words find nothing) */
   prefix?: boolean;
+  /** with `any`: only pictures that match some words but not all (the "all" ones were on earlier pages) */
+  notAll?: boolean;
   mature?: boolean;
   source?: string;
   tag?: string;
@@ -744,7 +746,10 @@ export class IndexStore {
       from = 'fts JOIN items i ON i.rid = fts.rowid';
       where.unshift('fts MATCH ?');
       // precise words first; a half-typed word ("typo") falls back to a prefix match below
-      fromArgs.push((params.prefix ? tokens.map((t) => `"${t.replace(/"/g, '')}"*`) : tokens.map(ftsTerm)).join(params.any ? ' OR ' : ' AND '));
+      const terms = params.prefix ? tokens.map((t) => `"${t.replace(/"/g, '')}"*`) : tokens.map(ftsTerm);
+      fromArgs.push(
+        params.any && params.notAll && terms.length > 1 ? `(${terms.join(' OR ')}) NOT (${terms.join(' AND ')})` : terms.join(params.any ? ' OR ' : ' AND '),
+      );
       if (tag) {
         where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
         args.push(tag);
@@ -784,7 +789,8 @@ export class IndexStore {
     } catch {
       return { items: [], total: 0 };
     }
-    if (!rows.length && tokens.length && !params.prefix && offset === 0) return this.search({ ...params, prefix: true });
+    // nothing for the precise words (on any page, not just the first): fall back to prefixes
+    if (!rows.length && tokens.length && !params.prefix && (offset === 0 || total === 0)) return this.search({ ...params, prefix: true });
     return {
       items: rows.map((r) => ({ ...(JSON.parse(r.data) as IndexedImage), indexed: true })),
       total: Math.max(total, offset + rows.length),

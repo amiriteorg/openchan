@@ -272,7 +272,7 @@ img { display: block; max-width: 100%; }
 .composer-row .name { flex: 1; min-width: 0; height: 38px; padding: 0 12px; border-radius: 999px; }
 .previews { display: flex; gap: 6px; flex-wrap: wrap; }
 .preview { position: relative; width: 64px; height: 64px; border-radius: 10px; overflow: hidden; }
-.preview img { width: 100%; height: 100%; object-fit: cover; }
+.preview img, .preview video { width: 100%; height: 100%; object-fit: cover; }
 .preview .icon { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; background: rgba(0, 0, 0, 0.6); color: #fff; }
 .err { margin: 0; color: var(--danger); font-size: 13px; }
 .err a { text-decoration: underline; }
@@ -611,7 +611,10 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 .suggest .typed, .sheet-suggest .typed { font-weight: 450; }
 .suggest li.on { background: var(--line); }
 .sheet-suggest { list-style: none; margin: 8px 0 0; padding: 0; }
-.sheet-suggest button {
+.sheet-suggest li { display: flex; align-items: center; }
+.sheet-suggest .sg-go {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -622,8 +625,9 @@ form.coll.new { gap: 8px; justify-items: stretch; }
   font-size: 16px;
   text-align: left;
 }
-.sheet-suggest button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sheet-suggest .fill-in { padding: 10px; box-sizing: content-box; transform: rotate(-90deg); }
+.sheet-suggest .sg-go span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-suggest .fill-in { flex: none; width: 44px; height: 44px; margin-right: 4px; color: var(--muted); }
+.sheet-suggest .fill-in svg { transform: rotate(-90deg); }
 
 /* related searches under a results title */
 .chips.related { padding: 0 0 12px; margin-top: -6px; }
@@ -737,3 +741,8 @@ input[type='search']::-webkit-search-cancel-button, input[type='search']::-webki
   .row-arrow:hover { background: var(--raised); }
 }
 .filters > .row-wrap { flex: 0 1 auto; }
+
+/* the quiet line under the last tile */
+.feed-end { text-align: center; color: var(--muted); font-size: 13px; padding: 28px 16px 8px; }
+.feed-end .linkish { display: inline; font-size: 13px; }
+.lb:focus { outline: none; }

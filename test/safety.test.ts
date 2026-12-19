@@ -73,3 +73,13 @@ describe('search suggestions are safe for everyone', () => {
     }
   });
 });
+
+describe('adult magazine scans', () => {
+  it('are caught by masthead, not by ordinary words', async () => {
+    const { looksMatureText } = await import('../src/lib/webCrawl');
+    expect(looksMatureText('Gallery - July 2006: Ashley, Ashlynn Brooke (magazine)')).toBe(true);
+    expect(looksMatureText('Playboy cover 1972')).toBe(true);
+    for (const ok of ['Gallery of modern art, 2006', 'The Gallery magazine of the Tate, July 2006', 'Knight in armour, 1520', 'Private garden in Kyoto'])
+      expect(looksMatureText(ok)).toBe(false);
+  });
+});

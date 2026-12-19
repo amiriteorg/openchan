@@ -223,7 +223,15 @@ export async function safeFetch(raw: string, init: RequestInit = {}, maxRedirect
       } catch {
         /* ignore */
       }
-      current = new URL(res.headers.get('location')!, current).toString();
+      const next = new URL(res.headers.get('location')!, current);
+      // credentials are for the host they were meant for, never the one it redirects to
+      if (next.host !== new URL(current).host && init.headers) {
+        const h = new Headers(init.headers as HeadersInit);
+        h.delete('authorization');
+        h.delete('cookie');
+        init = { ...init, headers: h };
+      }
+      current = next.toString();
       continue;
     }
     return res;

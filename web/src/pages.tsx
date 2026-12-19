@@ -19,8 +19,9 @@ import {
   type ChanPost,
   type Pin,
 } from './api';
-import { feedCache, href, matureStore, savedStore, showAiStore, timeAgo, userStore, useStore } from './state';
-import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useLightbox } from './ui';
+import { feedCache, href, matureStore, showAiStore, timeAgo, useStore } from './state';
+import { cameBack, useBackClose } from './history';
+import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useDialogFocus, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
 import { useScrollLock } from './viewport';
@@ -44,6 +45,17 @@ function passes(p: Pin, hd: boolean, shape: Shape) {
 /** Designer filters survive navigation between searches (a colour hunt spans queries). */
 let lastFilters: Filters = {};
 
+/** What each feed had loaded, so back / forward returns to it instead of starting over. */
+type Snap = { pins: Pin[]; page: number; done: boolean; related: Related[] };
+const snaps = new Map<string, Snap>();
+const keepSnap = (key: string, s: Snap) => {
+  snaps.delete(key);
+  snaps.set(key, s);
+  if (snaps.size > 6) snaps.delete(snaps.keys().next().value!);
+};
+
+const MAX_PAGES = 8;
+
 export function Feed({ q }: { q?: string }) {
   const mature = useStore(matureStore);
   const showAi = useStore(showAiStore);
@@ -57,15 +69,22 @@ export function Feed({ q }: { q?: string }) {
   const [pins, setPins] = useState<Pin[]>([]);
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
+  /** page 1 has fully arrived (the fast half alone doesn't count): only then load page 2 */
+  const [settled, setSettled] = useState(false);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [moreFailed, setMoreFailed] = useState(false);
   const [related, setRelated] = useState<Related[]>([]);
+  /** tiles that hid themselves (broken image, visual duplicate): the viewer skips them */
+  const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
   const query = q || HOME_TOPIC;
   const gen = useRef(0);
+  const [retryKey, setRetryKey] = useState(0);
+  const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${fk}`;
 
   // one tile per picture: thread, id and canonical image keys all count
   const keysFor = (p: Pin) => [p.id, ...(p.thread ? [`t:${p.thread.board}:${p.thread.id}`] : []), ...(p.keys ?? [])];
-  const addPins = (more: Pin[]) =>
+  const addPins = (more: Pin[], front = false) =>
     setPins((cur) => {
       const seen = new Set(cur.flatMap(keysFor));
       const fresh: Pin[] = [];
@@ -75,22 +94,33 @@ export function Feed({ q }: { q?: string }) {
         ks.forEach((k) => seen.add(k));
         fresh.push(p);
       }
-      return fresh.length ? [...cur, ...fresh] : cur;
+      return fresh.length ? (front ? [...fresh, ...cur] : [...cur, ...fresh]) : cur;
     });
 
   useEffect(() => {
     const g = ++gen.current;
+    setGone(new Set());
+    setMoreFailed(false);
+    setError(null);
+    // back / forward: the feed as you left it, no refetch
+    const snap = cameBack() && retryKey === 0 ? snaps.get(cacheKey) : undefined;
+    if (snap) {
+      setPins(snap.pins);
+      setPage(snap.page);
+      setDone(snap.done);
+      setRelated(snap.related);
+      setBusy(false);
+      setSettled(true);
+      return;
+    }
     // stale-while-revalidate: paint the last result for this query instantly
-    const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${fk}`;
     const cached = feedCache.get(cacheKey);
     setPins(cached);
     setPage(1);
     setDone(false);
-    setError(null);
+    setSettled(false);
     setRelated([]);
     setBusy(!cached.length);
-    // board posts are a bonus on the home feed: if the boards are down, the pictures still come
-    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1))).catch(() => [] as Pin[]);
     // searches paint the index half at once; live sources' pictures join at the end when they arrive
     let full = false;
     if (q && !similar && !cached.length) {
@@ -102,26 +132,46 @@ export function Feed({ q }: { q?: string }) {
         })
         .catch(() => {});
     }
-    Promise.all([chan, searchPage(query, 1, mature, showAi, filters)])
-      .then(([c, { pins: s, related: rel }]) => {
+    // board posts lead the home feed, but never hold it up: if the boards are slow,
+    // the open web paints first and board posts join at the end when they come
+    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)).slice(0, 12)).catch(() => [] as Pin[]);
+    const chanSoon = Promise.race([chan, new Promise<null>((r) => setTimeout(() => r(null), 1200))]);
+    let chanShown = false;
+    searchPage(query, 1, mature, showAi, filters)
+      .then(async ({ pins: s, related: rel }) => {
         full = true;
+        const c = await chanSoon;
         if (g !== gen.current) return;
+        chanShown = c !== null;
         setRelated(q && !similar && !TOPICS.includes(q) ? rel : []);
-        // board posts lead the home feed, then the open web
-        const fresh = [...c.slice(0, 12), ...s];
+        const fresh = [...(c ?? []), ...s];
         addPins(fresh);
         if (!s.length) setDone(true);
         feedCache.put(cacheKey, fresh);
       })
       .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
-      .finally(() => g === gen.current && setBusy(false));
-  }, [query, q, mature, showAi, fk]);
+      .finally(() => {
+        if (g !== gen.current) return;
+        setBusy(false);
+        setSettled(true);
+      });
+    void chan.then((c) => {
+      // arrived after the first page was painted: append, don't shove the grid down
+      setTimeout(() => g === gen.current && !chanShown && c.length && addPins(c), 0);
+    });
+  }, [query, q, mature, showAi, fk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // remember this feed for back / forward
+  useEffect(() => {
+    if (pins.length) keepSnap(cacheKey, { pins, page, done, related });
+  }, [pins, page, done, related, cacheKey]);
 
   const more = useCallback(() => {
-    if (busy || done || page >= 8) return;
+    if (busy || done || !settled || page >= MAX_PAGES) return;
     const g = gen.current;
     const next = page + 1;
     setBusy(true);
+    setMoreFailed(false);
     search(query, next, mature, showAi, filters)
       .then((s) => {
         if (g !== gen.current) return;
@@ -129,16 +179,19 @@ export function Feed({ q }: { q?: string }) {
         addPins(s);
         setPage(next);
       })
-      .catch(() => setDone(true))
+      .catch(() => g === gen.current && setMoreFailed(true))
       .finally(() => g === gen.current && setBusy(false));
-  }, [busy, done, page, query, mature, showAi, fk]);
+  }, [busy, done, settled, page, query, mature, showAi, fk]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const hd = !!filters.hd;
   const shape: Shape = filters.shape ?? 'any';
   const shown = useMemo(() => (hd || shape !== 'any' ? pins.filter((p) => passes(p, hd, shape)) : pins), [pins, hd, shape]);
-  const { open, view } = useLightbox(shown);
+  const viewable = useMemo(() => (gone.size ? shown.filter((p) => !gone.has(p.id)) : shown), [shown, gone]);
+  const { open, view } = useLightbox(viewable, more);
+  const hide = useCallback((id: string) => setGone((g) => (g.has(id) ? g : new Set(g).add(id))), []);
   // one visual-duplicate registry per feed (new query = fresh registry)
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
+  const end = done || page >= MAX_PAGES;
   return (
     <>
       <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
@@ -155,18 +208,23 @@ export function Feed({ q }: { q?: string }) {
         {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
         <ScrollRow className="filter-row scroll" label="Filters">
           <div className="seg-mini" role="group" aria-label="Size and shape">
-            <button className={hd ? 'on' : ''} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
+            <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
               HD
             </button>
             {(['any', 'portrait', 'landscape', 'square'] as Shape[]).map((s) => (
-              <button key={s} className={shape === s ? 'on' : ''} onClick={() => setFilters({ ...filters, shape: s === 'any' ? undefined : s })}>
+              <button key={s} className={shape === s ? 'on' : ''} aria-pressed={shape === s} onClick={() => setFilters({ ...filters, shape: s === 'any' ? undefined : s })}>
                 {s === 'any' ? 'All shapes' : s[0].toUpperCase() + s.slice(1)}
               </button>
             ))}
           </div>
           <div className="seg-mini" role="group" aria-label="Kind">
             {(['photo', 'graphic'] as const).map((k) => (
-              <button key={k} className={filters.kind === k ? 'on' : ''} onClick={() => setFilters({ ...filters, kind: filters.kind === k ? undefined : k })}>
+              <button
+                key={k}
+                className={filters.kind === k ? 'on' : ''}
+                aria-pressed={filters.kind === k}
+                onClick={() => setFilters({ ...filters, kind: filters.kind === k ? undefined : k })}
+              >
                 {k === 'photo' ? 'Photo' : 'Graphic'}
               </button>
             ))}
@@ -200,16 +258,38 @@ export function Feed({ q }: { q?: string }) {
           ))}
         </ScrollRow>
       )}
-      {error && <Empty title={error} />}
+      {error && (
+        <Empty title={error}>
+          <button className="btn" onClick={() => setRetryKey((k) => k + 1)}>
+            Try again
+          </button>
+        </Empty>
+      )}
       {!busy && !error && pins.length === 0 && <Empty title={q ? `Nothing for “${q}” yet. Try fewer words, or a related one.` : 'Nothing found.'} />}
-      <Masonry items={shown} aspect={pinAspect} render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(i)} dedupe={dedupe} />} />
+      <Masonry
+        items={shown}
+        aspect={pinAspect}
+        keyOf={pinKey}
+        render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(viewable.indexOf(p))} dedupe={dedupe} onGone={hide} />}
+      />
       {busy && <Spinner />}
       {!busy && pins.length > 0 && shown.length === 0 && <Empty title="Nothing matches these filters yet." />}
-      <Sentinel onHit={more} active={!busy && !done && pins.length > 0} />
+      {!busy && moreFailed && (
+        <p className="feed-end">
+          Couldn’t load more.{' '}
+          <button className="linkish" onClick={more}>
+            Retry
+          </button>
+        </p>
+      )}
+      {!busy && !moreFailed && settled && end && shown.length > 0 && <p className="feed-end">That’s everything for now.</p>}
+      <Sentinel onHit={more} active={!busy && !end && !moreFailed && settled && pins.length > 0} />
       {view}
     </>
   );
 }
+
+const pinKey = (p: Pin) => p.id;
 
 /* =============================== Boards =============================== */
 
@@ -486,6 +566,31 @@ function Post({ p, isOp, onImage }: { p: ChanPost; isOp: boolean; onImage: (i: n
 
 /* ============================== Composer ============================== */
 
+/**
+ * Unsent drafts, per reply box (and one for new threads), kept for the tab's
+ * session: closing the sheet, a stray Escape or switching board loses nothing.
+ */
+type Draft = { message: string; subject: string; files: File[] };
+const drafts = new Map<string, Draft>();
+const draftText = (key: string): Pick<Draft, 'message' | 'subject'> | null => {
+  try {
+    return JSON.parse(sessionStorage.getItem(`oc.draft.${key}`) || 'null');
+  } catch {
+    return null;
+  }
+};
+function keepDraft(key: string, d: Draft) {
+  const empty = !d.message.trim() && !d.subject.trim() && !d.files.length;
+  if (empty) drafts.delete(key);
+  else drafts.set(key, d);
+  try {
+    if (empty) sessionStorage.removeItem(`oc.draft.${key}`);
+    else sessionStorage.setItem(`oc.draft.${key}`, JSON.stringify({ message: d.message, subject: d.subject }));
+  } catch {
+    /* private mode */
+  }
+}
+
 function postPassword() {
   let pw = localStorage.getItem('oc.pp');
   if (!pw) {
@@ -512,10 +617,15 @@ export function Composer({
   initialSubject?: string;
   initialMessage?: string;
 }) {
-  const [message, setMessage] = useState(initialMessage ?? '');
-  const [subject, setSubject] = useState(initialSubject ?? '');
+  // a draft carried in (an image, a collection) wins over the saved one
+  const draftKey = thread ? `r:${board}:${thread}` : 'new';
+  const carried = !!(initialFiles?.length || initialSubject || initialMessage);
+  const saved = carried ? null : (drafts.get(draftKey) ?? draftText(draftKey));
+  const [message, setMessage] = useState(initialMessage ?? saved?.message ?? '');
+  const [subject, setSubject] = useState(initialSubject ?? saved?.subject ?? '');
   const [name, setName] = useState('');
-  const [files, setFiles] = useState<File[]>(initialFiles ?? []);
+  const [files, setFiles] = useState<File[]>(initialFiles ?? drafts.get(draftKey)?.files ?? []);
+  useEffect(() => keepDraft(draftKey, { message, subject, files }), [draftKey, message, subject, files]);
   const [dragging, setDragging] = useState(false);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const addFiles = (more: File[]) => setFiles((cur) => [...cur, ...more.filter((f) => /^(image|video)\//.test(f.type))].slice(0, 4));
@@ -539,14 +649,21 @@ export function Composer({
     };
   }, [thread]);
   const [sending, setSending] = useState(false);
+  // Cmd/Ctrl+Enter submits even while the button is disabled: guard the send itself
+  const sendingRef = useRef(false);
   const [error, setError] = useState<{ message: string; link?: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
-  useEffect(() => () => previews.forEach(URL.revokeObjectURL), [previews]);
+  const [previews, setPreviews] = useState<{ url: string; video: boolean }[]>([]);
+  useEffect(() => {
+    const list = files.map((f) => ({ url: URL.createObjectURL(f), video: f.type.startsWith('video/') }));
+    setPreviews(list);
+    return () => list.forEach((p) => URL.revokeObjectURL(p.url));
+  }, [files]);
 
   async function send(e: FormEvent) {
     e.preventDefault();
-    if (!message.trim() && !files.length) return;
+    if (sendingRef.current || (!message.trim() && !files.length)) return;
+    sendingRef.current = true;
     setSending(true);
     setError(null);
     const form = new FormData();
@@ -562,6 +679,7 @@ export function Composer({
         setMessage('');
         setSubject('');
         setFiles([]);
+        keepDraft(draftKey, { message: '', subject: '', files: [] });
         onPosted(r.postId);
       } else {
         setError({ message: r.message || 'Post failed', link: r.link });
@@ -569,6 +687,7 @@ export function Composer({
     } catch {
       setError({ message: 'Network error — try again.' });
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
@@ -607,9 +726,9 @@ export function Composer({
       />
       {previews.length > 0 && (
         <div className="previews">
-          {previews.map((u, i) => (
-            <div key={u} className="preview">
-              <img src={u} alt="" />
+          {previews.map((p, i) => (
+            <div key={p.url} className="preview">
+              {p.video ? <video src={p.url} muted playsInline preload="metadata" /> : <img src={p.url} alt="" />}
               <button type="button" className="icon" onClick={() => setFiles(files.filter((_, k) => k !== i))} aria-label="Remove">
                 <X size={13} />
               </button>
@@ -648,14 +767,25 @@ export function Composer({
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   useScrollLock();
+  useBackClose(true, onClose);
+  const ref = useRef<HTMLDivElement>(null);
+  useDialogFocus(ref, false);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      // Escape while typing leaves the field first; a second Escape closes
+      const t = e.target as HTMLElement | null;
+      if (t?.closest('input, textarea')) return void t.blur();
+      closeRef.current();
+    };
     addEventListener('keydown', k);
     return () => removeEventListener('keydown', k);
-  }, [onClose]);
+  }, []);
   return (
     <div className="modal-bg" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-label={title}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={title} ref={ref}>
         <div className="modal-head">
           <strong>{title}</strong>
           <button className="icon" onClick={onClose} aria-label="Close">

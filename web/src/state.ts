@@ -1,5 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { auth, type Collection, type Me, type Pin } from './api';
+import { cameBack, restoreScroll, savedScroll } from './history';
+import { merge3 } from './merge';
 
 /* ---------- routing (hash, so it never collides with jschan paths) ---------- */
 
@@ -13,7 +15,15 @@ export type Route =
 export function parseRoute(hash = location.hash): Route {
   if (location.pathname === '/account') return { name: 'account' };
   const [path, qs] = hash.replace(/^#\/?/, '').split('?');
-  const seg = path.split('/').filter(Boolean).map(decodeURIComponent);
+  // a mangled link ("%E0%A4%A") mustn't blank the app
+  const dec = (x: string) => {
+    try {
+      return decodeURIComponent(x);
+    } catch {
+      return x;
+    }
+  };
+  const seg = path.split('/').filter(Boolean).map(dec);
   if (seg[0] === 'saved') return { name: 'saved', collection: seg[1] };
   if (seg[0] === 'boards') return { name: 'boards', board: seg[1] };
   if (seg[0] === 't' && seg[1] && seg[2]) return { name: 'thread', board: seg[1], id: Number(seg[2]) };
@@ -35,8 +45,10 @@ export function useRoute(): Route {
   const [r, setR] = useState(parseRoute);
   useEffect(() => {
     const on = () => {
+      // back / forward returns to where you were; a new page starts at the top
+      const y = cameBack() ? savedScroll() : 0;
       setR(parseRoute());
-      window.scrollTo({ top: 0 });
+      restoreScroll(y);
     };
     addEventListener('hashchange', on);
     return () => removeEventListener('hashchange', on);
@@ -104,17 +116,38 @@ try {
 
 /* ---------- tiny persisted stores ---------- */
 
+/** Set while applying a change made in another tab (so it isn't pushed to the server twice). */
+export let fromOtherTab = false;
+
 function persisted<T>(key: string, initial: T) {
+  const read = (raw: string | null): T => {
+    try {
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      // a stored "null" or a value of the wrong shape falls back to the default
+      if (parsed !== null && Array.isArray(parsed) === Array.isArray(initial) && typeof parsed === typeof initial) return parsed as T;
+    } catch {
+      /* corrupt */
+    }
+    return initial;
+  };
   let value: T = initial;
   try {
-    const raw = localStorage.getItem(key);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
-    // a stored "null" or a value of the wrong shape falls back to the default
-    if (parsed !== null && Array.isArray(parsed) === Array.isArray(initial) && typeof parsed === typeof initial) value = parsed as T;
+    value = read(localStorage.getItem(key));
   } catch {
-    /* private mode or corrupt */
+    /* private mode */
   }
   const subs = new Set<() => void>();
+  // another tab saved, unsaved or edited: follow it instead of overwriting it later
+  addEventListener('storage', (e) => {
+    if (e.key !== key || e.storageArea !== localStorage) return;
+    value = read(e.newValue);
+    fromOtherTab = true;
+    try {
+      subs.forEach((f) => f());
+    } finally {
+      fromOtherTab = false;
+    }
+  });
   return {
     get: () => value,
     set(next: T) {
@@ -190,32 +223,62 @@ export function timeAgo(iso: string): string {
   return new Date(iso).toLocaleDateString();
 }
 
+/** Is this picture saved? One subscription per tile that only fires when its own answer changes. */
+let savedIds = new Set<string>();
+let savedKeys = new Set<string>();
+const indexSaved = () => {
+  const list = savedStore.get();
+  savedIds = new Set(list.map((p) => p.id));
+  savedKeys = new Set(list.flatMap((p) => p.keys ?? []));
+};
+indexSaved();
+savedStore.subscribe(indexSaved);
+export const isSaved = (pin: Pin) => savedIds.has(pin.id) || !!pin.keys?.some((k) => savedKeys.has(k));
+export function useIsSaved(pin: Pin | undefined): boolean {
+  return useSyncExternalStore(savedStore.subscribe, () => !!pin && isSaved(pin));
+}
+
 /* ---------- account session + Saved sync ---------- */
+
+const baseKey = (user: string, what: string) => `oc.sync.${what}.${user}`;
+function readBase(user: string, what: string): Set<string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(baseKey(user, what)) || '[]');
+    return new Set(Array.isArray(v) ? v.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+function writeBase(user: string, what: string, ids: string[]) {
+  try {
+    localStorage.setItem(baseKey(user, what), JSON.stringify(ids));
+  } catch {
+    /* full: the next sync just merges by union */
+  }
+}
 
 let pushTimer: ReturnType<typeof setTimeout> | undefined;
 let syncing = false;
+let lastSync = 0;
 
-export async function signedIn(user: Me | null) {
-  userStore.set(user);
-  if (!user) return;
+async function syncNow(user: Me) {
+  if (syncing) return;
+  syncing = true;
   try {
-    syncing = true;
     const server = await auth.getSaved();
-    const local = savedStore.get();
-    const seen = new Set<string>();
-    const merged = [...local, ...server].filter((p) => p && !seen.has(p.id) && (seen.add(p.id), true));
-    savedStore.set(merged);
-    if (merged.length !== server.length) await auth.putSaved(merged);
-    // collections: union by id, newest edit wins
+    const saved = merge3(savedStore.get().filter(Boolean), server.filter(Boolean), readBase(user.username, 'saved'), (p) => p.id);
+    savedStore.set(saved);
+    if (saved.length !== server.length || saved.some((p, i) => p.id !== server[i]?.id)) await auth.putSaved(saved);
+    writeBase(user.username, 'saved', saved.map((p) => p.id));
+
     const remote = await auth.getCollections();
-    const byId = new Map<string, Collection>();
-    for (const c of [...remote, ...collectionsStore.get()]) {
-      const cur = byId.get(c.id);
-      if (!cur || c.updated > cur.updated) byId.set(c.id, c);
-    }
-    const all = [...byId.values()].sort((a, b) => b.updated - a.updated);
+    const all = merge3(collectionsStore.get(), remote, readBase(user.username, 'coll'), (c) => c.id, (l, r) => (r.updated > l.updated ? r : l)).sort(
+      (a, b) => b.updated - a.updated,
+    );
     collectionsStore.set(all);
     await auth.putCollections(all);
+    writeBase(user.username, 'coll', all.map((c) => c.id));
+    lastSync = Date.now();
   } catch {
     /* offline: keep local */
   } finally {
@@ -223,17 +286,36 @@ export async function signedIn(user: Me | null) {
   }
 }
 
+export async function signedIn(user: Me | null) {
+  userStore.set(user);
+  if (user) await syncNow(user);
+}
+
+// picks up what another device changed when you come back to the tab
+addEventListener('visibilitychange', () => {
+  const user = userStore.get();
+  if (document.visibilityState === 'visible' && user && Date.now() - lastSync > 60_000) void syncNow(user);
+});
+
 savedStore.subscribe(() => {
-  if (syncing || !userStore.get()) return;
+  const user = userStore.get();
+  if (syncing || fromOtherTab || !user) return;
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => void auth.putSaved(savedStore.get()).catch(() => {}), 800);
+  pushTimer = setTimeout(() => {
+    const list = savedStore.get();
+    auth.putSaved(list).then(() => writeBase(user.username, 'saved', list.map((p) => p.id)), () => {});
+  }, 800);
 });
 
 let collTimer: ReturnType<typeof setTimeout> | undefined;
 collectionsStore.subscribe(() => {
-  if (syncing || !userStore.get()) return;
+  const user = userStore.get();
+  if (syncing || fromOtherTab || !user) return;
   clearTimeout(collTimer);
-  collTimer = setTimeout(() => void auth.putCollections(collectionsStore.get()).catch(() => {}), 900);
+  collTimer = setTimeout(() => {
+    const list = collectionsStore.get();
+    auth.putCollections(list).then(() => writeBase(user.username, 'coll', list.map((c) => c.id)), () => {});
+  }, 900);
 });
 
 export function loadSession() {

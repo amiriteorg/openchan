@@ -4,6 +4,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { USER_AGENT, readCapped, safeFetch } from './util';
 import { stripTracking } from '../src/lib/dedupe';
+import { openverseToken } from './sources';
 
 /**
  * Same-origin image proxy with a two-tier cache and on-the-fly resizing.
@@ -414,6 +415,11 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36';
       }
       if (referer) headers.Referer = referer;
+      // Openverse throttles anonymous thumbnail requests hard (429 on most tiles): sign in
+      if (new URL(raw).hostname === 'api.openverse.org') {
+        const token = await openverseToken().catch(() => null);
+        if (token) headers.Authorization = `Bearer ${token}`;
+      }
 
       const res = await safeFetch(raw, {
         headers,
@@ -644,7 +650,7 @@ interface WarmJob {
 const warmQueue: WarmJob[] = [];
 const warmQueued = new Set<string>();
 let warmActive = 0;
-const WARM_CONCURRENCY = 6;
+const WARM_CONCURRENCY = 16;
 const WARM_QUEUE_MAX = 3000;
 const WARM_STALE_MS = 90_000;
 
@@ -671,20 +677,46 @@ export function prefetchImages(jobs: { url: string; any: boolean; width: number 
   pumpWarm();
 }
 
+/**
+ * Warm several hosts side by side: one slow host (archive.org renders each
+ * resize on demand, several seconds apiece) gets a few lanes, never all of them.
+ */
+const WARM_PER_HOST = 5;
+const warmByHost = new Map<string, number>();
+const hostOf = (u: string) => {
+  try {
+    return new URL(u).hostname;
+  } catch {
+    return '';
+  }
+};
+
 function pumpWarm() {
-  while (warmActive < WARM_CONCURRENCY && warmQueue.length) {
-    const j = warmQueue.shift()!;
+  let i = 0;
+  while (warmActive < WARM_CONCURRENCY && i < warmQueue.length) {
+    const j = warmQueue[i];
     const id = `${j.any ? 1 : 0}:${j.width}:${j.url}`;
     if (Date.now() - j.at > WARM_STALE_MS) {
+      warmQueue.splice(i, 1);
       warmQueued.delete(id);
       continue;
     }
+    const host = hostOf(j.url);
+    if ((warmByHost.get(host) ?? 0) >= WARM_PER_HOST) {
+      i++;
+      continue;
+    }
+    warmQueue.splice(i, 1);
     warmActive++;
+    warmByHost.set(host, (warmByHost.get(host) ?? 0) + 1);
     const t = gridTransform(j.width);
     (j.any ? fetchAnyImage(j.url, undefined, t) : fetchProxiedImage(j.url, t))
       .catch(() => null)
       .finally(() => {
         warmActive--;
+        const n = (warmByHost.get(host) ?? 1) - 1;
+        if (n > 0) warmByHost.set(host, n);
+        else warmByHost.delete(host);
         warmQueued.delete(id);
         stats.prefetched++;
         pumpWarm();

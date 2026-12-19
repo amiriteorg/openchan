@@ -8,6 +8,7 @@ import { Account } from './account';
 import { href, loadSession, useRoute } from './state';
 import { TopBar } from './ui';
 import { installViewportVars } from './viewport';
+import { installHistory } from './history';
 
 function App() {
   const route = useRoute();
@@ -34,6 +35,8 @@ installViewportVars();
   const dq = new URLSearchParams(location.search).get('q');
   if (dq && location.pathname === '/' && !location.hash.replace(/^#\/?/, '')) history.replaceState(null, '', href.feed(dq));
 }
+
+installHistory();
 
 createRoot(document.getElementById('app')!).render(
   <StrictMode>

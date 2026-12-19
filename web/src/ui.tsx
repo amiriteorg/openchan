@@ -6,6 +6,7 @@ import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
 import { coarsePointer, useScrollLock } from './viewport';
 import { isZoomed, usePinchZoom } from './zoom';
+import { overlayOpen, useBackClose } from './history';
 import {
   collectionsStore,
   handStore,
@@ -15,10 +16,10 @@ import {
   recentStore,
   rememberSearch,
   samePin,
-  savedStore,
   searchSheetStore,
   showAiStore,
   toggleSaved,
+  useIsSaved,
   userStore,
   useStore,
   type Hand,
@@ -179,7 +180,7 @@ function SearchBox({ q, setQ }: { q: string; setQ: (v: string) => void }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (e.key !== '/' || e.metaKey || e.ctrlKey || t?.closest('input, textarea, [contenteditable]')) return;
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || overlayOpen() || t?.closest('input, textarea, [contenteditable]')) return;
       e.preventDefault();
       input.current?.focus();
       input.current?.select();
@@ -278,6 +279,9 @@ function SearchSheet({ initial }: { initial: string }) {
   const suggestions = useSuggestions(q, q !== initial);
   const close = () => searchSheetStore.set(false);
   useScrollLock();
+  useBackClose(true, close);
+  const ref = useRef<HTMLDivElement>(null);
+  useDialogFocus(ref, false);
   const go = (s?: string) => {
     if (s) rememberSearch(s);
     close();
@@ -290,7 +294,7 @@ function SearchSheet({ initial }: { initial: string }) {
   }, []);
   return (
     <div className="sheet-bg" onClick={(e) => e.target === e.currentTarget && close()}>
-      <div className="sheet search-sheet" role="dialog" aria-label="Search">
+      <div className="sheet search-sheet" role="dialog" aria-modal="true" aria-label="Search" ref={ref}>
         <form
           className="sheet-search"
           onSubmit={(e) => {
@@ -322,15 +326,17 @@ function SearchSheet({ initial }: { initial: string }) {
           )}
         </form>
         {suggestions.length > 0 && (
-          <ul className="sheet-suggest" role="listbox" aria-label="Suggestions">
+          <ul className="sheet-suggest" aria-label="Suggestions">
             {suggestions.map((s) => (
-              <li key={s} role="option" aria-selected={false}>
-                <button onClick={() => go(s)}>
+              <li key={s}>
+                <button className="sg-go" onClick={() => go(s)}>
                   <Search size={16} />
                   <span>
                     <Completion text={s} typed={q} />
                   </span>
-                  <ArrowUpRight size={16} className="fill-in" onClick={(e) => (e.stopPropagation(), setQ(`${s} `))} aria-label={`Use ${s}`} />
+                </button>
+                <button className="icon ghost fill-in" onClick={() => setQ(`${s} `)} aria-label={`Add “${s}” and keep typing`}>
+                  <ArrowUpRight size={16} />
                 </button>
               </li>
             ))}
@@ -378,6 +384,7 @@ function AccountMenu() {
   const ref = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   useScrollLock(open && mobile);
+  useBackClose(open && mobile, () => setOpen(false));
   useEffect(() => {
     if (!open) return;
     const close = (e: Event) => {
@@ -396,7 +403,7 @@ function AccountMenu() {
   }, [open]);
 
   const body = (
-    <div className={mobile ? 'sheet menu-sheet' : 'menu-pop'} role="menu" ref={popRef}>
+    <div className={mobile ? 'sheet menu-sheet' : 'menu-pop'} role="dialog" aria-label="Account and settings" ref={popRef}>
       {user ? (
         <a className="menu-item head" href={href.account()}>
           <strong>@{user.username}</strong>
@@ -438,12 +445,12 @@ function AccountMenu() {
           </span>
         </div>
       ) : (
-        <button className="menu-item switch-row" onClick={() => (mature ? matureStore.set(false) : setAsk(true))} role="menuitemcheckbox" aria-checked={mature}>
+        <button className="menu-item switch-row" onClick={() => (mature ? matureStore.set(false) : setAsk(true))} role="switch" aria-checked={mature}>
           <span>Adult content</span>
           <span className={`switch${mature ? ' on' : ''}`} />
         </button>
       )}
-      <button className="menu-item switch-row" onClick={() => showAiStore.set(!showAi)} role="menuitemcheckbox" aria-checked={showAi}>
+      <button className="menu-item switch-row" onClick={() => showAiStore.set(!showAi)} role="switch" aria-checked={showAi}>
         <span>
           AI-generated images
           <span className="dim small"> {showAi ? 'shown, marked' : 'hidden'}</span>
@@ -476,16 +483,24 @@ function AccountMenu() {
 
 /* ---------- masonry ---------- */
 
+/**
+ * Columns, shortest first. With `keyOf`, a picture keeps its column for as
+ * long as it's in the list: a tile that drops out (failed to load, a
+ * duplicate) leaves its own column a little shorter instead of reshuffling
+ * every picture after it, and the next page fills the short column first.
+ */
 export function Masonry<T>({
   items,
   aspect,
   render,
   min = 220,
+  keyOf,
 }: {
   items: T[];
   aspect: (t: T) => number;
   render: (t: T, i: number) => ReactNode;
   min?: number;
+  keyOf?: (t: T) => string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(() => Math.min(innerWidth, 1600));
@@ -498,19 +513,34 @@ export function Masonry<T>({
   }, []);
   const gap = width < 640 ? 6 : 10;
   const cols = Math.max(2, Math.floor((width + gap) / ((width < 640 ? 150 : min) + gap)));
+  const placed = useRef<{ cols: number; at: Map<string, number> }>({ cols, at: new Map() });
   const columns = useMemo(() => {
     const colW = (width - gap * (cols - 1)) / cols;
     const h = new Array(cols).fill(0);
     const out: { t: T; i: number }[][] = Array.from({ length: cols }, () => []);
+    const memo = placed.current;
+    const keys = keyOf ? items.map(keyOf) : [];
+    // a new column count, or a mostly different list (new filters): lay out afresh
+    const kept = keyOf ? keys.filter((k) => memo.at.has(k)).length : 0;
+    if (!keyOf || memo.cols !== cols || kept < memo.at.size * 0.7) {
+      memo.cols = cols;
+      memo.at = new Map();
+    }
+    const next = new Map<string, number>();
     items.forEach((t, i) => {
       const a = Math.min(2.4, Math.max(0.45, aspect(t) || 1));
-      let c = 0;
-      for (let k = 1; k < cols; k++) if (h[k] < h[c] - 1) c = k;
+      let c = keyOf ? (memo.at.get(keys[i]) ?? -1) : -1;
+      if (c < 0) {
+        c = 0;
+        for (let k = 1; k < cols; k++) if (h[k] < h[c] - 1) c = k;
+      }
+      if (keyOf) next.set(keys[i], c);
       out[c].push({ t, i });
       h[c] += colW / a + gap;
     });
+    memo.at = next;
     return out;
-  }, [items, cols, width, gap, aspect]);
+  }, [items, cols, width, gap, aspect, keyOf]);
   return (
     <div ref={ref} className="masonry" style={{ gap }}>
       {columns.map((col, c) => (
@@ -531,37 +561,56 @@ export function Tile({
   index,
   onOpen,
   dedupe,
+  onGone,
 }: {
   pin: Pin;
   index: number;
   onOpen: () => void;
   /** visual near-duplicate check (feed only): true hides this tile */
   dedupe?: (id: string, h: bigint | null) => boolean;
+  /** told when this tile hides itself (broken image, duplicate), so the viewer skips it too */
+  onGone?: (id: string) => void;
 }) {
-  const saved = useStore(savedStore).some((p) => samePin(p, pin));
+  const saved = useIsSaved(pin);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  // one quiet retry: a slow source often answers the second time (the proxy kept working on it)
+  const [attempt, setAttempt] = useState(0);
+  const gone = () => {
+    setFailed(true);
+    onGone?.(pin.id);
+  };
   if (failed) return null;
+  const retry = attempt ? `${pin.thumb.includes('?') ? '&' : '?'}retry=${attempt}` : '';
   return (
     <figure
       className="tile"
+      data-pin={pin.id}
       style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
     >
       <button
         className="hit"
         onClick={onOpen}
-        aria-label={pin.title}
-        // the viewer image starts loading on intent: a hovering mouse or a finger touching down
+        aria-label={pin.title || 'Image'}
+        // the viewer image starts loading on intent: a hovering mouse, or a finger that rests
+        // (not one that's scrolling past: the browser cancels the pointer when a scroll starts)
         onPointerEnter={(e) => {
           if (e.pointerType !== 'mouse') return;
           const t = setTimeout(() => warmFull(pin), 120);
           e.currentTarget.addEventListener('pointerleave', () => clearTimeout(t), { once: true });
         }}
-        onTouchStart={() => warmFull(pin)}
+        onPointerDown={(e) => {
+          if (e.pointerType === 'mouse') return;
+          const el = e.currentTarget;
+          const t = setTimeout(() => warmFull(pin), 90);
+          const stop = () => clearTimeout(t);
+          el.addEventListener('pointercancel', stop, { once: true });
+          el.addEventListener('pointerleave', stop, { once: true });
+        }}
       >
         <img
-          src={pin.thumb}
-          srcSet={pin.srcset}
+          src={pin.thumb + retry}
+          srcSet={retry ? undefined : pin.srcset}
           sizes={GRID_SIZES}
           alt=""
           loading={index < 8 ? 'eager' : 'lazy'}
@@ -569,10 +618,13 @@ export function Tile({
           decoding="async"
           className={loaded ? 'in' : ''}
           onLoad={(e) => {
-            if (dedupe && dedupe(pin.id, hashImage(e.currentTarget))) return setFailed(true);
+            if (dedupe && dedupe(pin.id, hashImage(e.currentTarget))) return gone();
             setLoaded(true);
           }}
-          onError={() => setFailed(true)}
+          onError={() => {
+            if (attempt >= 1) return gone();
+            setTimeout(() => setAttempt((a) => a + 1), 1500);
+          }}
         />
       </button>
       {pin.ai === 'ai' || pin.ai === 'likely' ? (
@@ -589,6 +641,7 @@ export function Tile({
           className={`icon save${saved ? ' on' : ''}`}
           onClick={() => toggleSaved(pin)}
           aria-label={saved ? 'Unsave' : 'Save'}
+          aria-pressed={saved}
         >
           <Bookmark size={15} fill={saved ? 'currentColor' : 'none'} />
         </button>
@@ -634,7 +687,7 @@ function LbImage({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSPropert
  * it's open (a page loads, you unsave it in Library), the same picture stays on
  * screen, and one that left the list stays viewable where it was.
  */
-export function useLightbox(pins: Pin[]) {
+export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
   const [cur, setCur] = useState<{ pin: Pin; i: number } | null>(null);
   const open = useCallback((i: number) => pins[i] && setCur({ pin: pins[i], i }), [pins]);
   let view: ReactNode = null;
@@ -647,12 +700,60 @@ export function useLightbox(pins: Pin[]) {
       <Lightbox
         pins={list}
         index={index}
-        onIndex={(n) => list[n] && setCur({ pin: list[n], i: n })}
-        onClose={() => setCur(null)}
+        onIndex={(n) => {
+          if (!list[n]) return;
+          setCur({ pin: list[n], i: n });
+          // swiping towards the end of what's loaded: fetch the next page
+          if (n >= list.length - 4) onNearEnd?.();
+        }}
+        onClose={() => {
+          const id = cur.pin.id;
+          setCur(null);
+          // leave the grid where the last picture viewed is
+          requestAnimationFrame(() => document.querySelector(`[data-pin="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }));
+        }}
       />
     );
   }
   return { open, view };
+}
+
+/**
+ * Keyboard focus for a dialog: moves in when it opens (to `first`, or the
+ * dialog itself), cycles inside on Tab, and goes back where it was on close.
+ */
+export function useDialogFocus(ref: { current: HTMLElement | null }, focusFirst = true) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const before = document.activeElement as HTMLElement | null;
+    const focusables = () =>
+      Array.from(el.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), input:not([disabled]), textarea, select, [tabindex]:not([tabindex="-1"])')).filter(
+        (n) => n.offsetParent !== null || n === document.activeElement,
+      );
+    if (!el.contains(document.activeElement)) {
+      if (focusFirst) (el.querySelector<HTMLElement>('[data-autofocus]') ?? el).focus({ preventScroll: true });
+    }
+    const trap = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const f = focusables();
+      if (!f.length) return;
+      const first = f[0];
+      const last = f[f.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !el.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !el.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', trap);
+    return () => {
+      document.removeEventListener('keydown', trap);
+      if (before && document.contains(before)) before.focus({ preventScroll: true });
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
 function Lightbox({
@@ -667,27 +768,32 @@ function Lightbox({
   onClose: () => void;
 }) {
   const pin = pins[index];
-  const saved = useStore(savedStore).some((p) => !!pin && samePin(p, pin));
+  const saved = useIsSaved(pin);
   const prev = () => index > 0 && onIndex(index - 1);
   const next = () => index < pins.length - 1 && onIndex(index + 1);
   const lbRef = useRef<HTMLDivElement>(null);
   // pinch (touch, trackpad), ctrl+scroll, + / - / 0 keys; resets on every new picture
   const { zoom, zoomRef, set: setZoom, step, consumeDrag } = usePinchZoom(lbRef, pin?.id);
   const zoomed = isZoomed(zoom);
+  // one listener for the viewer's life; it reads the latest handlers through a ref
+  const keys = useRef<(e: KeyboardEvent) => void>(() => {});
+  keys.current = (e) => {
+    if ((e.target as HTMLElement | null)?.closest('input, textarea')) return;
+    if (e.key === 'Escape') onClose();
+    if (e.key === 'ArrowLeft') prev();
+    if (e.key === 'ArrowRight') next();
+    if (e.key === '+' || e.key === '=') step(1.6);
+    if (e.key === '-') step(1 / 1.6);
+    if (e.key === '0') setZoom({ s: 1, x: 0, y: 0 });
+  };
   useEffect(() => {
-    const k = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement | null)?.closest('input, textarea')) return;
-      if (e.key === 'Escape') onClose();
-      if (e.key === 'ArrowLeft') prev();
-      if (e.key === 'ArrowRight') next();
-      if (e.key === '+' || e.key === '=') step(1.6);
-      if (e.key === '-') step(1 / 1.6);
-      if (e.key === '0') setZoom({ s: 1, x: 0, y: 0 });
-    };
+    const k = (e: KeyboardEvent) => keys.current(e);
     addEventListener('keydown', k);
     return () => removeEventListener('keydown', k);
-  });
+  }, []);
   useScrollLock();
+  useBackClose(true, onClose);
+  useDialogFocus(lbRef);
   // the picture gets whatever room the caption bar leaves (it wraps on iPad, grows with tags)
   const barRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -712,6 +818,10 @@ function Lightbox({
     <div
       ref={lbRef}
       className={`lb${zoomed ? ' zoomed' : ''}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label={pin.title || 'Image viewer'}
+      tabIndex={-1}
       onClick={(e) => e.target === e.currentTarget && onClose()}
       onTouchStart={(e) => {
         // two fingers or a zoomed picture: that's pinch / pan, not a swipe
@@ -808,7 +918,7 @@ function Lightbox({
           )}
         </div>
         <div className="lb-actions">
-          <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)}>
+          <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)} aria-pressed={saved}>
             <Bookmark size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save'}
           </button>
           <CollectMenu pin={pin} />
@@ -923,7 +1033,7 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 }
 
 export function Spinner() {
-  return <div className="spin" aria-label="Loading" />;
+  return <div className="spin" role="status" aria-label="Loading" />;
 }
 
 /** "Collect" in the lightbox: add to / remove from any collection, or start one. */
@@ -932,6 +1042,17 @@ function CollectMenu({ pin }: { pin: Pin }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const inAny = collections.some((c) => c.pins.some((p) => samePin(p, pin)));
+  useEffect(() => {
+    if (!open) return;
+    // capture: runs before the viewer's own Escape, and stops it
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setOpen(false);
+    };
+    addEventListener('keydown', k, true);
+    return () => removeEventListener('keydown', k, true);
+  }, [open]);
   return (
     <div className="collect">
       <button className={`btn${inAny ? ' on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open}>
