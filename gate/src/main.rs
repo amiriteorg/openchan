@@ -5,8 +5,9 @@
 //!     straight from `static/` (nginx `try_files` semantics, ported);
 //!   * proxies everything else to the jschan backend (HTTP/1.1, websocket
 //!     upgrades for socket.io live threads);
-//!   * buffers multipart posts to `/forms/*` and checks every file against a
-//!     SHA-256 + perceptual-hash blocklist before jschan sees it;
+//!   * buffers multipart posts (the `/forms/*` uploads) and checks every file
+//!     against a SHA-256 + perceptual-hash blocklist before jschan sees it,
+//!     refusing any body it can't parse;
 //!   * replaces client identity with a keyed pseudonymous IPv6 (see ident.rs),
 //!     so no real address reaches the engine, and writes no access log.
 
@@ -318,24 +319,29 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
     }
 
     // default: backend (uploads are scanned on the way)
-    let is_upload = req.method() == Method::POST
-        && decoded.starts_with("/forms/")
-        && req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"));
-    let resp = if is_upload { scanned_upload(&app, req, &decoded).await } else { proxy(&app, req).await };
+    let resp = if is_upload(req.method(), req.headers()) { scanned_upload(&app, req, &decoded).await } else { proxy(&app, req).await };
     finish(resp, Cache::Passthrough)
 }
 
-/// Turn a decoded URL path into a safe relative path (no `..`, no root escape).
+/// Any body bound for jschan that so much as mentions multipart is an upload,
+/// whatever the path or its case (express routes case-insensitively); it must
+/// then parse as multipart/form-data or it's refused.
+fn is_upload(method: &Method, headers: &HeaderMap) -> bool {
+    method != Method::GET
+        && method != Method::HEAD
+        && headers
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .any(|v| String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase().contains("multipart"))
+}
+
 /** The /api reads anyone may make: what the web app and the public boards use. */
 fn public_api_read(path: &str) -> bool {
     matches!(path, "/api/search" | "/api/suggest" | "/api/img" | "/api/sources" | "/api/health")
         || path.starts_with("/api/public/")
 }
 
+/// Turn a decoded URL path into a safe relative path (no `..`, no root escape).
 fn safe_rel(decoded: &str) -> Option<String> {
     let p = Path::new(decoded.trim_start_matches('/'));
     let mut out = PathBuf::new();
@@ -557,40 +563,44 @@ async fn scanned_upload(app: &App, req: Request, decoded: &str) -> Response {
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| multer::parse_boundary(v).ok());
+    // Fail closed: what we can't parse, or can't read as sent, jschan never sees.
+    let bad = |msg| deny(wants_json, StatusCode::BAD_REQUEST, "Upload rejected", msg);
+    let Some(boundary) = boundary else { return bad("That post isn't a valid form upload.") };
+    let encoded = req
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    if encoded {
+        return bad("Compressed uploads aren't accepted.");
+    }
     let (parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, app.max_upload).await else {
         return deny(wants_json, StatusCode::PAYLOAD_TOO_LARGE, "Upload too large", "That post is larger than this server accepts.");
     };
-    if let Some(boundary) = boundary {
-        match scan::multipart_files(bytes.clone(), boundary).await {
-            Ok(files) => {
-                let scanner = app.scanner.clone();
-                let target = decoded.to_string();
-                let blocked = tokio::task::spawn_blocking(move || {
-                    files.iter().any(|(_, data)| {
-                        let v = scanner.check(data);
-                        if v.blocked_by.is_some() {
-                            scanner.record_block(&target, &v);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                })
-                .await
-                .unwrap_or(true);
-                if blocked {
-                    return deny(
-                        wants_json,
-                        StatusCode::FORBIDDEN,
-                        "Upload rejected",
-                        "A file in this post matches a blocked-content hash list. The post was not accepted.",
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::debug!(error = %e, "multipart parse failed; letting backend decide");
-            }
+    let form = match scan::multipart_parts(bytes.clone(), boundary).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!(error = %e, "multipart parse failed; refused");
+            return bad("That post couldn't be read. Try again.");
+        }
+    };
+    match app.scanner.scan(decoded.to_string(), form).await {
+        scan::Outcome::Clean => {}
+        scan::Outcome::Blocked => {
+            return deny(
+                wants_json,
+                StatusCode::FORBIDDEN,
+                "Upload rejected",
+                "A file in this post matches a blocked-content hash list. The post was not accepted.",
+            );
+        }
+        scan::Outcome::TooLarge => {
+            return deny(
+                wants_json,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Image too large",
+                "An image in this post is over 50 megapixels or 16384 pixels on a side. Resize it and try again.",
+            );
         }
     }
     proxy(app, Request::from_parts(parts, Body::from(bytes))).await
@@ -755,6 +765,23 @@ mod tests {
         assert!(RE_PRIVATE.is_match("/globalmanage/settings.html"));
         assert!(RE_PRIVATE.is_match("/account.html"));
         assert!(!RE_PRIVATE.is_match("/b/index.html"));
+    }
+
+    #[test]
+    fn multipart_bodies_are_uploads() {
+        let h = |ct: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            h
+        };
+        assert!(is_upload(&Method::POST, &h("multipart/form-data; boundary=x")));
+        assert!(is_upload(&Method::POST, &h("Multipart/Form-Data; boundary=x")));
+        // no boundary, or a subtype multer won't parse: still an upload, so refused
+        assert!(is_upload(&Method::POST, &h("multipart/form-data")));
+        assert!(is_upload(&Method::PUT, &h("multipart/mixed; boundary=x")));
+        assert!(!is_upload(&Method::POST, &h("application/x-www-form-urlencoded")));
+        assert!(!is_upload(&Method::GET, &h("multipart/form-data; boundary=x")));
+        assert!(!is_upload(&Method::POST, &HeaderMap::new()));
     }
 
     #[test]

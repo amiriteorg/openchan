@@ -8,8 +8,15 @@
 //! * Sessions: 256-bit random token in an HttpOnly/Secure/SameSite=Lax cookie;
 //!   only its SHA-256 is stored. 30-day lifetime.
 //! * Every state-changing request must be JSON with a same-site Origin, and is
-//!   rate limited per network cell and per username. Anubis (proof-of-work)
-//!   sits in front of the sign-up / sign-in endpoints.
+//!   rate limited per network cell. Password guesses are capped per (username,
+//!   cell) with a looser per-username backstop, so nobody can lock an owner out
+//!   from another network. Passkeys can't be guessed, so passkey sign-in only
+//!   has the per-cell limit and stays open when passwords are locked. Anubis
+//!   (proof-of-work) sits in front of the sign-up / sign-in endpoints.
+//! * Admins (GATE_ADMIN_USERS) are matched by username, so those names can't
+//!   be registered through the API: the admin account is created once with
+//!   GATE_ADMIN_BOOTSTRAP=1 set, which is then removed. Otherwise an unclaimed
+//!   (or deleted) admin name would be free for anyone to take.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,6 +39,10 @@ use webauthn_rs::prelude::*;
 const COOKIE: &str = "oc_session";
 const SESSION_DAYS: i64 = 30;
 const PENDING_TTL: Duration = Duration::from_secs(300);
+/// Password sign-in: tries per (username, cell), and per username overall.
+const LOGIN_PER_CELL: usize = 10;
+const LOGIN_PER_USER: usize = 100;
+const LOGIN_WINDOW: Duration = Duration::from_secs(900);
 const RESERVED: &[&str] = &["admin", "administrator", "root", "mod", "mods", "moderator", "openchan", "ochan", "anonymous", "anon", "system", "staff", "support", "jschan"];
 
 struct PendingReg {
@@ -59,6 +70,8 @@ pub struct Auth {
     limits: Mutex<HashMap<String, Vec<Instant>>>,
     dummy_hash: String,
     admins: Vec<String>,
+    /// GATE_ADMIN_BOOTSTRAP=1: admin-listed names may be registered.
+    admin_bootstrap: bool,
 }
 
 fn now() -> i64 {
@@ -148,7 +161,29 @@ fn valid_password(pw: &str, username: &str) -> Result<(), &'static str> {
 
 impl Auth {
     pub fn open(db_path: &Path, hosts: &[&str]) -> anyhow_like::Result<Arc<Self>> {
-        let conn = Connection::open(db_path)?;
+        let admins = std::env::var("GATE_ADMIN_USERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let bootstrap = std::env::var("GATE_ADMIN_BOOTSTRAP").is_ok_and(|v| v == "1");
+        if bootstrap {
+            tracing::warn!("GATE_ADMIN_BOOTSTRAP is set: admin names can be registered; unset it once the admin account exists");
+        }
+        let me = Arc::new(Self::build(Connection::open(db_path)?, hosts, admins, bootstrap)?);
+        let sweeper = me.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                t.tick().await;
+                sweeper.sweep();
+            }
+        });
+        Ok(me)
+    }
+
+    fn build(conn: Connection, hosts: &[&str], admins: Vec<String>, admin_bootstrap: bool) -> anyhow_like::Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS users(
@@ -179,7 +214,7 @@ impl Auth {
             rps.insert(host.to_string(), rp);
             allowed_origins.push(format!("https://{host}"));
         }
-        let me = Arc::new(Auth {
+        Ok(Auth {
             db: Mutex::new(conn),
             rps,
             allowed_origins,
@@ -187,22 +222,9 @@ impl Auth {
             pending_auth: Mutex::new(HashMap::new()),
             limits: Mutex::new(HashMap::new()),
             dummy_hash: hash_password(&random_hex(16)),
-            admins: std::env::var("GATE_ADMIN_USERS")
-                .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
-        });
-        let sweeper = me.clone();
-        tokio::spawn(async move {
-            let mut t = tokio::time::interval(Duration::from_secs(600));
-            loop {
-                t.tick().await;
-                sweeper.sweep();
-            }
-        });
-        Ok(me)
+            admins,
+            admin_bootstrap,
+        })
     }
 
     fn sweep(&self) {
@@ -222,6 +244,55 @@ impl Auth {
         }
         v.push(Instant::now());
         true
+    }
+
+    /// Charge one hit to every key, or to none if any is over its budget.
+    /// Charging up front means a burst of parallel guesses can't all slip in
+    /// before the first failure is counted.
+    fn allow_all(&self, keys: &[(&str, usize)], window: Duration) -> bool {
+        let mut m = self.limits.lock().unwrap();
+        for (k, max) in keys {
+            let v = m.entry(k.to_string()).or_default();
+            v.retain(|t| t.elapsed() < window);
+            if v.len() >= *max {
+                return false;
+            }
+        }
+        for (k, _) in keys {
+            m.entry(k.to_string()).or_default().push(Instant::now());
+        }
+        true
+    }
+
+    /// Give back the latest hit on a key (a try that turned out fine).
+    fn refund(&self, key: &str) {
+        if let Some(v) = self.limits.lock().unwrap().get_mut(key) {
+            v.pop();
+        }
+    }
+
+    fn login_keys(username: &str, cell: &str) -> (String, String) {
+        (format!("pw-cell:{cell}:{username}"), format!("pw-user:{username}"))
+    }
+
+    /// One password try for `username` from `cell`. Only failures should
+    /// count, so a correct password is refunded with `login_ok`.
+    fn login_allowed(&self, username: &str, cell: &str) -> bool {
+        let (c, u) = Self::login_keys(username, cell);
+        self.allow_all(&[(&c, LOGIN_PER_CELL), (&u, LOGIN_PER_USER)], LOGIN_WINDOW)
+    }
+
+    fn login_ok(&self, username: &str, cell: &str) {
+        let (c, u) = Self::login_keys(username, cell);
+        self.refund(&c);
+        self.refund(&u);
+    }
+
+    /// A new account may take this name: free, and not an admin name (unless
+    /// bootstrapping). Callers answer "taken" either way, so the admin list
+    /// isn't revealed.
+    fn name_open(&self, username: &str) -> bool {
+        (self.admin_bootstrap || !self.is_admin_name(username)) && !self.username_taken(username)
     }
 
     fn rp(&self, host: &str) -> Option<&Webauthn> {
@@ -415,7 +486,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             if let Err(e) = valid_password(&c.password, &username) {
                 return fail(StatusCode::BAD_REQUEST, e);
             }
-            if auth.username_taken(&username) {
+            if !auth.name_open(&username) {
                 return fail(StatusCode::CONFLICT, "That username is taken.");
             }
             let pw = c.password.clone();
@@ -431,7 +502,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
         ("POST", "/auth/login") => {
             let Ok(c) = serde_json::from_slice::<Creds>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
             let username = c.username.trim().to_ascii_lowercase();
-            if !auth.allow(&format!("login:{username}"), 10, Duration::from_secs(900)) {
+            if !auth.login_allowed(&username, cell) {
                 return fail(StatusCode::TOO_MANY_REQUESTS, "Too many attempts for this account. Wait 15 minutes.");
             }
             let row: Option<(String, Option<String>)> = auth
@@ -450,6 +521,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
             let good = tokio::task::spawn_blocking(move || verify_password(&pw, &phc)).await.unwrap();
             match (good, id) {
                 (true, Some(id)) => {
+                    auth.login_ok(&username, cell);
                     let token = auth.new_session(&id);
                     with_cookie(ok(auth.me_json(&id)), session_cookie(&token))
                 }
@@ -507,7 +579,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                         Ok(n) => n,
                         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
                     };
-                    if auth.username_taken(&name) {
+                    if !auth.name_open(&name) {
                         return fail(StatusCode::CONFLICT, "That username is taken.");
                     }
                     (Uuid::new_v4(), name, false, None)
@@ -544,7 +616,7 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
                 Err(_) => return fail(StatusCode::BAD_REQUEST, "The passkey could not be verified."),
             };
             let uid = p.user_id.to_string();
-            if !p.existing && auth.create_user(&uid, &p.username, None).is_err() {
+            if !p.existing && (!auth.name_open(&p.username) || auth.create_user(&uid, &p.username, None).is_err()) {
                 return fail(StatusCode::CONFLICT, "That username is taken.");
             }
             let cred = serde_json::to_value(passkey.cred_id()).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
@@ -566,10 +638,9 @@ pub async fn handle(auth: &Arc<Auth>, req: Request, path: &str, host: &str, cell
 
         ("POST", "/auth/passkey/login/start") => {
             let Ok(u) = serde_json::from_slice::<UsernameOnly>(&body) else { return fail(StatusCode::BAD_REQUEST, "Bad request.") };
+            // no per-username budget: nothing here can be guessed, and one
+            // would let anyone lock the owner out (the per-cell limit applies)
             let username = u.username.trim().to_ascii_lowercase();
-            if !auth.allow(&format!("login:{username}"), 10, Duration::from_secs(900)) {
-                return fail(StatusCode::TOO_MANY_REQUESTS, "Too many attempts for this account. Wait 15 minutes.");
-            }
             let uid: Option<String> = auth
                 .db
                 .lock()
@@ -738,6 +809,89 @@ mod tests {
         assert!(valid_username("ab").is_err());
         assert!(valid_username("admin").is_err());
         assert!(valid_username("with space").is_err());
+    }
+
+    fn test_auth(admins: &[&str], bootstrap: bool) -> Arc<Auth> {
+        let admins = admins.iter().map(|s| s.to_string()).collect();
+        Arc::new(Auth::build(Connection::open_in_memory().unwrap(), &["openchan.app"], admins, bootstrap).unwrap())
+    }
+
+    fn post(path: &str, body: Value) -> Request {
+        Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::ORIGIN, "https://openchan.app")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[test]
+    fn admin_names_need_bootstrap() {
+        let a = test_auth(&["boss_x"], false);
+        assert!(!a.name_open("boss_x"));
+        assert!(a.name_open("alice"));
+        a.create_user("u1", "alice", None).unwrap();
+        assert!(!a.name_open("alice"));
+        let b = test_auth(&["boss_x"], true);
+        assert!(b.name_open("boss_x"));
+    }
+
+    #[tokio::test]
+    async fn admin_names_refused_on_every_sign_up_path() {
+        let a = test_auth(&["boss_x"], false);
+        let pw = json!({ "username": "Boss_X", "password": "long enough secret" });
+        let r = handle(&a, post("/auth/register", pw), "/auth/register", "openchan.app", "c1").await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let pk = json!({ "username": "boss_x" });
+        let r = handle(&a, post("/auth/passkey/register/start", pk), "/auth/passkey/register/start", "openchan.app", "c1").await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(!a.username_taken("boss_x"));
+        // an ordinary name still signs up
+        let ok = json!({ "username": "alice", "password": "long enough secret" });
+        let r = handle(&a, post("/auth/register", ok), "/auth/register", "openchan.app", "c1").await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn login_lockout_is_per_cell() {
+        let a = test_auth(&[], false);
+        for _ in 0..LOGIN_PER_CELL {
+            assert!(a.login_allowed("victim", "attacker"));
+        }
+        assert!(!a.login_allowed("victim", "attacker"));
+        // the owner, from their own network, is unaffected
+        assert!(a.login_allowed("victim", "home"));
+        // a correct password doesn't use up the budget
+        for _ in 0..LOGIN_PER_CELL * 2 {
+            assert!(a.login_allowed("victim", "home"));
+            a.login_ok("victim", "home");
+        }
+    }
+
+    #[tokio::test]
+    async fn password_lockout_leaves_passkeys_open() {
+        let a = test_auth(&[], false);
+        while a.login_allowed("victim", "attacker") {}
+        let pk = json!({ "username": "victim" });
+        let r = handle(&a, post("/auth/passkey/login/start", pk), "/auth/passkey/login/start", "openchan.app", "attacker").await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST); // "no passkey", not 429
+        let pw = json!({ "username": "victim", "password": "whatever at all" });
+        let r = handle(&a, post("/auth/login", pw), "/auth/login", "openchan.app", "attacker").await;
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn login_has_a_per_user_backstop() {
+        let a = test_auth(&[], false);
+        // 100 guesses spread over 10 cells hit the per-username ceiling
+        for i in 0..LOGIN_PER_USER {
+            assert!(a.login_allowed("victim", &format!("cell{}", i % 10)));
+        }
+        assert!(!a.login_allowed("victim", "fresh"));
+        // other accounts are unaffected, and a refused try charges nothing
+        assert!(a.login_allowed("other", "fresh"));
+        assert_eq!(a.limits.lock().unwrap().get("pw-cell:fresh:victim").map_or(0, Vec::len), 0);
     }
 
     #[test]
