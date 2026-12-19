@@ -109,7 +109,8 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
       const t = opts.topic;
       const onTopic =
         // stored topic labels can't vouch for themselves (they may come from an older, looser tagger)
-        itemTopicScore(t, it, hostOf(it), 'indexedAt' in it) >= 1 ||
+        // (a broad word alone, half weight, still gets in: it's ranked below the clear matches)
+        itemTopicScore(t, it, hostOf(it), 'indexedAt' in it || !!(it as { indexed?: boolean }).indexed) >= 0.5 ||
         (it.source === 'arena' && !!t.arena?.some((ch) => it.via === `#${ch}`)) ||
         (!!t.visual && KEYWORD_SOURCES_TRUSTED_FOR_VISUAL.has(it.source)) ||
         it.source === 'polyhaven';

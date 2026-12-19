@@ -1,5 +1,5 @@
 import type { IndexedImage, WebImage } from '../src/types';
-import { topicScore, type Topic } from '../src/lib/categories';
+import { itemTopicScore, topicScore, type Topic } from '../src/lib/categories';
 
 /**
  * One ordering for a results page, live and indexed alike.
@@ -97,22 +97,29 @@ export function scoreResult(it: WebImage, ctx: RerankContext, terms = queryTerms
       for (const c of colours) if (q.tags.includes(c === 'gray' ? 'grey' : c)) s += terms.length === 1 ? 3 : 1.5;
     }
   }
+  // a design discipline: how clearly a picture is about it leads, how big or sharp it is follows
+  // (otherwise a 6000 px museum scan of a glass flask outranks a real packaging design)
+  const design = !!ctx.topic?.design;
   if (ctx.topic) {
-    s += Math.min(3, topicScore(ctx.topic, text, ctx.hostOf?.(it)));
+    // index rows carry topic labels our own tagger added: they can't vouch for themselves
+    const indexed = 'indexedAt' in it || !!(it as { indexed?: boolean }).indexed;
+    const fit = itemTopicScore(ctx.topic, it, ctx.hostOf?.(it), indexed);
+    s += design ? 1.6 * Math.min(4, fit) : Math.min(3, fit);
     if (it.source === 'arena' && ctx.topic.arena?.some((ch) => it.via === `#${ch}`)) s += 2;
   }
 
   // the picture itself
   const q = (it as IndexedImage).quality;
   const edge = longEdge(it);
+  const pic = design ? 0.5 : 1;
   if (q) {
-    s += (q.score - 60) / 15;
-    if (q.tier === 'excellent') s += 0.4;
+    s += (pic * (q.score - 60)) / 15;
+    if (q.tier === 'excellent') s += 0.4 * pic;
     if (q.tags?.includes('low-res')) s -= 0.6;
   }
-  if (edge >= 2400) s += 0.7;
-  else if (edge >= 1600) s += 0.4;
-  else if (edge >= 1000) s += 0.1;
+  if (edge >= 2400) s += 0.7 * pic;
+  else if (edge >= 1600) s += 0.4 * pic;
+  else if (edge >= 1000) s += 0.1 * pic;
   else if (edge === 0) s -= 0.4;
   else if (edge < 800) s -= 0.5;
   if (it.ai === 'likely') s -= 0.7;

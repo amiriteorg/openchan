@@ -30,6 +30,10 @@ export interface Topic {
   query?: string;
   /** for broad visual topics, a result can't be judged from text alone */
   visual?: boolean;
+  /** everyday words that hint at the topic but don't make it ("bottle" for packaging): half weight */
+  broad?: string[];
+  /** a design discipline: being on topic outweighs how big or sharp a picture is */
+  design?: boolean;
 }
 
 const SOCIAL = ['mastodon', 'pixelfed', 'bluesky', 'misskey', 'lemmy'];
@@ -39,6 +43,7 @@ const OPEN = ['wikimedia', 'openverse', 'flickr'];
 export const TOPICS: Topic[] = [
   {
     id: 'web design',
+    design: true,
     terms: ['web design', 'webdesign', 'website', 'web site', 'landing page', 'homepage', 'home page', 'web page', 'webpage', 'web layout', 'responsive design', 'site design', 'web ui', 'portfolio site', 'hero section', 'css', 'html', 'web app', 'web interface', 'frontend', 'front end', 'navbar'],
     negative: ['spider', 'cobweb', 'webcomic', 'web comic', 'web series', 'seo', 'marketing agency', 'digital marketing'],
     tags: ['webdesign', 'websitedesign', 'uidesign', 'landingpage', 'css', 'frontend'],
@@ -49,6 +54,7 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'ui',
+    design: true,
     terms: ['ui', 'user interface', 'interface design', 'ux', 'ui design', 'uidesign', 'app design', 'app ui', 'dashboard', 'design system', 'figma', 'mobile app', 'screen design', 'component', 'icons', 'icon set', 'mockup', 'wireframe'],
     negative: ['ui-ga'],
     tags: ['uidesign', 'ui', 'uxdesign', 'designsystem', 'figma', 'appdesign'],
@@ -59,8 +65,10 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'typography',
-    terms: ['typography', 'typeface', 'typefaces', 'font', 'fonts', 'lettering', 'letterform', 'letterforms', 'type specimen', 'specimen', 'calligraphy', 'type design', 'typographic', 'alphabet', 'glyph', 'glyphs', 'serif', 'sans serif', 'letterpress', 'wordmark', 'hand lettering', 'kerning'],
+    design: true,
+    terms: ['typography', 'typeface', 'typefaces', 'font', 'fonts', 'lettering', 'letterform', 'letterforms', 'type specimen', 'calligraphy', 'type design', 'typographic', 'glyph', 'glyphs', 'serif', 'sans serif', 'letterpress', 'wordmark', 'hand lettering', 'kerning'],
     negative: ['blood type', 'type 2 diabetes'],
+    broad: ['specimen', 'alphabet', 'sign', 'signage'],
     tags: ['typography', 'typedesign', 'lettering', 'fonts', 'calligraphy', 'typeface', 'letterpress'],
     arena: ['typefaces', 'type-specimens', 'swiss-design', 'editorial-design'],
     instances: ['typo.social', 'graphics.social'],
@@ -69,6 +77,7 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'posters',
+    design: true,
     terms: ['poster', 'posters', 'affiche', 'plakat', 'manifesto', 'gig poster', 'film poster', 'movie poster', 'propaganda', 'broadside', 'placard', 'print design', 'screenprint', 'screen print', 'silkscreen'],
     negative: ['poster child', 'posted', 'poster session'],
     tags: ['posterdesign', 'poster', 'graphicdesign', 'gigposter', 'screenprint'],
@@ -79,7 +88,10 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'branding',
-    terms: ['branding', 'brand identity', 'visual identity', 'identity design', 'logo', 'logos', 'logotype', 'logomark', 'wordmark', 'brand guidelines', 'trademark', 'monogram', 'corporate identity', 'rebrand'],
+    design: true,
+    terms: ['branding', 'brand identity', 'visual identity', 'identity design', 'logo', 'logos', 'logotype', 'logomark', 'wordmark', 'brand guidelines', 'corporate identity', 'rebrand', 'brand design'],
+    negative: ['cattle', 'livestock', 'branding iron', 'branded cattle', 'ranch'],
+    broad: ['trademark', 'monogram', 'badge', 'emblem'],
     tags: ['branding', 'logodesign', 'brandidentity', 'logo', 'visualidentity'],
     arena: ['logos', 'identity', 'branding', 'exhibition-design'],
     instances: ['graphics.social'],
@@ -88,7 +100,9 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'packaging',
-    terms: ['packaging', 'package design', 'label design', 'label', 'labels', 'bottle', 'box design', 'can design', 'wrapper', 'tin', 'carton', 'matchbox', 'product packaging'],
+    design: true,
+    terms: ['packaging', 'package design', 'packaging design', 'label design', 'bottle design', 'box design', 'can design', 'matchbox', 'product packaging', 'unboxing'],
+    broad: ['label', 'labels', 'bottle', 'wrapper', 'tin', 'carton', 'box', 'jar', 'mockup'],
     tags: ['packagingdesign', 'packaging', 'labeldesign'],
     arena: ['branding'],
     sources: [...SOCIAL, 'arena', 'vam', 'wikimedia', 'flickr', 'archive', 'openchan'],
@@ -96,7 +110,9 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'fashion',
-    terms: ['fashion', 'dress', 'gown', 'couture', 'outfit', 'runway', 'lookbook', 'costume', 'garment', 'textile', 'clothing', 'coat', 'jacket', 'menswear', 'womenswear', 'fashion plate', 'editorial', 'fashion model', 'tailoring', 'kimono', 'hat', 'shoes'],
+    design: true,
+    terms: ['fashion', 'dress', 'gown', 'couture', 'outfit', 'runway', 'lookbook', 'costume', 'garment', 'textile', 'clothing', 'coat', 'jacket', 'menswear', 'womenswear', 'fashion plate', 'editorial', 'fashion model', 'tailoring', 'kimono'],
+    broad: ['hat', 'shoes'],
     tags: ['fashion', 'ootd', 'fashiondesign', 'style', 'lookbook', 'vintagefashion'],
     arena: ['streetwear'],
     instances: ['photog.social'],
@@ -105,7 +121,10 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'streetwear',
-    terms: ['streetwear', 'street style', 'sneakers', 'sneaker', 'hoodie', 'skate', 'outfit', 'ootd', 'drip', 'workwear', 'graphic tee', 'cargo'],
+    design: true,
+    terms: ['streetwear', 'street style', 'sneakers', 'sneaker', 'hoodie', 'skatewear', 'skateboarding', 'drip', 'workwear', 'graphic tee', 'cargo pants', 'menswear'],
+    negative: ['ice skate', 'ice skates', 'figure skating', 'skating rink'],
+    broad: ['outfit', 'ootd', 'skate', 'cargo', 'trainers', 'cap'],
     tags: ['streetwear', 'streetstyle', 'sneakers', 'ootd'],
     arena: ['streetwear'],
     sources: [...SOCIAL, 'arena', 'wikimedia', 'flickr', 'openchan'],
@@ -113,7 +132,10 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'interiors',
-    terms: ['interior', 'interiors', 'interior design', 'living room', 'bedroom', 'kitchen', 'room', 'furniture', 'chair', 'sofa', 'lamp', 'apartment', 'decor', 'period room', 'home'],
+    design: true,
+    terms: ['interior', 'interiors', 'interior design', 'living room', 'bedroom', 'kitchen', 'furniture', 'sofa', 'apartment', 'decor', 'period room', 'home decor'],
+    negative: ['chat room', 'home page', 'homepage', 'room temperature', 'escape room'],
+    broad: ['room', 'chair', 'lamp', 'home', 'table'],
     tags: ['interiordesign', 'interiors', 'homedecor', 'furniture', 'midcenturymodern'],
     arena: ['interior-inspiration', 'architecture'],
     sources: [...SOCIAL, 'arena', 'vam', 'met', 'artic', 'wikimedia', 'flickr', 'openchan'],
@@ -121,8 +143,10 @@ export const TOPICS: Topic[] = [
   },
   {
     id: 'architecture',
-    terms: ['architecture', 'architectural', 'building', 'buildings', 'facade', 'façade', 'brutalism', 'brutalist', 'modernist', 'concrete', 'tower', 'house', 'church', 'cathedral', 'bridge', 'skyscraper', 'villa', 'pavilion', 'staircase', 'temple'],
+    design: true,
+    terms: ['architecture', 'architectural', 'building', 'buildings', 'facade', 'façade', 'brutalism', 'brutalist', 'modernist', 'house', 'church', 'cathedral', 'bridge', 'skyscraper', 'villa', 'pavilion', 'staircase', 'temple'],
     negative: ['software architecture'],
+    broad: ['concrete', 'tower'],
     tags: ['architecture', 'brutalism', 'architecturephotography', 'modernism'],
     arena: ['architecture'],
     instances: ['photog.social'],
@@ -309,6 +333,7 @@ export function topicScore(topic: Topic, text: string, host?: string): number {
   if (topic.negative?.some((n) => re(n).test(t))) return 0;
   let score = 0;
   for (const term of topic.terms) if (re(term).test(t)) score += term.includes(' ') ? 2 : 1;
+  for (const term of topic.broad ?? []) if (re(term).test(t)) score += 0.5;
   // everyday words ("style") only count as a hashtag
   for (const tag of topic.tags) if (t.includes(`#${tag}`) || (!HASHTAG_ONLY.has(tag) && re(tag).test(t))) score += 1;
   return score;
@@ -332,7 +357,8 @@ export function itemTopicScore(
   const head = topicScore(topic, [it.title, tags.join(' '), it.via, it.creator].filter(Boolean).join(' '), host);
   if (head >= 1) return head;
   const desc = it.description ? topicScore(topic, it.description) : 0;
-  return desc >= 2 ? desc - 1 : 0;
+  // a broad word alone (half weight) is a faint match, not none
+  return desc >= 2 ? desc - 1 : head;
 }
 
 /** Topics an item belongs to, by itemTopicScore. */

@@ -3,6 +3,7 @@ import { IndexStore, ftsTerm } from '../server/indexStore';
 import { queryTerms, rerank, scoreResult, termIn } from '../server/rerank';
 import { readableTag, relatedTerms, refine } from '../server/suggest';
 import { gate } from '../server/relevance';
+import { topicById } from '../src/lib/categories';
 import type { ImageQuality, IndexedImage, WebImage } from '../src/types';
 
 let n = 0;
@@ -208,5 +209,38 @@ describe('index search with precise words', () => {
     const j = store.suggest('japanese', readableTag).map((x) => x.q);
     expect(j).toContain('japanese garden');
     expect(j).not.toContain('japanesegarden');
+  });
+});
+
+describe('design categories put the topic first', () => {
+  const t = (id: string) => topicById(id)!;
+  it('a real packaging design outranks a huge, sharp museum bottle', () => {
+    const bottle = { ...img({ source: 'archive', title: 'Glass perfume bottle', width: 6000, height: 4000 }), quality: q({ score: 100, tier: 'excellent' }) } as IndexedImage;
+    const pack = img({ source: 'bluesky', title: 'Packaging design for a small coffee roaster, box and labels', width: 1200, height: 1200 });
+    const out = rerank([bottle, pack], { query: '', topic: t('packaging') });
+    expect(out[0].id).toBe(pack.id);
+  });
+  it('but the bottle is still there, lower down (sources aren\'t thrown out)', () => {
+    const bottle = img({ source: 'met', title: 'Bottle' });
+    expect(gate([bottle], { topic: t('packaging'), query: 'Packaging' }).kept).toHaveLength(1);
+  });
+  it('false friends stay out', () => {
+    expect(gate([img({ title: 'Branding cattle at the ranch' })], { topic: t('branding'), query: 'Branding' }).kept).toHaveLength(0);
+    expect(gate([img({ title: 'Ice skates, 1890' })], { topic: t('streetwear'), query: 'Streetwear' }).kept).toHaveLength(0);
+  });
+  it('outside design categories, picture quality keeps its usual weight', () => {
+    const sharp = { ...img({ title: 'Forest in fog', width: 6000, height: 4000 }), quality: q({ score: 100, tier: 'excellent' }) } as IndexedImage;
+    const soft = img({ title: 'Forest, trees, moss, fern, nature walk', width: 900, height: 700 });
+    expect(rerank([soft, sharp], { query: '', topic: t('nature') })[0].id).toBe(sharp.id);
+  });
+});
+
+describe('stored topic labels', () => {
+  it('do not lift an index row in its category', () => {
+    const t = topicById('typography')!;
+    const labelled = { ...img({ title: 'Mission specialists play a board game', tags: ['nasa', 'typography'] }), indexedAt: 1 } as unknown as IndexedImage;
+    const real = img({ source: 'mastodon', title: 'Specimen of a new typeface, 830 glyphs', width: 1200, height: 900 });
+    expect(rerank([labelled, real], { query: '', topic: t })[0].id).toBe(real.id);
+    expect(gate([labelled], { topic: t, query: 'Typography' }).kept).toHaveLength(0);
   });
 });
