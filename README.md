@@ -36,7 +36,7 @@ It is built to stay out of the way: one search box, three tabs, nothing to sign 
 
 openchan doesn't tidy the world up. Its sources are raw: protest photos, war archives, propaganda posters, anatomy plates, explicit art, posts many people will find ugly or wrong. They stay. Nothing is removed for being political, unpleasant or unpopular, and no source is ranked down for what it says.
 
-What the feed does leave out is noise: spam and ads, screenshots of text, broken or tiny files, the same picture twice. Explicit and graphically violent images sit behind the 18+ switch in the menu rather than being deleted. The design categories hold pictures to their topic more strictly; that is about relevance, not taste. Every upload is checked against a hash blocklist before it reaches a board; filling that list with known illegal material is the operator's job.
+What the feed does leave out is noise: spam and ads, screenshots of text, broken or tiny files, the same picture twice. Sexual material sits behind the 18+ switch in the menu rather than being deleted. Anything else someone put a warning on, violence, death, war, politics, shows to everyone blurred with that warning: one tap and you see it. The design categories hold pictures to their topic more strictly; that is about relevance, not taste. Every upload is checked against a hash blocklist before it reaches a board; filling that list with known illegal material is the operator's job.
 
 ## How it is put together
 

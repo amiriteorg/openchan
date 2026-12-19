@@ -1,5 +1,6 @@
 import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
+import { fromContentWarning, fromLabels } from '../src/lib/warnings';
 import { keysOf } from '../src/lib/dedupe';
 import { hasMediaIntent, MEDIA_SOURCES, type Topic } from '../src/lib/categories';
 import {
@@ -119,7 +120,6 @@ const openchanBoards: Adapter = async (query, page) => {
 /* Bluesky (public search, image posts)                                */
 /* ------------------------------------------------------------------ */
 
-const BSKY_ADULT = new Set(['porn', 'sexual', 'nudity', 'graphic-media', 'gore', 'sexual-figurative']);
 
 interface BskyImage { thumb?: string; fullsize?: string; alt?: string; aspectRatio?: { width?: number; height?: number } }
 interface BskyPost {
@@ -151,7 +151,8 @@ const bluesky: Adapter = async (query, page, opts) => {
     const images = post.embed?.images ?? post.embed?.media?.images ?? [];
     if (!images.length) continue;
     const labels = [...(post.labels ?? []), ...(post.author?.labels ?? [])].map((l) => l.val);
-    const adult = labels.some((l) => BSKY_ADULT.has(l));
+    const warn = fromLabels(labels);
+    const adult = !!warn.mature;
     if (adult && !opts.mature) continue;
     const rkey = post.uri.split('/').pop() ?? '';
     const handle = post.author?.handle ?? 'unknown';
@@ -176,6 +177,7 @@ const bluesky: Adapter = async (query, page, opts) => {
         description: truncate(text, 240) || undefined,
         tags: cleanTags([...keywordsOf(`${img.alt ?? ''} ${text}`, 6), 'social'], 8),
         mature: adult || undefined,
+        warning: warn.warning,
         sourceQuery: query,
       });
     });
@@ -360,6 +362,7 @@ interface MastoStatus {
   url?: string | null;
   uri?: string;
   sensitive?: boolean;
+  spoiler_text?: string;
   created_at?: string;
   content?: string;
   account?: { acct?: string; display_name?: string };
@@ -370,7 +373,8 @@ interface MastoStatus {
 function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: MastoStatus[], query: string, mature: boolean): WebImage[] {
   const items: WebImage[] = [];
   for (const s of statuses) {
-    if (s.sensitive && !mature) continue;
+    const warn = fromContentWarning(!!s.sensitive, s.spoiler_text);
+    if (warn.mature && !mature) continue;
     const text = stripHtml(s.content ?? '');
     (s.media_attachments ?? []).forEach((m, i) => {
       if (m.type !== 'image' || !(m.url || m.remote_url)) return;
@@ -394,7 +398,8 @@ function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: Ma
         height: m.meta?.original?.height,
         description: truncate(text, 240) || undefined,
         tags: cleanTags([...(s.tags ?? []).map((x) => x.name), 'fediverse'], 8),
-        mature: s.sensitive || undefined,
+        mature: warn.mature || undefined,
+        warning: warn.warning,
         sourceQuery: query,
       });
     });
@@ -510,7 +515,8 @@ const misskey: Adapter = async (query, page, opts) => {
     const handle = n.user?.username ? `@${n.user.username}${n.user.host ? `@${n.user.host}` : ''}` : '@unknown';
     (n.files ?? []).forEach((f, i) => {
       if (!f.type.startsWith('image/')) return;
-      const adult = !!f.isSensitive || !!n.cw;
+      const warn = fromContentWarning(!!f.isSensitive || !!n.cw, n.cw);
+      const adult = !!warn.mature;
       if (adult && !opts.mature) return;
       items.push({
         id: `misskey:${n.uri || n.id}:${i}`,
@@ -530,6 +536,7 @@ const misskey: Adapter = async (query, page, opts) => {
         description: truncate(n.text ?? '', 240) || undefined,
         tags: cleanTags([tag, 'fediverse'], 6),
         mature: adult || undefined,
+        warning: warn.warning,
         sourceQuery: query,
       });
     });

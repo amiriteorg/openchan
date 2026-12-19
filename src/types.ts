@@ -60,6 +60,8 @@ export interface WebImage {
   sourceQuery?: string;
   /** True when the source marks this item as mature / 18+. */
   mature?: boolean;
+  /** A poster's or labeller's warning (violence, death, politics…): shown blurred, tap to view. */
+  warning?: string;
   /** True when the item was served from (or saved into) the local index. */
   indexed?: boolean;
   /** Page URL to send as Referer when relaying arbitrary web-crawled images. */

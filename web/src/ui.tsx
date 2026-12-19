@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ArrowUpRight, Bookmark, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowUpRight, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
 import { hashImage } from './visualdup';
 import { suggest, type Pin } from './api';
@@ -19,7 +19,10 @@ import {
   searchSheetStore,
   showAiStore,
   toggleSaved,
+  reveal,
+  unblurStore,
   useIsSaved,
+  useVeiled,
   userStore,
   useStore,
   type Hand,
@@ -378,6 +381,7 @@ function AccountMenu() {
   const mature = useStore(matureStore);
   const hand = useStore(handStore);
   const showAi = useStore(showAiStore);
+  const unblur = useStore(unblurStore);
   const mobile = useMobile();
   const [open, setOpen] = useState(false);
   const [ask, setAsk] = useState(false);
@@ -450,6 +454,13 @@ function AccountMenu() {
           <span className={`switch${mature ? ' on' : ''}`} />
         </button>
       )}
+      <button className="menu-item switch-row" onClick={() => unblurStore.set(!unblur)} role="switch" aria-checked={!unblur}>
+        <span>
+          Blur warned images
+          <span className="dim small"> graphic, content warnings</span>
+        </span>
+        <span className={`switch${!unblur ? ' on' : ''}`} />
+      </button>
       <button className="menu-item switch-row" onClick={() => showAiStore.set(!showAi)} role="switch" aria-checked={showAi}>
         <span>
           AI-generated images
@@ -571,6 +582,7 @@ export function Tile({
   onGone?: (id: string) => void;
 }) {
   const saved = useIsSaved(pin);
+  const veiled = useVeiled(pin);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   // one quiet retry: a slow source often answers the second time (the proxy kept working on it)
@@ -615,7 +627,7 @@ export function Tile({
           loading={index < 8 ? 'eager' : 'lazy'}
           fetchPriority={index < 4 ? 'high' : 'auto'}
           decoding="async"
-          className={loaded ? 'in' : ''}
+          className={`${loaded ? 'in' : ''}${veiled ? ' veiled' : ''}`}
           onLoad={(e) => {
             if (dedupe && dedupe(pin.id, hashImage(e.currentTarget))) return gone();
             setLoaded(true);
@@ -626,6 +638,15 @@ export function Tile({
           }}
         />
       </button>
+      {veiled && (
+        <button className="veil" onClick={() => reveal(pin.id)} aria-label={`${pin.warn}. Show the picture`}>
+          <EyeOff size={18} />
+          <span className="veil-why" dir="auto">
+            {pin.warn}
+          </span>
+          <span className="veil-tap">Tap to view</span>
+        </button>
+      )}
       {pin.ai === 'ai' || pin.ai === 'likely' ? (
         <span className="ai-badge" title={pin.ai === 'ai' ? 'Evidence of AI generation' : 'Sized like an AI generator output'}>
           {pin.ai === 'ai' ? 'AI' : 'AI?'}
@@ -672,11 +693,27 @@ const GRID_SIZES = '(max-width: 640px) 50vw, 300px';
  */
 function LbImage({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; onClick: () => void }) {
   const [ready, setReady] = useState(false);
+  const veiled = useVeiled(pin);
   const a = Math.min(4, Math.max(0.25, pinAspect(pin)));
   return (
-    <div className={`lb-frame${zoomed ? ' zoomed' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
+    <div className={`lb-frame${zoomed ? ' zoomed' : ''}${veiled ? ' veiled' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
       {!ready && pin.srcset && <img className="lb-ph" src={pin.thumb} srcSet={pin.srcset} sizes={GRID_SIZES} alt="" decoding="async" />}
       <img className={`lb-img${ready ? ' in' : ''}`} src={pin.full} alt={pin.title} decoding="async" onLoad={() => setReady(true)} />
+      {veiled && (
+        <button
+          className="veil"
+          onClick={(e) => {
+            e.stopPropagation();
+            reveal(pin.id);
+          }}
+        >
+          <EyeOff size={22} />
+          <span className="veil-why" dir="auto">
+            {pin.warn}
+          </span>
+          <span className="veil-tap">Tap to view</span>
+        </button>
+      )}
     </div>
   );
 }

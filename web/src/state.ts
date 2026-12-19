@@ -197,6 +197,17 @@ export const matureStore = persisted<boolean>('oc.18', false);
 /** show images with evidence of AI generation (hidden by default) */
 export const showAiStore = persisted<boolean>('oc.ai', false);
 export const collectionsStore = persisted<Collection[]>('oc.collections', []);
+/** show warned (graphic, CW) pictures without the blur */
+export const unblurStore = persisted<boolean>('oc.unblur', false);
+
+/** Warned pictures opened this session (tap to view): stay open while you browse. */
+const revealed = memory<ReadonlySet<string>>(new Set());
+export const reveal = (id: string) => revealed.set(new Set(revealed.get()).add(id));
+export function useVeiled(pin: Pin | undefined): boolean {
+  const unblur = useSyncExternalStore(unblurStore.subscribe, unblurStore.get);
+  const open = useSyncExternalStore(revealed.subscribe, () => !!pin && revealed.get().has(pin.id));
+  return !!pin?.warn && !unblur && !open;
+}
 
 export function useStore<T>(s: { get: () => T; subscribe: (f: () => void) => () => void }): T {
   return useSyncExternalStore(s.subscribe, s.get, s.get);

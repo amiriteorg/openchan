@@ -74,8 +74,9 @@ export function itemAi(it: WebImage): AiVerdict {
 /**
  * What the feed leaves out. This is about noise, never about viewpoint:
  * openchan does not hide political, violent, cruel or unpopular material
- * (see "What it shows" in the README). Explicit and graphic images are
- * behind the 18+ switch, decided at the source adapters, not dropped here.
+ * (see "What it shows" in the README). Sexual material is behind the 18+
+ * switch and other warned material is shown blurred (src/lib/warnings.ts),
+ * both decided at the source adapters, not dropped here.
  * Don't add filters by subject or opinion to this function.
  */
 export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hideAi?: boolean; keepOrder?: boolean }) {

@@ -19,6 +19,8 @@ export interface Pin {
   href?: string;
   thread?: { board: string; id: number };
   mature?: boolean;
+  /** a poster's or labeller's content warning: shown blurred until tapped */
+  warn?: string;
   /** dominant colour (placeholder while loading) and 0–100 quality, when probed */
   color?: string;
   score?: number;
@@ -90,6 +92,7 @@ interface WebImage {
   width?: number;
   height?: number;
   mature?: boolean;
+  warning?: string;
   quality?: { score: number; tier: string; dominant: string; width?: number; height?: number };
   ai?: 'ai' | 'likely' | 'camera' | 'unknown';
   tags?: string[];
@@ -146,6 +149,7 @@ function webPin(it: WebImage): Pin {
     href: chan ? undefined : it.pageUrl,
     thread: chan ? { board: chan[1], id: Number(chan[2]) } : undefined,
     mature: it.mature,
+    warn: it.warning || undefined,
     color: it.quality?.dominant,
     score: it.quality?.score,
     keys: keysOf(it),
