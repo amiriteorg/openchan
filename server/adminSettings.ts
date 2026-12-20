@@ -74,7 +74,18 @@ function load(): AdminSettings {
       ...raw,
       instances: { ...structuredClone(EMPTY.instances), ...(raw.instances ?? {}) },
     };
-  } catch {
+  } catch (err) {
+    // missing is normal (first run); unreadable is not: keep the file aside before the next
+    // save writes empty settings over takedowns, rules and sites
+    if ((err as { code?: string }).code !== 'ENOENT') {
+      const aside = `${file()}.broken-${Date.now()}`;
+      try {
+        fs.copyFileSync(file(), aside);
+      } catch {
+        /* nothing to keep */
+      }
+      console.error(`[admin] admin.json could not be read; a copy is at ${aside}`, err);
+    }
     return structuredClone(EMPTY);
   }
 }

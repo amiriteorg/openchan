@@ -237,6 +237,10 @@ export interface SearchResponse {
   mature?: boolean;
   /** tags that recur across the results: one tap narrows the search */
   related?: { label: string; q: string }[];
+  /** like:<id> pages: the picture they start from */
+  origin?: WebImage;
+  /** false for the quick index half of a page (`fast=1`): the full page is still coming */
+  complete?: boolean;
 }
 
 export interface SourceInfo {

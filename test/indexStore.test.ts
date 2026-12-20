@@ -39,6 +39,26 @@ describe('IndexStore (SQLite)', () => {
   });
   afterEach(() => store.close());
 
+  it('keeps its count in step with adds and removals', () => {
+    const items = [img(), img(), img()];
+    expect(store.size).toBe(0);
+    for (const it of items) store.add(it, 'q');
+    expect(store.size).toBe(3);
+    store.removeById(items[0].id);
+    expect(store.size).toBe(2);
+  });
+
+  it('a worse copy probed later becomes the duplicate', () => {
+    const a = img();
+    const b = img();
+    store.add(a, 'q');
+    store.add(b, 'q');
+    store.applyQuality(a.id, quality({ score: 90, dhash: 'f0f0f0f0f0f0f0f0' }));
+    store.applyQuality(b.id, quality({ score: 50, dhash: 'f0f0f0f0f0f0f0f1' }));
+    expect(store.get(b.id)?.dupeOf).toBe(a.id);
+    expect(store.get(a.id)?.dupeOf).toBeUndefined();
+  });
+
   it('adds, counts and finds items by id', () => {
     const a = img();
     expect(store.add(a, 'brutalist architecture')).toBe(true);

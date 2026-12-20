@@ -1,8 +1,10 @@
 /**
- * Visual near-duplicate check in the browser. When a tile's thumbnail loads
- * (same-origin, so the canvas isn't tainted) we take a 64-bit difference hash
- * and hide the tile if an already-shown one looks the same. Thumbnails load
- * well ahead of the viewport, so a hidden tile normally never appears.
+ * Visual near-duplicate check in the browser. Probed pictures carry the server's
+ * 64-bit difference hash; for the rest, a tile's loaded thumbnail (same-origin, so
+ * the canvas isn't tainted) is hashed when the browser is idle — drawing a 720 px
+ * picture into a canvas costs 5–20 ms, and doing it in every tile's load handler
+ * was most of the feed's main-thread time. Thumbnails load well ahead of the
+ * viewport, so a hidden tile normally never appears.
  */
 
 /** dHash from a 9×8 greyscale pixel array (row-major). */
@@ -40,6 +42,23 @@ export function hashImage(img: HTMLImageElement): bigint | null {
   } catch {
     return null;
   }
+}
+
+/** The server's hex hash; flat pictures (blank, one colour) hash to almost nothing and would all collide. */
+export function serverHash(hex: string | undefined): bigint | null {
+  if (!hex || !/^[0-9a-f]{1,16}$/i.test(hex)) return null;
+  const h = BigInt(`0x${hex}`);
+  let bits = 0;
+  for (let x = h; x; x &= x - 1n) bits++;
+  return bits < 6 || bits > 58 ? null : h;
+}
+
+type Idle = (cb: () => void) => void;
+const idle: Idle =
+  typeof requestIdleCallback === 'function' ? (cb) => void requestIdleCallback(cb, { timeout: 1500 }) : (cb) => void setTimeout(cb, 60);
+/** Hash a loaded thumbnail when the main thread has nothing better to do. */
+export function hashWhenIdle(img: HTMLImageElement, then: (h: bigint | null) => void) {
+  idle(() => then(img.isConnected ? hashImage(img) : null));
 }
 
 /** One registry per feed: returns true if this image duplicates one already kept. */

@@ -32,6 +32,10 @@ registerHooks({
   },
 });
 
+// a stray rejection gets logged instead of taking the whole server (images, search, crawls)
+// down — whether or not the quality worker runs (CI and tests switch it off)
+process.on('unhandledRejection', (err) => console.error('[unhandled rejection]', err));
+
 process.title = 'openchan-api';
 
 const { apiMiddleware } = await import('./api');

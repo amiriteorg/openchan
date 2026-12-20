@@ -141,6 +141,8 @@ server/
   api.ts        Vite plugin + routes: /api/search, /api/index/*, /api/web/*, /api/img, /api/sources, /api/health
   sources.ts    17 source adapters (12 live + 5 keyed), retry/cooldown, interleaving, maturity flags
   indexStore.ts Persistent local index (SQLite, data/index.db), scoring search, stats, auto-prune
+  indexReader.ts Read-only connections on worker threads: searches never block the event loop
+                 (the WAL checkpoint runs on a thread of its own too; /api/health reports loopLagMs)
   crawler.ts    Polite job queue over channels/queries, live progress + log, stop/clear hooks
   webCrawler.ts Indiscriminate BFS site crawler: robots.txt, image/link extraction, adult auto-tagging
   proxy.ts      Image relay (allowlist + any-host mode with Referer) with in-memory LRU cache

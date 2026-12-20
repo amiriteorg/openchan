@@ -1199,6 +1199,12 @@ class WebCrawler {
       const u = new URL(url);
       const origin = u.origin;
       let cached = this.robotsCache.get(origin);
+      // a day old (or a failed fetch, after ten minutes): ask again; a site's rules change,
+      // and one timeout mustn't mean "allow everything" until the next restart
+      if (cached && Date.now() - cached.at > (cached.parsed ? 86_400_000 : 600_000)) {
+        this.robotsCache.delete(origin);
+        cached = undefined;
+      }
       if (!cached) {
         const base: RobotsRules = {
           rules: [],
@@ -1232,9 +1238,11 @@ class WebCrawler {
             cached = base;
           }
         } catch {
-          cached = base;
+          // unreachable: allowed for now (as before), but only for a short while
+          cached = { ...base, parsed: false };
         }
         this.robotsCache.set(origin, cached);
+        while (this.robotsCache.size > 5000) this.robotsCache.delete(this.robotsCache.keys().next().value as string);
       }
       const path = u.pathname + u.search;
       return {

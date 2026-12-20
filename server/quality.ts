@@ -172,7 +172,6 @@ export async function analyze(
 
   const bytes = buf.length;
   const bpp = (bytes * 8) / (fileW * fileH);
-  const mp = (width * height) / 1e6;
   const longEdge = Math.max(width, height);
   const dom = stats.dominant ?? { r: 128, g: 128, b: 128 };
   const hasAlpha = !!meta.hasAlpha && !stats.isOpaque;

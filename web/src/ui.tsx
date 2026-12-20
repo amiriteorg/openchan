@@ -1,8 +1,7 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowUpRight, Ban, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
-import { TakedownForm } from './admin';
-import { hashImage } from './visualdup';
+import { hashWhenIdle, serverHash } from './visualdup';
 import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
 import { coarsePointer, useDarkChrome, useScrollLock } from './viewport';
@@ -60,10 +59,14 @@ export function TopBar({ route }: { route: Route }) {
   const [hidden, setHidden] = useState(false);
   useEffect(() => {
     let last = scrollY;
+    // the page's scrollable end, read again only when passed (reading it on every scroll
+    // event forced a layout while pictures were arriving)
+    let end = 0;
     const on = () => {
       const y = scrollY;
       // Safari's rubber-band bounce reports scroll past either end: ignore it
-      if (y < 0 || y > document.documentElement.scrollHeight - innerHeight) return;
+      if (y < 0) return;
+      if (y > end && y > (end = document.documentElement.scrollHeight - innerHeight)) return;
       if (Math.abs(y - last) < 8) return;
       setHidden(y > last && y > 90);
       last = y;
@@ -499,7 +502,17 @@ function AccountMenu() {
   );
 }
 
+// admins only: its code loads when the form is first opened
+const TakedownForm = lazy(() => import('./admin').then((m) => ({ default: m.TakedownForm })));
+
 /* ---------- masonry ---------- */
+
+let lastGridWidth = 0;
+function contentWidth(el: HTMLElement | null): number {
+  if (!el) return 0;
+  const cs = getComputedStyle(el);
+  return Math.round(el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+}
 
 /**
  * Columns, shortest first. With `keyOf`, a picture keeps its column for as
@@ -521,11 +534,13 @@ export function Masonry<T>({
   keyOf?: (t: T) => string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(() => Math.min(innerWidth, 1600));
+  // the grid's real width from the start (not the window's, minus padding later): a wrong
+  // guess laid out every tile twice before the first paint
+  const [width, setWidth] = useState(() => lastGridWidth || contentWidth(document.querySelector<HTMLElement>('.main')) || Math.min(innerWidth, 1600));
   useLayoutEffect(() => {
     const el = ref.current!;
-    setWidth(el.clientWidth);
-    const ro = new ResizeObserver(([e]) => setWidth(Math.round(e.contentRect.width)));
+    setWidth((lastGridWidth = el.clientWidth));
+    const ro = new ResizeObserver(([e]) => setWidth((lastGridWidth = Math.round(e.contentRect.width))));
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -582,9 +597,15 @@ export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : 1);
 type Near = 'high' | 'low';
 const nearCallbacks = new Map<Element, (p: Near) => void>();
 let nearObserver: IntersectionObserver | null = null;
-/** About four screens ahead (and two behind, for scrolling back up). */
-function whenNear(el: Element, cb: (p: Near) => void): () => void {
-  nearObserver ??= new IntersectionObserver(
+/**
+ * The reach starts at one screen ahead, so the first screenful isn't queued behind
+ * thirty pictures nobody sees yet (on a slow line that halved the time to a full
+ * first screen), and widens to four screens ahead (two behind) once the page has
+ * had a moment or the user starts scrolling.
+ */
+let wide = false;
+function makeObserver() {
+  return new IntersectionObserver(
     (entries) => {
       for (const e of entries) {
         if (!e.isIntersecting) continue;
@@ -596,8 +617,26 @@ function whenNear(el: Element, cb: (p: Near) => void): () => void {
         nearObserver!.unobserve(e.target);
       }
     },
-    { rootMargin: '200% 0px 400% 0px' },
+    { rootMargin: wide ? '200% 0px 400% 0px' : '0px 0px 100% 0px' },
   );
+}
+function widen() {
+  if (wide) return;
+  wide = true;
+  removeEventListener('scroll', widen);
+  const old = nearObserver;
+  nearObserver = makeObserver();
+  old?.disconnect();
+  for (const el of nearCallbacks.keys()) nearObserver.observe(el);
+}
+function whenNear(el: Element, cb: (p: Near) => void): () => void {
+  if (!nearObserver) {
+    nearObserver = makeObserver();
+    if (!wide) {
+      addEventListener('scroll', widen, { passive: true, once: true });
+      setTimeout(widen, 1800);
+    }
+  }
   nearCallbacks.set(el, cb);
   nearObserver.observe(el);
   return () => {
@@ -606,7 +645,10 @@ function whenNear(el: Element, cb: (p: Near) => void): () => void {
   };
 }
 
-export function Tile({
+/** Memoised: opening the viewer or loading the next page doesn't re-render hundreds of tiles. */
+export const Tile = memo(TileView);
+
+function TileView({
   pin,
   index,
   onOpen,
@@ -615,7 +657,8 @@ export function Tile({
 }: {
   pin: Pin;
   index: number;
-  onOpen: () => void;
+  /** keep it stable (useCallback): it's how memo knows nothing changed */
+  onOpen: (pin: Pin) => void;
   /** visual near-duplicate check (feed only): true hides this tile */
   dedupe?: (id: string, h: bigint | null) => boolean;
   /** told when this tile hides itself (broken image, duplicate), so the viewer skips it too */
@@ -624,7 +667,7 @@ export function Tile({
   const saved = useIsSaved(pin);
   const veiled = useVeiled(pin);
   const figRef = useRef<HTMLElement>(null);
-  const [near, setNear] = useState<Near | false>(index < 10 ? 'high' : false);
+  const [near, setNear] = useState<Near | false>(index < 6 ? 'high' : false);
   useEffect(() => (near || !figRef.current ? undefined : whenNear(figRef.current, setNear)), [near]);
   const [loaded, setLoaded] = useState(false);
   // already in the browser's cache: show it at once, no fade
@@ -651,7 +694,7 @@ export function Tile({
     >
       <button
         className="hit"
-        onClick={onOpen}
+        onClick={() => onOpen(pin)}
         aria-label={pin.title || 'Image'}
         // the viewer image starts loading on intent: a hovering mouse, or a finger that rests
         // (not one that's scrolling past: the browser cancels the pointer when a scroll starts)
@@ -680,8 +723,12 @@ export function Tile({
           decoding="async"
           className={`${loaded ? 'in' : ''}${instant ? ' instant' : ''}${veiled ? ' veiled' : ''}`}
           onLoad={(e) => {
-            if (dedupe && dedupe(pin.id, hashImage(e.currentTarget))) return gone();
             setLoaded(true);
+            if (!dedupe) return;
+            const sh = serverHash(pin.dh);
+            if (sh !== null) {
+              if (dedupe(pin.id, sh)) gone();
+            } else hashWhenIdle(e.currentTarget, (h) => dedupe(pin.id, h) && gone());
           }}
           onError={() => {
             if (attempt >= 1) return gone();
@@ -774,9 +821,42 @@ function LbImage({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSPropert
  * it's open (a page loads, you unsave it in Library), the same picture stays on
  * screen, and one that left the list stays viewable where it was.
  */
+/**
+ * The tile grows into the viewer and shrinks back into the grid (a same-page view
+ * transition: Safari 18+, Chrome; elsewhere the viewer simply appears). The picture
+ * carries one shared name, held by the tile or by the viewer, never both at once.
+ */
+type ViewTransitionDoc = Document & { startViewTransition?: (cb: () => Promise<void> | void) => { finished: Promise<void> } };
+const tileImg = (id: string) => document.querySelector<HTMLImageElement>(`[data-pin="${CSS.escape(id)}"] img.in`);
+function morph(tile: HTMLElement | null, update: () => void, settle?: () => HTMLImageElement | null) {
+  const doc = document as ViewTransitionDoc;
+  if (!tile || !doc.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return update();
+  const r = tile.getBoundingClientRect();
+  // off screen (or nearly): nothing to grow from or shrink into
+  if (r.bottom < 0 || r.top > innerHeight) return update();
+  tile.style.viewTransitionName = 'oc-pic';
+  const t = doc.startViewTransition(async () => {
+    tile.style.viewTransitionName = '';
+    flushSync(update);
+    // the viewer's first frame is the tile's own (cached) picture: let it decode first
+    const img = settle?.();
+    if (img && !img.complete) await Promise.race([img.decode().catch(() => {}), new Promise((r) => setTimeout(r, 120))]);
+  });
+  t.finished.finally(() => (tile.style.viewTransitionName = ''));
+}
+
 export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
   const [cur, setCur] = useState<{ pin: Pin; i: number } | null>(null);
-  const open = useCallback((i: number) => pins[i] && setCur({ pin: pins[i], i }), [pins]);
+  const open = useCallback(
+    (i: number) => {
+      const pin = pins[i];
+      if (!pin) return;
+      morph(tileImg(pin.id), () => setCur({ pin, i }), () => document.querySelector<HTMLImageElement>('.lb-frame img'));
+    },
+    [pins],
+  );
+  /** a picture that isn't in the grid (a page's own picture): it leads the viewer's list */
+  const show = useCallback((pin: Pin) => setCur({ pin, i: 0 }), []);
   let view: ReactNode = null;
   if (cur) {
     const found = pins.findIndex((p) => p.id === cur.pin.id);
@@ -795,14 +875,28 @@ export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
         }}
         onClose={() => {
           const id = cur.pin.id;
-          setCur(null);
-          // leave the grid where the last picture viewed is
-          requestAnimationFrame(() => document.querySelector(`[data-pin="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }));
+          const img = tileImg(id);
+          const back = () => {
+            setCur(null);
+            // leave the grid where the last picture viewed is
+            requestAnimationFrame(() => document.querySelector(`[data-pin="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }));
+          };
+          // the grid is scroll-locked under the viewer: only a tile in sight can take the picture back
+          if (!img) return back();
+          const r = img.getBoundingClientRect();
+          if (r.bottom < 0 || r.top > innerHeight) return back();
+          const doc = document as ViewTransitionDoc;
+          if (!doc.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return back();
+          const t = doc.startViewTransition(() => {
+            flushSync(() => setCur(null));
+            img.style.viewTransitionName = 'oc-pic';
+          });
+          t.finished.finally(() => (img.style.viewTransitionName = ''));
         }}
       />
     );
   }
-  return { open, view };
+  return { open, show, view };
 }
 
 /**
@@ -888,9 +982,9 @@ function Lightbox({
   useLayoutEffect(() => {
     const bar = barRef.current;
     if (!bar) return;
-    const set = () => lbRef.current?.style.setProperty('--bar-h', `${Math.ceil(bar.getBoundingClientRect().height)}px`);
-    set();
-    const ro = new ResizeObserver(set);
+    // no measuring here: the observer's first report comes in the same frame, after the
+    // browser's own layout, instead of forcing one in the middle of opening the viewer
+    const ro = new ResizeObserver(([e]) => lbRef.current?.style.setProperty('--bar-h', `${Math.ceil(e.borderBoxSize?.[0]?.blockSize ?? bar.offsetHeight)}px`));
     ro.observe(bar);
     return () => ro.disconnect();
   }, [!pin]);
@@ -1190,13 +1284,15 @@ function TakedownButton({ pin, onDone }: { pin: Pin; onDone: () => void }) {
       </button>
       {open && (
         <div className="collect-pop takedown-pop" onClick={(e) => e.stopPropagation()}>
-          <TakedownForm
-            preset={{ target: pin.id, url: pin.orig ?? pin.full, pageUrl: pin.href }}
-            onDone={() => {
-              dispatchEvent(new CustomEvent('oc-removed', { detail: pin.id }));
-              onDone();
-            }}
-          />
+          <Suspense fallback={<Spinner />}>
+            <TakedownForm
+              preset={{ target: pin.id, url: pin.orig ?? pin.full, pageUrl: pin.href }}
+              onDone={() => {
+                dispatchEvent(new CustomEvent('oc-removed', { detail: pin.id }));
+                onDone();
+              }}
+            />
+          </Suspense>
         </div>
       )}
     </div>

@@ -366,7 +366,7 @@ class BulkCrawler {
             if (it && !classifyWebImageMature(it)) items.push(it);
           }
           lane.found += items.length;
-          lane.added += this.ingest(items, ch.title, ch.page);
+          lane.added += await this.ingest(items, ch.title, ch.page);
           follow(channelsIn(data));
           const more = data.meta?.has_more_pages && ch.page < ARENA_PAGES;
           this.store.queueUpdate('arena', ch.key, more ? ch.page + 1 : 0, false);
@@ -402,7 +402,20 @@ class BulkCrawler {
     this.maybeFinish();
   }
 
-  private ingest(items: WebImage[], query: string, page: number): number {
+  /**
+   * Into the index a slice at a time (one transaction each, the event loop free in
+   * between): a whole page in one go held every visitor's request for 100+ ms.
+   */
+  private async ingest(items: WebImage[], query: string, page: number): Promise<number> {
+    let added = 0;
+    for (let i = 0; i < items.length; i += 16) {
+      if (i) await new Promise((r) => setImmediate(r));
+      added += this.ingestSlice(items.slice(i, i + 16), query, page);
+    }
+    return added;
+  }
+
+  private ingestSlice(items: WebImage[], query: string, page: number): number {
     let added = 0;
     const adult = this.profile.mature;
     this.store.transaction(() => {
@@ -470,7 +483,7 @@ class BulkCrawler {
           // a query that keeps failing on its own (bad characters, empty result shape) shouldn't block the lane
           if (out.error !== 'rate limited' && lane.errors % 3 === 0) advance = true;
         } else {
-          const added = this.ingest(out.items, query, lane.page);
+          const added = await this.ingest(out.items, query, lane.page);
           lane.found += out.items.length;
           lane.added += added;
           lane.lastError = undefined;
@@ -520,7 +533,7 @@ class BulkCrawler {
               continue;
             }
             lane.found += o.items.length;
-            lane.added += this.ingest(o.items, topic.id, 1);
+            lane.added += await this.ingest(o.items, topic.id, 1);
           }
         } catch {
           // next topic

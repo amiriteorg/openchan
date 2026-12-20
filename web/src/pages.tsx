@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, ChevronRight, ImagePlus, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
-import { openThreadCanvas, pinImage } from './canvasPage';
+import { ArrowLeft, Check, ChevronRight, ImagePlus, Share, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
 import {
   allCatalogs,
   boards as loadBoards,
@@ -8,8 +7,8 @@ import {
   fileThumb,
   isImage,
   postPins,
-  search,
   searchPage,
+  searchInSteps,
   submitPost,
   type Related,
   COLOURS,
@@ -26,7 +25,7 @@ import { cameBack, useBackClose } from './history';
 import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useDialogFocus, useLightbox } from './ui';
 import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
-import { useScrollLock } from './viewport';
+import { coarsePointer, useScrollLock } from './viewport';
 
 /* ================================ Feed ================================ */
 
@@ -48,7 +47,7 @@ function passes(p: Pin, hd: boolean, shape: Shape) {
 let lastFilters: Filters = {};
 
 /** What each feed had loaded, so back / forward returns to it instead of starting over. */
-type Snap = { pins: Pin[]; page: number; done: boolean; related: Related[] };
+type Snap = { pins: Pin[]; page: number; done: boolean; related: Related[]; origin?: Pin };
 const snaps = new Map<string, Snap>();
 const keepSnap = (key: string, s: Snap) => {
   snaps.delete(key);
@@ -90,6 +89,8 @@ export function Feed({ q }: { q?: string }) {
   const [error, setError] = useState<string | null>(null);
   const [moreFailed, setMoreFailed] = useState(false);
   const [related, setRelated] = useState<Related[]>([]);
+  /** "More like this": the picture the page starts from (its address is this page's) */
+  const [origin, setOrigin] = useState<Pin | undefined>(undefined);
   /** tiles that hid themselves (broken image, visual duplicate): the viewer skips them */
   const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
   const query = q || HOME_TOPIC;
@@ -142,6 +143,7 @@ export function Feed({ q }: { q?: string }) {
       setPage(snap.page);
       setDone(snap.done);
       setRelated(snap.related);
+      setOrigin(snap.origin);
       setBusy(false);
       setSettled(true);
       return;
@@ -161,30 +163,32 @@ export function Feed({ q }: { q?: string }) {
     setSettled(false);
     setRelated([]);
     setBusy(!cached.length);
-    // searches paint the index half at once; live sources' pictures join at the end when they arrive
-    let full = false;
-    if (q && !similar && !cached.length) {
-      search(query, 1, mature, showAi, filters, true)
-        .then((s) => {
-          if (g !== gen.current || full || !s.length) return;
-          addPins(s);
-          setBusy(false);
-        })
-        .catch(() => {});
-    }
     // board posts lead the home feed, but never hold it up: if the boards are slow,
     // the open web paints first and board posts join at the end when they come
     const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)).slice(0, 12)).catch(() => [] as Pin[]);
-    const chanSoon = Promise.race([chan, new Promise<null>((r) => setTimeout(() => r(null), 1200))]);
+    const chanSoon = Promise.race([chan, new Promise<null>((r) => setTimeout(() => r(null), 400))]);
     let chanShown = false;
-    searchPage(query, 1, mature, showAi, filters)
-      .then(async ({ pins: s, related: rel }) => {
-        full = true;
-        const c = await chanSoon;
+    const withChan = async (s: Pin[]) => {
+      const c = await chanSoon;
+      if (c) chanShown = true;
+      return [...(c ?? []), ...s];
+    };
+    // the index half paints at once (~0.1 s); live sources' pictures join at the end when they arrive
+    const steps = similar || cached.length
+      ? searchPage(query, 1, mature, showAi, filters)
+      : searchInSteps(query, 1, mature, showAi, filters, (first) => {
+          void withChan(first.pins).then((fresh) => {
+            if (g !== gen.current) return;
+            addPins(fresh);
+            setBusy(false);
+          });
+        });
+    steps
+      .then(async ({ pins: s, related: rel, origin: o }) => {
+        const fresh = await withChan(s);
         if (g !== gen.current) return;
-        chanShown = c !== null;
         setRelated(q && !similar && !TOPICS.includes(q) ? rel : []);
-        const fresh = [...(c ?? []), ...s];
+        if (similar) setOrigin(o);
         addPins(fresh);
         if (!s.length) setDone(true);
         feedCache.put(cacheKey, fresh);
@@ -226,11 +230,16 @@ export function Feed({ q }: { q?: string }) {
 
   // switching topic from here: the next feed dims these tiles until its own arrive
   const leave = () => void (handover = { pins, at: Date.now() });
+  // a finger on a topic chip: its first page is already on the way when the feed opens
+  const goTo = (topic: string) => () => {
+    leave();
+    if (topic !== query) void searchPage(topic, 1, mature, showAi, filters, true).catch(() => {});
+  };
 
   // remember this feed for back / forward
   useEffect(() => {
-    if (pins.length) keepSnap(cacheKey, { pins, page, done, related });
-  }, [pins, page, done, related, cacheKey]);
+    if (pins.length) keepSnap(cacheKey, { pins, page, done, related, origin });
+  }, [pins, page, done, related, origin, cacheKey]);
 
   const more = useCallback(() => {
     if (busy || done || !settled || page >= MAX_PAGES) return;
@@ -238,8 +247,9 @@ export function Feed({ q }: { q?: string }) {
     const next = page + 1;
     setBusy(true);
     setMoreFailed(false);
-    search(query, next, mature, showAi, filters)
-      .then((s) => {
+    // the next page's index half joins at once; its live pictures follow
+    searchInSteps(query, next, mature, showAi, filters, (first) => g === gen.current && addPins(first.pins))
+      .then(({ pins: s }) => {
         if (g !== gen.current) return;
         if (!s.length) setDone(true);
         addPins(s);
@@ -253,7 +263,11 @@ export function Feed({ q }: { q?: string }) {
   const shape: Shape = filters.shape ?? 'any';
   const shown = useMemo(() => (hd || shape !== 'any' ? pins.filter((p) => passes(p, hd, shape)) : pins), [pins, hd, shape]);
   const viewable = useMemo(() => (gone.size ? shown.filter((p) => !gone.has(p.id)) : shown), [shown, gone]);
-  const { open, view } = useLightbox(viewable, more);
+  const { open, show, view } = useLightbox(viewable, more);
+  // one callback for every tile, whatever the list is now (memoised tiles keep theirs)
+  const latest = useRef({ open, viewable });
+  latest.current = { open, viewable };
+  const openPin = useCallback((p: Pin) => latest.current.open(latest.current.viewable.indexOf(p)), []);
   const hide = useCallback((id: string) => setGone((g) => (g.has(id) ? g : new Set(g).add(id))), []);
   // taken down from the viewer: gone from this grid at once
   useEffect(() => {
@@ -287,11 +301,11 @@ export function Feed({ q }: { q?: string }) {
     <>
 <div className={`topics-bar${titled ? '' : ' with-toggle'}`}>
               <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
-          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()} onPointerDown={leave} onClick={leave}>
+          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()} onPointerDown={goTo(HOME_TOPIC)} onClick={leave}>
             For you
           </a>
           {TOPICS.map((t) => (
-            <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)} onPointerDown={leave} onClick={leave}>
+            <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)} onPointerDown={goTo(t)} onClick={leave}>
               {t}
             </a>
           ))}
@@ -299,13 +313,36 @@ export function Feed({ q }: { q?: string }) {
         {!titled && filtersToggle}
       </div>
       <div className={`filters${filtersOpen ? ' open' : ''}`}>
-        {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
+        {similar ? (
+          <div className="origin">
+            {origin && (
+              <button className="origin-pic" onClick={() => show(origin)} aria-label={`Open ${origin.title || 'the picture'}`} style={{ backgroundColor: origin.color }}>
+                <img src={origin.thumb} alt="" decoding="async" />
+              </button>
+            )}
+            <div className="origin-text">
+              <h1 className="title">More like this</h1>
+              {origin?.title && (
+                <span className="origin-sub" dir="auto">
+                  {origin.title}
+                </span>
+              )}
+            </div>
+            <ShareButton />
+          </div>
+        ) : q && !TOPICS.includes(q) ? (
+          <h1 className="title">{q}</h1>
+        ) : (
+          <span />
+        )}
         {titled && filtersToggle}
         <ScrollRow className="filter-row scroll" label="Filters">
-          <div className="seg-mini" role="group" aria-label="Size and shape">
+          <div className="seg-mini" role="group" aria-label="Size">
             <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
               HD
             </button>
+          </div>
+          <div className="seg-mini" role="group" aria-label="Shape">
             {(['any', 'portrait', 'landscape', 'square'] as Shape[]).map((s) => (
               <button
                 key={s}
@@ -375,7 +412,7 @@ export function Feed({ q }: { q?: string }) {
         items={shown}
         aspect={pinAspect}
         keyOf={pinKey}
-        render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(viewable.indexOf(p))} dedupe={dedupe} onGone={hide} />}
+        render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={openPin} dedupe={dedupe} onGone={hide} />}
       />
       </div>
       {busy && !dim && <Spinner />}
@@ -606,7 +643,7 @@ export function Thread({ board, id }: { board: string; id: number }) {
         </div>
         <button
           className="btn"
-          onClick={() => openThreadCanvas(board, id, pins.filter((p) => !/spoiler/.test(p.thumb)).map(pinImage))}
+          onClick={() => void import('./canvasPage').then((m) => m.openThreadCanvas(board, id, pins.filter((p) => !/spoiler/.test(p.thumb)).map(m.pinImage)))}
           title="A shared canvas for this thread: anyone here can arrange, draw and annotate"
         >
           <PenTool size={15} /> Canvas
@@ -941,5 +978,37 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
         {children}
       </div>
     </div>
+  );
+}
+
+/**
+ * This page's address, to send on: the share sheet on phones, the clipboard elsewhere
+ * (with a moment of "Copied" so the click visibly did something).
+ */
+function ShareButton() {
+  const [copied, setCopied] = useState(false);
+  const share = async () => {
+    const url = location.href;
+    if (coarsePointer() && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ url });
+      } catch {
+        /* dismissed */
+      }
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      /* no clipboard access: the address bar still has it */
+    }
+  };
+  return (
+    <button className={`chip share${copied ? ' on' : ''}`} onClick={share} aria-label={copied ? 'Link copied' : 'Share this page'}>
+      {copied ? <Check size={15} /> : <Share size={15} />}
+      <span className="ft-label">{copied ? 'Copied' : 'Share'}</span>
+    </button>
   );
 }

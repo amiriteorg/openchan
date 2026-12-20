@@ -2,6 +2,8 @@ import { queryTerms, termForms } from './rerank';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+import { ReaderPool } from './indexReader';
 import type {
   ImageQuality,
   IndexSearchResponse,
@@ -188,9 +190,16 @@ export class IndexStore {
   private countCache: { at: number; n: number } | null = null;
 
   /** `file` = path of the SQLite database, or ':memory:' for tests. */
-  constructor(file?: string) {
+  private readOnly: boolean;
+  private readers: ReaderPool | null = null;
+
+  /** `readOnly`: a reader thread's connection (no schema work, no writes, no threads of its own) */
+  constructor(file?: string, opts: { readOnly?: boolean; readers?: number } = {}) {
     this.file = file ?? null;
+    this.readOnly = !!opts.readOnly;
+    this.readerCount = opts.readers ?? 2;
   }
+  private readerCount: number;
 
   private get dbFile() {
     return this.file ?? path.join(dataDir(), 'index.db');
@@ -199,6 +208,12 @@ export class IndexStore {
   ensureLoaded(): DatabaseSync {
     if (this.db) return this.db;
     const file = this.dbFile;
+    if (this.readOnly) {
+      const ro = new DatabaseSync(file, { readOnly: true });
+      ro.exec('PRAGMA cache_size = -65536; PRAGMA mmap_size = 2147418112; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 2000;');
+      this.db = ro;
+      return ro;
+    }
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     const db = new DatabaseSync(file);
     this.db = db;
@@ -207,7 +222,9 @@ export class IndexStore {
       PRAGMA synchronous = NORMAL;
       PRAGMA temp_store = MEMORY;
       PRAGMA cache_size = -131072;
-      PRAGMA mmap_size = 1073741824;
+      PRAGMA mmap_size = 2147418112;
+      PRAGMA busy_timeout = 1000;
+      PRAGMA journal_size_limit = 134217728;
       CREATE TABLE IF NOT EXISTS items (
         rid INTEGER PRIMARY KEY,
         id TEXT NOT NULL UNIQUE,
@@ -264,6 +281,11 @@ export class IndexStore {
       CREATE VIRTUAL TABLE IF NOT EXISTS fts_v USING fts5vocab(fts, 'row');
     `);
     if (file !== ':memory:') this.importLegacyJson();
+    if (file !== ':memory:' && process.env.OPENCHAN_CHECKPOINTER !== '0') this.startCheckpointer(file);
+    if (file !== ':memory:' && this.readerCount > 0 && process.env.OPENCHAN_READERS !== '0') {
+      this.readers = new ReaderPool(file, this.readerCount);
+      this.readers.warm();
+    }
     if (!this.getMeta('prioTopics1')) {
       // one-time: unprobed pictures that belong to a feed topic get probed before the long tail
       const ids = TOPICS.map((t) => t.id);
@@ -273,6 +295,46 @@ export class IndexStore {
       this.setMeta('prioTopics1', Date.now());
     }
     return db;
+  }
+
+  private checkpointer: Worker | null = null;
+
+  /**
+   * Copies the write-ahead log back into the database on a thread of its own. SQLite
+   * otherwise does it inside whichever COMMIT crosses 1000 pages, on the main thread:
+   * random writes into a 17 GB file, while searches wait behind it.
+   */
+  private startCheckpointer(file: string) {
+    const db = this.db!;
+    try {
+      const w = new Worker(
+        `const { DatabaseSync } = require('node:sqlite');
+         const { workerData } = require('node:worker_threads');
+         const db = new DatabaseSync(workerData.file);
+         db.exec('PRAGMA busy_timeout = 5000');
+         setInterval(() => { try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {} }, 4000);`,
+        { eval: true, workerData: { file } },
+      );
+      w.unref();
+      const fallback = () => {
+        if (this.checkpointer !== w) return;
+        this.checkpointer = null;
+        try {
+          if (this.db === db) db.exec('PRAGMA wal_autocheckpoint = 1000');
+        } catch {
+          /* closed */
+        }
+      };
+      w.on('error', (err) => {
+        console.error('[index] checkpoint thread failed; checkpointing inline again', err);
+        fallback();
+      });
+      w.on('exit', fallback);
+      db.exec('PRAGMA wal_autocheckpoint = 0');
+      this.checkpointer = w;
+    } catch (err) {
+      console.error('[index] no checkpoint thread', err);
+    }
   }
 
   private st(sql: string): StatementSync {
@@ -443,7 +505,9 @@ export class IndexStore {
     this.setTags(rid, [], it.tags ?? [], q?.score ?? -1);
     for (const qq of it.queries ?? []) this.st('INSERT OR IGNORE INTO item_queries (qkey, rid) VALUES (?, ?)').run(normalizeQueryKey(qq), rid);
     for (const k of keysOf(it)) this.st('INSERT OR IGNORE INTO keys (k, rid) VALUES (?, ?)').run(k, rid);
-    this.countCache = null;
+    // kept in step instead of re-counted: count(*) over millions of rows took ~100 ms, and
+    // the bulk crawl asks after every batch
+    if (this.countCache) this.countCache.n++;
     return rid;
   }
 
@@ -495,7 +559,7 @@ export class IndexStore {
     this.st('DELETE FROM keys WHERE rid = ?').run(rid);
     this.st('DELETE FROM dh WHERE rid = ?').run(rid);
     this.st('DELETE FROM items WHERE rid = ?').run(rid);
-    this.countCache = null;
+    if (this.countCache) this.countCache.n--;
   }
 
   private findByKeys(item: { originalUrl?: string; fullUrl?: string; thumbUrl?: string }): { rid: number; item: IndexedImage } | undefined {
@@ -763,7 +827,8 @@ export class IndexStore {
   get size(): number {
     this.ensureLoaded();
     const now = Date.now();
-    if (this.countCache && now - this.countCache.at < 2000) return this.countCache.n;
+    // inserts and deletes keep the count current; a recount now and then catches rolled-back batches
+    if (this.countCache && now - this.countCache.at < 10 * 60_000) return this.countCache.n;
     const n = (this.st('SELECT count(*) AS n FROM items').get() as { n: number }).n;
     this.countCache = { at: now, n };
     return n;
@@ -781,6 +846,31 @@ export class IndexStore {
     this.statsCache = null;
     this.qualityCache = null;
     this.countCache = null;
+  }
+
+  /** search() on a reader thread when there is one (the event loop stays free); inline otherwise. */
+  async searchAsync(params: SearchParams): Promise<IndexSearchResponse> {
+    this.ensureLoaded();
+    if (this.readers) {
+      try {
+        return await this.readers.run<IndexSearchResponse>('search', [params]);
+      } catch (err) {
+        console.error('[index] reader search failed, searching inline:', err instanceof Error ? err.message : err);
+      }
+    }
+    return this.search(params);
+  }
+
+  async similarAsync(id: string, params: Parameters<IndexStore['similar']>[1] = {}): Promise<ReturnType<IndexStore['similar']>> {
+    this.ensureLoaded();
+    if (this.readers) {
+      try {
+        return await this.readers.run<ReturnType<IndexStore['similar']>>('similar', [id, params]);
+      } catch (err) {
+        console.error('[index] reader similar failed, inline:', err instanceof Error ? err.message : err);
+      }
+    }
+    return this.similar(id, params);
   }
 
   search(params: SearchParams): IndexSearchResponse {
@@ -890,7 +980,8 @@ export class IndexStore {
         // counting a million rows exactly is wasted work: cap it
         total = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM ${from} ${whereSql} LIMIT 10000)`).get(...allArgs) as { n: number }).n;
       }
-    } catch {
+    } catch (err) {
+      console.error('[index] search failed:', err instanceof Error ? err.message : err, JSON.stringify(params).slice(0, 300));
       return { items: [], total: 0 };
     }
     // nothing for the precise words (on any page, not just the first): fall back to prefixes
@@ -967,13 +1058,23 @@ export class IndexStore {
     if (words.size < 3) add((it.description || '').slice(0, 300));
     const n = Math.max(this.size, 1);
     const freq = this.docFreq([...words]);
-    const terms = [...words]
+    // the rarest words, but only as many as keep the match set small: ranking every picture
+    // that says "building" or "house" (hundreds of thousands) took seconds per page
+    const ranked = [...words]
       .filter((w) => {
         const d = freq.get(w) ?? 0;
         return d >= 3 && d <= n * 0.08;
       })
-      .sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0))
-      .slice(0, 6);
+      .sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0));
+    const budget = Math.max(20_000, n * 0.02);
+    const terms: string[] = [];
+    let matches = 0;
+    for (const w of ranked) {
+      const d = freq.get(w) ?? 0;
+      if (terms.length >= 6 || (terms.length >= 2 && matches + d > budget)) break;
+      terms.push(w);
+      matches += d;
+    }
     if (!terms.length) return { items: [], total: 0, terms };
     const dominant = it.quality?.dominant ? colourTag(it.quality.tags) : undefined;
     const res = this.search({ ...params, q: terms.join(' '), any: true, boostTag: dominant, sort: 'relevance', limit: (params.limit ?? 48) + 1 });
@@ -1159,16 +1260,22 @@ export class IndexStore {
       // near-duplicate collapse: keep the better-scoring copy visible
       const bs = bands(q.dhash);
       const seen = new Set<number>([rid]);
+      // candidates come with their hash and score straight from SQL: parsing each one's whole
+      // record in JS was the API's single biggest cost (seconds a minute)
       outer: for (let b = 0; b < bs.length; b++) {
-        const cands = this.st('SELECT rid FROM dh WHERE band = ? AND val = ? LIMIT 64').all(b, bs[b]) as { rid: number }[];
+        const cands = this.st(
+          `SELECT d.rid AS rid, i.id AS id, i.qscore AS score, json_extract(i.data, '$.quality.dhash') AS hash
+           FROM dh d JOIN items i ON i.rid = d.rid
+           WHERE d.band = ? AND d.val = ? AND i.dupe = 0 AND i.qscore IS NOT NULL LIMIT 32`,
+        ).all(b, bs[b]) as { rid: number; id: string; score: number; hash: string | null }[];
         for (const c of cands) {
           if (seen.has(c.rid)) continue;
           seen.add(c.rid);
-          const other = this.load(c.rid);
-          if (!other?.quality || other.dupeOf) continue;
-          if (hamming(other.quality.dhash, q.dhash) > 4) continue;
-          if (q.score > other.quality.score) this.update(c.rid, other, { ...other, dupeOf: it.id });
-          else it.dupeOf = other.id;
+          if (!c.hash || hamming(c.hash, q.dhash) > 4) continue;
+          if (q.score > c.score) {
+            const other = this.load(c.rid);
+            if (other) this.update(c.rid, other, { ...other, dupeOf: it.id });
+          } else it.dupeOf = c.id;
           break outer;
         }
       }
@@ -1328,6 +1435,11 @@ export class IndexStore {
   }
 
   close() {
+    const w = this.checkpointer;
+    this.checkpointer = null;
+    void w?.terminate();
+    this.readers?.close();
+    this.readers = null;
     this.stmts.clear();
     this.db?.close();
     this.db = null;
@@ -1357,7 +1469,7 @@ function popcount(n: number): number {
 
 export const indexStore = new IndexStore();
 /** The 18+ index: same shape, its own file (data/index-adult.db). */
-export const adultIndex = new IndexStore(path.join(dataDir(), 'index-adult.db'));
+export const adultIndex = new IndexStore(path.join(dataDir(), 'index-adult.db'), { readers: 1 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.once(sig, () => {

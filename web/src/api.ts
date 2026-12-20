@@ -31,6 +31,8 @@ export interface Pin {
   /** a few readable subject tags (each one a search) and who made it */
   tags?: string[];
   creator?: string;
+  /** the server's 64-bit difference hash (hex), when the picture was probed */
+  dh?: string;
 }
 
 export interface Collection {
@@ -95,7 +97,7 @@ interface WebImage {
   height?: number;
   mature?: boolean;
   warning?: string;
-  quality?: { score: number; tier: string; dominant: string; width?: number; height?: number };
+  quality?: { score: number; tier: string; dominant: string; width?: number; height?: number; dhash?: string };
   ai?: 'ai' | 'likely' | 'camera' | 'unknown';
   tags?: string[];
   creator?: string;
@@ -156,6 +158,7 @@ function webPin(it: WebImage): Pin {
     score: it.quality?.score,
     keys: keysOf(it),
     ai: it.ai,
+    dh: it.quality?.dhash,
   };
 }
 
@@ -202,15 +205,23 @@ export async function search(q: string, page: number, mature: boolean, showAi = 
   return (await searchPage(q, page, mature, showAi, f, fast)).pins;
 }
 
+export interface SearchPage {
+  pins: Pin[];
+  related: Related[];
+  /** false: the quick index half of the page (`fast`); the full page is still coming */
+  complete: boolean;
+  /** like:<id> pages: the picture they start from */
+  origin?: Pin;
+}
+
+/**
+ * Pages asked for in the last minute, by address: a topic chip starts its search on
+ * touch-down and the feed it opens picks up the same request, already under way.
+ */
+const pageCache = new Map<string, { at: number; p: Promise<SearchPage> }>();
+
 /** A results page plus the refinements the server found in it. */
-export async function searchPage(
-  q: string,
-  page: number,
-  mature: boolean,
-  showAi = false,
-  f: Filters = {},
-  fast = false,
-): Promise<{ pins: Pin[]; related: Related[] }> {
+export function searchPage(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}, fast = false): Promise<SearchPage> {
   const p = new URLSearchParams({ q, page: String(page) });
   // fast: the index half of the page only (~0.1 s), painted while live sources answer
   if (fast) p.set('fast', '1');
@@ -220,8 +231,42 @@ export async function searchPage(
   if (f.shape) p.set('shape', f.shape);
   if (f.hd) p.set('hd', '1');
   if (f.kind) p.set('kind', f.kind);
-  const d = await json<{ results: WebImage[]; related?: Related[] }>(`/api/search?${p}`);
-  return { pins: d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin), related: d.related ?? [] };
+  const url = `/api/search?${p}`;
+  const hit = pageCache.get(url);
+  if (hit && Date.now() - hit.at < 60_000) return hit.p;
+  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; origin?: WebImage }>(url).then((d) => ({
+    pins: d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin),
+    related: d.related ?? [],
+    complete: d.complete !== false,
+    origin: d.origin ? webPin(d.origin) : undefined,
+  }));
+  req.catch(() => pageCache.get(url)?.p === req && pageCache.delete(url));
+  pageCache.set(url, { at: Date.now(), p: req });
+  while (pageCache.size > 24) pageCache.delete(pageCache.keys().next().value as string);
+  return req;
+}
+
+/**
+ * A page in two steps: the index half at once (`onFirst`), then the whole page. When the
+ * server already has the whole page, the first answer is it and there is no second request.
+ */
+export async function searchInSteps(
+  q: string,
+  page: number,
+  mature: boolean,
+  showAi: boolean,
+  f: Filters,
+  onFirst: (first: SearchPage) => void,
+): Promise<SearchPage> {
+  let first: SearchPage | null = null;
+  try {
+    first = await searchPage(q, page, mature, showAi, f, true);
+  } catch {
+    /* the full request below says whether the server is reachable */
+  }
+  if (first?.complete) return first;
+  if (first?.pins.length) onFirst(first);
+  return searchPage(q, page, mature, showAi, f);
 }
 
 /** Search-box suggestions (tags and earlier searches that start with what's typed). */
@@ -412,4 +457,17 @@ export async function passkeyLogin(username: string): Promise<Me> {
     extensions: cred.getClientExtensionResults(),
   };
   return authCall<{ user: Me }>('/auth/passkey/login/finish', 'POST', { state, credential }).then((d) => d.user);
+}
+
+/** Admin and moderator endpoints (same-origin session cookie). */
+export async function adminCall<T = Record<string, unknown>>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: body === undefined ? 'GET' : 'POST',
+    credentials: 'same-origin',
+    headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+  return data;
 }

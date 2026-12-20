@@ -86,19 +86,37 @@ const FEEDS_KEY = 'oc.feeds';
 const FEEDS_MAX = 8;
 type FeedEntry = { at: number; pins: Pin[] };
 
+/** Read from storage once per page load; writes go to memory at once and to storage when idle. */
+let feeds: Record<string, FeedEntry> | null = null;
 function readFeeds(): Record<string, FeedEntry> {
+  if (feeds) return feeds;
   try {
     const v = JSON.parse(localStorage.getItem(FEEDS_KEY) || '{}');
-    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    feeds = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
   } catch {
-    return {};
+    feeds = {};
+  }
+  return feeds!;
+}
+
+let flushQueued = false;
+function flushFeeds() {
+  flushQueued = false;
+  try {
+    localStorage.setItem(FEEDS_KEY, JSON.stringify(feeds ?? {}));
+  } catch {
+    clearFeedCache(); // never let a cache crowd out saves
   }
 }
 
 /**
  * A few recent searches, in one bounded key. (It used to be a key per search,
  * which filled the browser's storage until saves silently stopped sticking.)
+ * Kept in memory: parsing and re-writing ~0.5 MB of JSON on every feed switch
+ * showed up as a long task on phones.
  */
+addEventListener('pagehide', () => flushQueued && flushFeeds());
+
 export const feedCache = {
   get(key: string): Pin[] {
     const e = readFeeds()[key];
@@ -107,18 +125,17 @@ export const feedCache = {
   put(key: string, pins: Pin[]) {
     const all = readFeeds();
     all[key] = { at: Date.now(), pins: pins.slice(0, 60) };
-    const keep = Object.entries(all)
-      .sort((a, b) => b[1].at - a[1].at)
-      .slice(0, FEEDS_MAX);
-    try {
-      localStorage.setItem(FEEDS_KEY, JSON.stringify(Object.fromEntries(keep)));
-    } catch {
-      clearFeedCache(); // never let a cache crowd out saves
-    }
+    const keys = Object.keys(all).sort((a, b) => all[b].at - all[a].at);
+    for (const k of keys.slice(FEEDS_MAX)) delete all[k];
+    if (flushQueued) return;
+    flushQueued = true;
+    const idle = (cb: () => void) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(cb, { timeout: 5000 }) : setTimeout(cb, 1500));
+    idle(flushFeeds);
   },
 };
 
 export function clearFeedCache() {
+  feeds = null;
   try {
     localStorage.removeItem(FEEDS_KEY);
     for (let i = localStorage.length - 1; i >= 0; i--) {

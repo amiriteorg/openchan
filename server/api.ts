@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type {
+  ImageQuality,
   IndexStartPayload,
   IndexedImage,
   IndexStatusResponse,
@@ -26,7 +28,6 @@ import { handleCanvasApi } from './canvasApi';
 import { itemBlocked, urlBlocked } from './adminSettings';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
 import { analyze as analyzeQuality } from './quality';
-import { keysOf } from '../src/lib/dedupe';
 import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
 import { rerank } from './rerank';
@@ -46,6 +47,8 @@ interface SearchCacheEntry {
 }
 
 const searchCache = new Map<string, SearchCacheEntry>();
+/** the index half of a page, shared by its quick (`fast`) and full requests that arrive together */
+const indexHalfCache = new Map<string, { at: number; rows: IndexedImage[] }>();
 const inflight = new Map<string, Promise<SearchResponse>>();
 const SEARCH_TTL = 10 * 60 * 1000;
 /** federated search answers within this budget; slower sources land in the index */
@@ -71,7 +74,59 @@ function putSearch(key: string, response: SearchResponse, ttl?: number) {
   }
 }
 
+/* ---------------- event-loop lag ---------------- */
+
+/**
+ * How long a ready callback waited for the main thread over the last second (95th
+ * percentile, ms). Every request is a callback: this is the delay a visitor feels on
+ * top of the work itself. Background jobs back off while it's high.
+ */
+const loopDelay = monitorEventLoopDelay({ resolution: 10 });
+loopDelay.enable();
+let lagP95 = 0;
+setInterval(() => {
+  lagP95 = Math.round(loopDelay.percentile(95) / 1e6);
+  loopDelay.reset();
+}, 1000).unref();
+export const loopLag = () => lagP95;
+
 /* ---------------- background quality probe ---------------- */
+
+/**
+ * Probe results are written in batches, one transaction every quarter second: a commit
+ * per picture (dozens a second when the probe catches up) was a large share of the
+ * main thread's time.
+ */
+const applyQueue: [string, ImageQuality | null][] = [];
+/** probed, not yet written: the queue mustn't hand these out again meanwhile */
+const applyPending = new Set<string>();
+let applyTimer: NodeJS.Timeout | null = null;
+function queueQuality(id: string, q: ImageQuality | null) {
+  applyQueue.push([id, q]);
+  applyPending.add(id);
+  applyTimer ??= setTimeout(flushQuality, 250);
+}
+/** ~15 ms of writes per turn of the event loop, then the rest after other work had its go */
+function flushQuality() {
+  applyTimer = null;
+  const t0 = performance.now();
+  try {
+    indexStore.transaction(() => {
+      while (applyQueue.length && performance.now() - t0 < 15) {
+        const [bid, bq] = applyQueue.shift()!;
+        applyPending.delete(bid);
+        try {
+          indexStore.applyQuality(bid, bq);
+        } catch (err) {
+          console.error('[quality] could not record', bid, err instanceof Error ? err.message : err);
+        }
+      }
+    });
+  } catch (err) {
+    console.error('[quality] batch failed', err);
+  }
+  if (applyQueue.length) applyTimer = setTimeout(flushQuality, 20);
+}
 
 let qualityStarted = false;
 const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
@@ -84,8 +139,6 @@ const qualityState = { running: false, done: 0, failed: 0, lastAt: 0 };
 function startQualityWorker() {
   if (qualityStarted || process.env.OPENCHAN_QUALITY === '0') return;
   qualityStarted = true;
-  // a stray rejection gets logged instead of taking the whole server (images, search, crawls) down
-  process.on('unhandledRejection', (err) => console.error('[unhandled rejection]', err));
   const CONCURRENCY = Math.min(Math.max(Number(process.env.OPENCHAN_PROBE_CONCURRENCY) || 28, 1), 40);
   const HOST_GAP = 350;
   // big image CDNs take a few requests at once; everyone else gets one at a time
@@ -104,9 +157,14 @@ function startQualityWorker() {
       return '';
     }
   };
+  let refilledAt = 0;
   const take = (): IndexedImage | undefined => {
-    if (queue.length < CONCURRENCY * 4) {
-      queue = indexStore.nextToProbe(400).filter((it) => !inFlight.has(it.id));
+    // refilling reads and parses 400 records: when the backlog is thin (or its hosts are
+    // resting) every lane asked for it on every turn, several times a second
+    const now0 = Date.now();
+    if (queue.length < CONCURRENCY * 2 && now0 - refilledAt > (queue.length ? 5000 : 1000)) {
+      refilledAt = now0;
+      queue = indexStore.nextToProbe(400).filter((it) => !inFlight.has(it.id) && !applyPending.has(it.id));
     }
     const now = Date.now();
     const i = queue.findIndex((it) => {
@@ -120,7 +178,7 @@ function startQualityWorker() {
         const h = hostOf(it);
         if (!h) return false;
         if ((hostFails.get(h) ?? 0) >= 5 && (hostFreeAt.get(h) ?? 0) > now) {
-          indexStore.applyQuality(it.id, null);
+          queueQuality(it.id, null);
           return false;
         }
         return true;
@@ -145,28 +203,25 @@ function startQualityWorker() {
         continue;
       }
       // someone is scrolling onto pictures that need resizing: they get the CPU first
-      while (liveImageWork() > 2) await new Promise((r) => setTimeout(r, 150));
+      // ...and while visitors' requests are queueing behind the main thread
+      while (liveImageWork() > 2 || lagP95 > 80 || applyQueue.length > 60) await new Promise((r) => setTimeout(r, 150 + Math.random() * 150));
       const host = hostOf(it);
       busyHosts.set(host, (busyHosts.get(host) ?? 0) + 1);
       inFlight.add(it.id);
       qualityState.running = true;
       try {
-        indexStore.applyQuality(it.id, await withDeadline(analyzeQuality(it), 60_000, 'probe'));
+        queueQuality(it.id, await withDeadline(analyzeQuality(it), 60_000, 'probe'));
         qualityState.done++;
         hostFails.delete(host);
       } catch {
-        try {
-          indexStore.applyQuality(it.id, null);
-        } catch (err) {
-          console.error('[quality] could not record failure', err);
-        }
+        queueQuality(it.id, null);
         qualityState.failed++;
         const f = (hostFails.get(host) ?? 0) + 1;
         hostFails.set(host, f);
         if (hostFails.size > 5000) hostFails.clear();
         if (f === 5) {
           // its queued pictures wait for the weekly retry rather than block the queue
-          for (const q of queue) if (hostOf(q) === host) indexStore.applyQuality(q.id, null);
+          for (const q of queue) if (hostOf(q) === host) queueQuality(q.id, null);
           queue = queue.filter((q) => hostOf(q) !== host);
         }
       } finally {
@@ -293,13 +348,13 @@ const PAGE_FROM_INDEX = 120;
  * pictures matching every word, then those matching only some. The second
  * half excludes the first in the query itself, so page 3 never repeats page 1.
  */
-export function indexForQuery(query: string, page: number, mature: boolean, hideAi: boolean, filters: Filters, store = indexStore): IndexedImage[] {
+export async function indexForQuery(query: string, page: number, mature: boolean, hideAi: boolean, filters: Filters, store = indexStore): Promise<IndexedImage[]> {
   const base = { q: query, mature, hideAi, ...indexFilters(filters), limit: PAGE_FROM_INDEX };
   const start = (page - 1) * PAGE_FROM_INDEX;
-  const exact = store.search({ ...base, offset: start });
+  const exact = await store.searchAsync({ ...base, offset: start });
   const words = query.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 1).length;
   if (words < 2 || exact.items.length >= PAGE_FROM_INDEX) return exact.items as IndexedImage[];
-  const loose = store.search({ ...base, any: true, notAll: true, offset: Math.max(0, start - exact.total), limit: PAGE_FROM_INDEX - exact.items.length });
+  const loose = await store.searchAsync({ ...base, any: true, notAll: true, offset: Math.max(0, start - exact.total), limit: PAGE_FROM_INDEX - exact.items.length });
   const ids = new Set(exact.items.map((i) => i.id));
   return [...exact.items, ...loose.items.filter((i) => !ids.has(i.id))] as IndexedImage[];
 }
@@ -329,13 +384,57 @@ setAnyHostPolicy((url) => {
   return !!k && (recentImageKeys.has(k) || indexStore.knowsImage(url) || adultIndex.knowsImage(url));
 });
 
-function warmResultImages(results: WebImage[]) {
+/** a page served again from the cache was warmed the first time: don't queue 244 jobs per hit */
+const warmedPages = new WeakMap<object, number>();
+function warmResultImages(results: WebImage[], page?: object) {
   rememberResultImages(results);
+  if (page) {
+    const at = warmedPages.get(page);
+    if (at && Date.now() - at < 10 * 60_000) return;
+    warmedPages.set(page, Date.now());
+  }
   const jobs: { url: string; any: boolean; width: number }[] = [];
   results.slice(0, 30).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
   results.slice(0, 4).forEach((it) => jobs.push({ ...fullOrigin(it), width: FULL_WIDTH }));
   results.slice(30, 240).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
   prefetchImages(jobs);
+}
+
+/** What the web app reads of a search result (web/src/api.ts webPin), and nothing else. */
+function slimResult(it: WebImage) {
+  const q = (it as IndexedImage).quality;
+  return {
+    id: it.id,
+    source: it.source,
+    sourceName: it.sourceName,
+    title: it.title,
+    pageUrl: it.pageUrl,
+    thumbUrl: it.thumbUrl,
+    fullUrl: it.fullUrl,
+    originalUrl: it.originalUrl,
+    width: it.width,
+    height: it.height,
+    creator: it.creator || undefined,
+    tags: it.tags?.length ? it.tags.slice(0, 16) : undefined,
+    mature: it.mature || undefined,
+    warning: it.warning || undefined,
+    ai: it.ai,
+    quality: q ? { score: q.score, tier: q.tier, dominant: q.dominant, width: q.width, height: q.height, dhash: q.dhash } : undefined,
+  };
+}
+
+/** Into the index a slice at a time, the event loop free in between (a page at once held requests ~0.2 s). */
+async function addInSlices(items: WebImage[], query: string, page: number) {
+  for (let i = 0; i < items.length; i += 16) {
+    if (i) await new Promise((r) => setImmediate(r));
+    try {
+      indexStore.transaction(() => {
+        for (const item of items.slice(i, i + 16)) indexStore.add(item, query, page);
+      });
+    } catch {
+      // never let indexing break search
+    }
+  }
 }
 
 async function search(
@@ -366,16 +465,20 @@ async function search(
     // "More like this": like:<item id>
     if (query.startsWith('like:')) {
       const limit = 60;
-      const r = indexStore.similar(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
-      const kept = gate(r.items, { query: '', hideAi, keepOrder: true }).kept.filter((i) => !itemBlocked(i)).map((i) => ({ ...i, indexed: true }));
-      const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms };
+      const r = await indexStore.similarAsync(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
+      // the same serving rules as every other page (blur warnings, 18+, the minors check)
+      const kept = serveFilter(gate(r.items, { query: '', hideAi, keepOrder: true }).kept, mature).map((i) => ({ ...i, indexed: true }));
+      // the picture itself heads its page: like:<id> doubles as the picture's own address
+      const self = page === 1 ? indexStore.get(query.slice(5)) : undefined;
+      const origin = self ? serveFilter([self], mature)[0] : undefined;
+      const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms, origin };
       putSearch(key, response);
       return response;
     }
 
     if (indexOnly) {
       const limit = 48;
-      const local = indexStore.search({
+      const local = await indexStore.searchAsync({
         q: query,
         mature,
         hideAi,
@@ -405,15 +508,7 @@ async function search(
       topic,
       // keep search snappy: answer with what arrived; stragglers feed the index
       deadline: deadlineMs,
-      onLate: (late) => {
-        try {
-          indexStore.transaction(() => {
-            for (const item of late.items) indexStore.add(item, query, page);
-          });
-        } catch {
-          /* ignore */
-        }
-      },
+      onLate: (late) => void addInSlices(late.items, query, page),
     });
     partial = outcomes.some((o) => o.error === 'still loading');
     noteSourceOutcomes(outcomes.map((o) => ({ id: o.id, ms: o.ms, count: o.items.length, error: o.error })));
@@ -429,15 +524,7 @@ async function search(
 
     // Index everything we just fetched so future searches can fall back on it,
     // after the answer has gone out (the page doesn't need it)
-    setImmediate(() => {
-      try {
-        indexStore.transaction(() => {
-          for (const item of live) indexStore.add(item, query, page);
-        });
-      } catch {
-        // never let indexing break search
-      }
-    });
+    setImmediate(() => void addInSlices(live, query, page));
 
     // anything already sent on earlier pages of this query (several sources ignore paging)
     const sent = new Set<string>();
@@ -454,37 +541,46 @@ async function search(
     // the local index (a million crawled pictures, probed for quality) is searched alongside
     let local: WebImage[] = [];
     try {
-      let raw = topic
-        ? indexStore.search({
-            tag: topic.id,
+      // the quick half and the full page ask the same of the index: work it out once
+      const rawKey = keyFor(page, false);
+      const memo = indexHalfCache.get(rawKey);
+      let raw: IndexedImage[];
+      if (memo && Date.now() - memo.at < 60_000) raw = memo.rows;
+      else {
+        raw = topic
+          ? (await indexStore.searchAsync({
+              tag: topic.id,
+              mature,
+              hideAi,
+              ...indexFilters(filters),
+              minQuality: 55,
+              sort: 'quality',
+              limit: PAGE_FROM_INDEX,
+              offset: (page - 1) * PAGE_FROM_INDEX,
+            })).items
+          : await indexForQuery(query, page, mature, hideAi, filters);
+        // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
+        // their own index words always get half their page that way; others only when tags run short
+        if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
+        if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
+          // a few distinctive words, not every term: an OR over very common words would scan half the index
+          const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
+          const more = (await indexStore.searchAsync({
+            q: words,
+            any: true,
             mature,
             hideAi,
             ...indexFilters(filters),
-            minQuality: 55,
+            // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
             sort: 'quality',
-            limit: PAGE_FROM_INDEX,
-            offset: (page - 1) * PAGE_FROM_INDEX,
-          }).items
-        : indexForQuery(query, page, mature, hideAi, filters);
-      // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
-      // their own index words always get half their page that way; others only when tags run short
-      if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
-      if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
-        // a few distinctive words, not every term: an OR over very common words would scan half the index
-        const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
-        const more = indexStore.search({
-          q: words,
-          any: true,
-          mature,
-          hideAi,
-          ...indexFilters(filters),
-          // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
-          sort: 'quality',
-          limit: PAGE_FROM_INDEX - raw.length,
-          offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
-        }).items;
-        const ids = new Set(raw.map((i) => i.id));
-        raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
+            limit: PAGE_FROM_INDEX - raw.length,
+            offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
+          })).items;
+          const ids = new Set(raw.map((i) => i.id));
+          raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
+        }
+        indexHalfCache.set(rawKey, { at: Date.now(), rows: raw });
+        while (indexHalfCache.size > 60) indexHalfCache.delete(indexHalfCache.keys().next().value as string);
       }
       const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
       local = gate(
@@ -499,8 +595,8 @@ async function search(
     if (mature) {
       try {
         const adultRaw = topic
-          ? adultIndex.search({ tag: topic.id, mature: true, hideAi, ...indexFilters(filters), limit: 60, offset: (page - 1) * 60 }).items
-          : indexForQuery(query, page, true, hideAi, filters, adultIndex).slice(0, 60);
+          ? (await adultIndex.searchAsync({ tag: topic.id, mature: true, hideAi, ...indexFilters(filters), limit: 60, offset: (page - 1) * 60 })).items
+          : (await indexForQuery(query, page, true, hideAi, filters, adultIndex)).slice(0, 60);
         const have = new Set([...fresh, ...local].flatMap((i) => identityKeys(i)));
         const adult = gate(
           adultRaw.filter((i) => !identityKeys(i).some((k) => have.has(k)) && !forbiddenAdult(i)),
@@ -529,6 +625,8 @@ async function search(
       sources,
       indexedCount,
       mature,
+      // with a colour or photo/graphic filter there are no live sources to wait for
+      complete: !fast || !liveCanPass,
     };
     try {
       indexStore.prioritize(results.filter((r) => !(r as IndexedImage).quality).slice(0, 120).map((r) => r.id));
@@ -755,6 +853,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       sources: enabledSourceIds(),
       indexSize: indexStore.size,
       publicBoards: publicStore.listBoards().length,
+      loopLagMs: lagP95,
     });
     return true;
   }
@@ -776,11 +875,20 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     }
     try {
       const fast = url.searchParams.get('fast') === '1';
-      const found = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, url.searchParams.get('ai') === 'hide', parseFilters(url.searchParams), fast);
+      const hideAi = url.searchParams.get('ai') === 'hide';
+      const filters = parseFilters(url.searchParams);
+      const found = await search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, hideAi, filters, fast);
       // a takedown applies at once, even to pages still in the search cache
-      const response = found.results.some(itemBlocked) ? { ...found, results: found.results.filter((r) => !itemBlocked(r)) } : found;
-      sendJson(res, 200, response);
-      warmResultImages(response.results);
+      const results = found.results.some(itemBlocked) ? found.results.filter((r) => !itemBlocked(r)) : found.results;
+      // the app reads a handful of fields per picture: descriptions, licences and probe
+      // details were 40% of every page (`full=1` keeps them, for older clients and tools)
+      const full = url.searchParams.get('full') === '1';
+      const origin = found.origin && !itemBlocked(found.origin) ? (full ? found.origin : slimResult(found.origin)) : undefined;
+      sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult) });
+      warmResultImages(results, found);
+      // the quick half went out: the full page starts now, so the app's follow-up request
+      // joins it in flight instead of starting from zero
+      if (fast && found.complete === false) void search(q, page, mature, indexOnly, SEARCH_DEADLINE_MS, hideAi, filters).catch(() => {});
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : 'Search failed' });
     }
@@ -1034,7 +1142,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       res.statusCode = result.status;
       corsHeaders(res);
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
+      // a dead link stays dead for a while; a slow one may answer soon (the proxy keeps trying)
+      res.setHeader('Cache-Control', result.status === 404 ? 'public, max-age=600' : result.status >= 500 ? 'public, max-age=20' : 'no-store');
       res.end(result.message);
       return true;
     }

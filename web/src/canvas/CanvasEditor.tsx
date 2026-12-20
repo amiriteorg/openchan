@@ -809,6 +809,18 @@ export default function CanvasEditor({ canvasId, editKey, readOnly = false, titl
           </MainMenu>
         </Excalidraw>
       )}
+      {/* phones: adding pictures is the canvas's main move, so it floats in reach of a thumb
+          (the top row is full with the shape tools there) */}
+      {!gone && initial && canEdit && onRequestImages && (
+        <button type="button" className="occ-fab" onClick={requestImages} aria-label="Add images" title="Add images">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7" />
+            <path d="M16 5h6M19 2v6" />
+            <circle cx="9" cy="9" r="2" />
+            <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
+          </svg>
+        </button>
+      )}
       {(status === 'offline' || status === 'paused') && <div className="occ-badge">{statusText[status]}</div>}
       {toast && (
         <div className="occ-toast" role="status">

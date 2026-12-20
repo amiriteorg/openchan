@@ -94,7 +94,7 @@ function applyTakedown(t: Takedown) {
         );
       })
       .then((m) => setRemoved(fromMain + m))
-      .catch(() => {});
+      .catch((err) => console.error('[takedown] sweep failed', err));
   }
 }
 

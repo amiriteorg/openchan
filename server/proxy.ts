@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
+
+// one libvips thread per resize, many resizes side by side (the libuv pool is sized to the
+// cores): measured ~15% faster under load than a few resizes each fanning out to every core.
+// libvips' own operation cache only holds memory here: every variant is cached as bytes below.
+sharp.concurrency(1);
+sharp.cache(false);
 import { USER_AGENT, readCapped, safeFetch } from './util';
 import { stripTracking } from '../src/lib/dedupe';
 import { openverseToken } from './sources';
@@ -430,12 +436,28 @@ let liveWork = 0;
 export const liveImageWork = () => liveWork;
 const rawInflight = new Map<string, Promise<RawResult>>();
 
+/**
+ * Upstream failures, remembered for a while: a dead link used to cost every visitor
+ * (and every tile retry) the full upstream timeout again.
+ */
+const rawFailed = new Map<string, { at: number; ttl: number; status: number; message: string }>();
+function noteFailure(key: string, r: { status: number; message: string }) {
+  if (r.status === 403 || r.status === 413) return;
+  rawFailed.set(key, { at: Date.now(), ttl: r.status === 404 ? 30 * 60_000 : 2 * 60_000, status: r.status, message: r.message });
+  while (rawFailed.size > 20_000) rawFailed.delete(rawFailed.keys().next().value as string);
+}
+
 async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawResult> {
   const rawKey = opts.referer ? `raw::${opts.referer}::${raw}` : `raw::${raw}`;
   const cached = getRaw(rawKey);
   if (cached) return { ok: true, ...cached };
   const pending = rawInflight.get(rawKey);
   if (pending) return pending;
+  const failed = rawFailed.get(rawKey);
+  if (failed) {
+    if (Date.now() - failed.at < failed.ttl) return { ok: false, status: failed.status, message: failed.message };
+    rawFailed.delete(rawKey);
+  }
 
   const work = (async (): Promise<RawResult> => {
     try {
@@ -466,7 +488,7 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
 
       const res = await safeFetch(raw, {
         headers,
-        signal: AbortSignal.timeout(18_000),
+        signal: AbortSignal.timeout(12_000),
       });
       if (!res.ok) {
         try {
@@ -521,7 +543,9 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
 
   rawInflight.set(rawKey, work);
   try {
-    return await work;
+    const r = await work;
+    if (!r.ok) noteFailure(rawKey, r);
+    return r;
   } finally {
     rawInflight.delete(rawKey);
   }
@@ -543,7 +567,9 @@ async function shapeImage(
   if (!width && format === 'original') return { body, type };
   if (type === 'image/gif' || type === 'image/svg+xml') return { body, type };
 
-  const quality = Math.max(35, Math.min(95, Math.round(transform.quality ?? 78)));
+  // grid tiles (≤ 720 px, drawn at a third of that on a phone) at 70: ~15% lighter, no
+  // visible difference at that density; the viewer keeps 78
+  const quality = Math.max(35, Math.min(95, Math.round(transform.quality ?? (width && width <= 720 ? 70 : 78))));
   try {
     let pipeline = sharp(body, { failOn: 'none', animated: false }).rotate();
     if (width) {

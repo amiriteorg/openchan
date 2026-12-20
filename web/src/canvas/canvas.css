@@ -140,3 +140,16 @@
 .occ-btn, .occ-here, .occ-status { white-space: nowrap; }
 /* Excalidraw's own avatar strip repeats the "N here" count: one indicator is enough */
 .occ .excalidraw .UserList, .occ .excalidraw .UserList__wrapper { display: none !important; }
+
+/* phones: "Add images" floats above the bottom bar, in reach of a thumb */
+.occ-fab { display: none; }
+@media (max-width: 760px) {
+  .occ-fab {
+    display: grid; place-items: center; position: absolute; z-index: 5;
+    right: max(16px, env(safe-area-inset-right)); bottom: calc(max(16px, env(safe-area-inset-bottom)) + 72px);
+    width: 52px; height: 52px; border-radius: 16px; border: 0;
+    background: #111; color: #fff; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  }
+  .occ-fab:active { transform: scale(0.95); }
+  .occ[data-theme='dark'] .occ-fab { background: #f2f2f2; color: #111; }
+}

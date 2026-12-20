@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Ban, Check, EyeOff, Lock, MoreHorizontal, Pin as PinIcon, Trash2, Unlock } from 'lucide-react';
-import { adminCall } from './admin';
+import { adminCall } from './api';
 import { href, timeAgo } from './state';
 import { Empty, Spinner } from './ui';
 

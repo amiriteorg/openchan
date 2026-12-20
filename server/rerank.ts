@@ -1,5 +1,5 @@
 import type { IndexedImage, WebImage } from '../src/types';
-import { itemTopicScore, topicScore, type Topic } from '../src/lib/categories';
+import { itemTopicScore, type Topic } from '../src/lib/categories';
 import { ruleOn } from './rules';
 
 /**

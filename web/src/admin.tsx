@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Pause, Play, Plus, RotateCcw, X } from 'lucide-react';
+import { Pause, Play, Plus, X } from 'lucide-react';
+import { adminCall } from './api';
+
+export { adminCall };
 import { href, userStore, useStore } from './state';
 import { Empty, Spinner } from './ui';
 import { Moderation } from './moderation';
@@ -15,18 +18,6 @@ const TABS: [AdminTab, string][] = [
   ['moderation', 'Moderation'],
   ['takedowns', 'Takedowns'],
 ];
-
-export async function adminCall<T = Record<string, unknown>>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
-    credentials: 'same-origin',
-    headers: body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
-  return data;
-}
 
 interface Lane {
   id: string;
