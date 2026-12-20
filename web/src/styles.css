@@ -124,7 +124,7 @@ img { display: block; max-width: 100%; }
 .chip.on.warn { background: var(--danger); color: #fff; }
 .chip .dim { opacity: 0.6; font-weight: 500; }
 .chips { display: flex; gap: 6px; padding: 12px 0 14px; }
-.scroll { overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
+.scroll { overflow-x: auto; overflow-y: hidden; touch-action: pan-x pan-y; scrollbar-width: none; overscroll-behavior-x: contain; -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
 .scroll::-webkit-scrollbar { display: none; }
 .btn {
   display: inline-flex;
@@ -571,7 +571,7 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 .small { font-size: 12px; font-weight: 500; }
 
 /* designer filters: size/shape, kind, colour */
-.filter-row { display: flex; align-items: center; gap: 8px; overflow-x: auto; scrollbar-width: none; max-width: 100%; }
+.filter-row { display: flex; align-items: center; gap: 8px; padding-block: 3px; margin-block: -3px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; max-width: 100%; }
 .filter-row::-webkit-scrollbar { display: none; }
 .filter-row > * { flex: none; }
 .swatches { display: inline-flex; gap: 5px; padding: 5px 7px; border-radius: 999px; background: var(--raised); }
@@ -665,7 +665,26 @@ input[type='search']::-webkit-search-cancel-button, input[type='search']::-webki
 /* touch: no hover states that stick after a tap */
 @media (hover: none) {
   .tile:hover img, .card:hover, .coll:hover { transform: none; box-shadow: none; }
+  /* a finger that starts a scroll on a chip mustn't leave it grey */
+  .chip:not(.on):not(.ghost):hover, .btn:not(.primary):not(.on):hover, .picker-btn:hover { background: var(--raised); }
+  .icon:hover, .menu-item:hover { background: none; }
+  .avatar:not(.in):hover { background: var(--raised); color: var(--muted); }
+  .save:not(.on):hover { background: rgba(0, 0, 0, 0.35); }
+  .swatch:hover { transform: none; }
+  .btn.primary:hover, .post-btn:hover { opacity: 1; }
 }
+
+/* phones: no rubber-band at the ends of the page, so the sticky header and filter rows never drag loose */
+@media (max-width: 760px) {
+  html { overscroll-behavior-y: none; }
+}
+
+/* switching query or filters: the last tiles stay, dimmed, until the new ones arrive */
+.stale { opacity: 0.45; pointer-events: none; transition: opacity 0.15s; }
+.feed-progress { position: relative; height: 2px; margin: -2px 0 0; overflow: hidden; border-radius: 2px; }
+.feed-progress::after { content: ''; position: absolute; inset: 0; width: 30%; background: var(--text); opacity: 0.5; animation: feed-progress 0.9s ease-in-out infinite; }
+@keyframes feed-progress { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .feed-progress::after { animation: none; width: 100%; opacity: 0.2; } }
 
 /* fingers (iPhone, iPad): 16px text in fields stops Safari zooming in on focus; bigger targets */
 @media (pointer: coarse) {

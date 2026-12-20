@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ArrowLeft, ImagePlus, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
 import { openThreadCanvas, pinImage } from './canvasPage';
 import {
@@ -58,6 +58,9 @@ const keepSnap = (key: string, s: Snap) => {
 
 const MAX_PAGES = 8;
 
+/** the tiles of the feed just left: a switch to another topic shows them dimmed instead of a blank page */
+let handover: { pins: Pin[]; at: number } = { pins: [], at: 0 };
+
 export function Feed({ q }: { q?: string }) {
   const mature = useStore(matureStore);
   const showAi = useStore(showAiStore);
@@ -70,7 +73,7 @@ export function Feed({ q }: { q?: string }) {
   /** phones: the filter row folds away until asked for (or while a filter is on) */
   const [filtersOpen, setFiltersOpen] = useState(false);
   const similar = q?.startsWith('like:');
-  const [pins, setPins] = useState<Pin[]>([]);
+  const [pins, setPins] = useState<Pin[]>(() => (Date.now() - handover.at < 1500 ? handover.pins : []));
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
   /** page 1 has fully arrived (the fast half alone doesn't count): only then load page 2 */
@@ -88,8 +91,19 @@ export function Feed({ q }: { q?: string }) {
 
   // one tile per picture: thread, id and canonical image keys all count
   const keysFor = (p: Pin) => [p.id, ...(p.thread ? [`t:${p.thread.board}:${p.thread.id}`] : []), ...(p.keys ?? [])];
-  const addPins = (more: Pin[], front = false) =>
-    setPins((cur) => {
+  /** another query or filter is loading: the old tiles stay (dimmed) until the first new ones arrive, no blank page */
+  const [stale, setStale] = useState(false);
+  const replaceNext = useRef(false);
+  const prevBase = useRef('');
+  const addPins = (more: Pin[], front = false) => {
+    // decided now, not inside the updater: the load's finally runs before React applies it
+    const replace = replaceNext.current && more.length > 0;
+    if (replace) {
+      replaceNext.current = false;
+      setStale(false);
+    }
+    setPins((prev) => {
+      const cur = replace ? [] : prev;
       const seen = new Set(cur.flatMap(keysFor));
       const fresh: Pin[] = [];
       for (const p of more) {
@@ -100,6 +114,7 @@ export function Feed({ q }: { q?: string }) {
       }
       return fresh.length ? (front ? [...fresh, ...cur] : [...cur, ...fresh]) : cur;
     });
+  };
 
   useEffect(() => {
     const g = ++gen.current;
@@ -108,6 +123,12 @@ export function Feed({ q }: { q?: string }) {
     setError(null);
     // back / forward: the feed as you left it, no refetch
     const snap = cameBack() && retryKey === 0 ? snaps.get(cacheKey) : undefined;
+    // what the server is asked, minus size and shape (the grid can filter those itself at once)
+    const base = `${query}|${mature}|${showAi}|${filters.color ?? ''}|${filters.kind ?? ''}`;
+    const sameBase = base === prevBase.current;
+    prevBase.current = base;
+    replaceNext.current = false;
+    setStale(false);
     if (snap) {
       setPins(snap.pins);
       setPage(snap.page);
@@ -119,7 +140,14 @@ export function Feed({ q }: { q?: string }) {
     }
     // stale-while-revalidate: paint the last result for this query instantly
     const cached = feedCache.get(cacheKey);
-    setPins(cached);
+    if (cached.length) setPins(cached);
+    else if (sameBase) {
+      // only HD or shape changed: the tiles on screen are filtered at once, new ones join
+    } else {
+      // keep the old tiles, dimmed, until the first new ones replace them
+      replaceNext.current = true;
+      setStale(true);
+    }
     setPage(1);
     setDone(false);
     setSettled(false);
@@ -156,6 +184,12 @@ export function Feed({ q }: { q?: string }) {
       .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
       .finally(() => {
         if (g !== gen.current) return;
+        // nothing new came: don't leave the old query's tiles standing in for it
+        if (replaceNext.current) {
+          replaceNext.current = false;
+          setPins([]);
+        }
+        setStale(false);
         setBusy(false);
         setSettled(true);
       });
@@ -164,6 +198,21 @@ export function Feed({ q }: { q?: string }) {
       setTimeout(() => g === gen.current && !chanShown && c.length && addPins(c), 0);
     });
   }, [query, q, mature, showAi, fk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // the chosen topic stays in sight (the row starts over on each topic): sideways only, never the page
+  useLayoutEffect(() => {
+    const on = document.querySelector<HTMLElement>('.chips.topics .chip.on');
+    const row = on?.parentElement;
+    if (!on || !row) return;
+    const pad = 48;
+    const c = on.getBoundingClientRect();
+    const r = row.getBoundingClientRect();
+    if (c.right > r.right - pad) row.scrollLeft += c.right - r.right + pad;
+    else if (c.left < r.left + pad) row.scrollLeft = Math.max(0, row.scrollLeft + c.left - r.left - pad);
+  }, [q]);
+
+  // switching topic from here: the next feed dims these tiles until its own arrive
+  const leave = () => void (handover = { pins, at: Date.now() });
 
   // remember this feed for back / forward
   useEffect(() => {
@@ -205,6 +254,8 @@ export function Feed({ q }: { q?: string }) {
   // one visual-duplicate registry per feed (new query = fresh registry)
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
   const end = done || page >= MAX_PAGES;
+  /** old tiles standing in while the new query loads */
+  const dim = stale && pins.length > 0;
   // the page has a title row (a search): the filters button sits there; otherwise at the end of the topics
   const titled = !!similar || (!!q && !TOPICS.includes(q));
   const filtersToggle = (
@@ -218,11 +269,11 @@ export function Feed({ q }: { q?: string }) {
     <>
 <div className={`topics-bar${titled ? '' : ' with-toggle'}`}>
               <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
-          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()}>
+          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()} onPointerDown={leave} onClick={leave}>
             For you
           </a>
           {TOPICS.map((t) => (
-            <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)}>
+            <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)} onPointerDown={leave} onClick={leave}>
               {t}
             </a>
           ))}
@@ -278,7 +329,7 @@ export function Feed({ q }: { q?: string }) {
       {related.length > 0 && (
         <ScrollRow className="chips scroll related" label="Related searches">
           {related.map((r) => (
-            <a key={r.q} className="chip ghost" href={href.feed(r.q)}>
+            <a key={r.q} className="chip ghost" href={href.feed(r.q)} onPointerDown={leave} onClick={leave}>
               {r.q.length > r.label.length ? `+ ${r.label}` : r.label}
             </a>
           ))}
@@ -292,13 +343,16 @@ export function Feed({ q }: { q?: string }) {
         </Empty>
       )}
       {!busy && !error && pins.length === 0 && <Empty title={q ? `Nothing for “${q}” yet. Try fewer words, or a related one.` : 'Nothing found.'} />}
+      {dim && <div className="feed-progress" role="progressbar" aria-label="Loading" />}
+      <div className={dim ? 'stale' : undefined}>
       <Masonry
         items={shown}
         aspect={pinAspect}
         keyOf={pinKey}
         render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={() => open(viewable.indexOf(p))} dedupe={dedupe} onGone={hide} />}
       />
-      {busy && <Spinner />}
+      </div>
+      {busy && !dim && <Spinner />}
       {!busy && pins.length > 0 && shown.length === 0 && <Empty title="Nothing matches these filters yet." />}
       {!busy && moreFailed && (
         <p className="feed-end">
