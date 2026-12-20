@@ -10,14 +10,31 @@ import type {
   SourceId,
   WebImage,
 } from '../src/types';
-import { classifyWebImageMature } from '../src/lib/webCrawl';
+import { judge, tagContent, UNRATED_SOURCES, CONTENT_RULES_VERSION, OWN_WARNING_LABELS } from '../src/lib/contentTags';
 import { getSourceInfos } from './sources';
 import { imageKey, keysOf } from '../src/lib/dedupe';
 import { itemBlocked } from './adminSettings';
-import { forbiddenAdult } from '../src/lib/minors';
 import { hit, ruleNum } from './rules';
 import { categorizeItem, TOPICS } from '../src/lib/categories';
 import { itemAi } from './relevance';
+
+export interface SweepState {
+  running: boolean;
+  startedAt: number;
+  finishedAt?: number;
+  checked: number;
+  total: number;
+  /** adult items near minors, deleted */
+  removed: number;
+  /** newly marked 18+ */
+  mature: number;
+  /** 18+ marks taken back (unrated sources whose words no longer read as sexual) */
+  unmarked: number;
+  /** newly given a blur warning */
+  warned: number;
+  /** blur warnings we gave from words that today's words no longer support */
+  unwarned: number;
+}
 
 /**
  * Local, persistent index of normalized image metadata, in SQLite.
@@ -368,8 +385,9 @@ export class IndexStore {
 
   /** Import keeps the stored record (quality, dupe links) as it was. */
   private insertImported(raw: IndexedImage): boolean {
-    let it = withTopics({ ...raw, queries: Array.isArray(raw.queries) ? raw.queries : [] });
-    if (!it.mature && classifyWebImageMature(it)) it = { ...it, mature: true, tags: [...(it.tags ?? []), 'nsfw', 'adult'] };
+    const t = tagContent(withTopics({ ...raw, queries: Array.isArray(raw.queries) ? raw.queries : [] }));
+    if (t.forbidden) return (hit('minors'), false);
+    const it = t.item;
     if (this.ridOf(it.id) !== undefined) return false;
     const dup = this.findByKeys(it);
     if (dup) {
@@ -501,7 +519,14 @@ export class IndexStore {
       next.height = dup.height;
     }
     if (dup.mature) next.mature = true;
-    if (JSON.stringify(next) !== JSON.stringify(before)) this.update(keep.rid, before, next);
+    // the merged text can change the verdict (a description arrives, a copy was rated)
+    const t = tagContent(next);
+    if (t.forbidden) {
+      hit('minors');
+      this.remove(keep.rid);
+      return;
+    }
+    if (JSON.stringify(t.item) !== JSON.stringify(before)) this.update(keep.rid, before, t.item);
   }
 
   private indexHash(rid: number, hex: string) {
@@ -511,34 +536,72 @@ export class IndexStore {
   /* ---------------- public API ---------------- */
 
   /**
-   * Re-run the mature classifier over the whole index. Tags are sticky (an
-   * item that was explicitly rated mature stays mature) but previously missed
-   * 18+ items get picked up.
+   * Re-judge every stored picture with today's rules (contentTags.ts), a slice
+   * at a time so searches never wait: drops adult items near minors, marks
+   * newly recognised 18+ items, adds blur warnings. For sources that never
+   * rate their own pictures (museums, archives), an 18+ mark that came only
+   * from our words is also taken back when the words no longer say so.
    */
-  retagMature(): { checked: number; tagged: number } {
+  async sweep(opts: { unmark?: boolean; onProgress?: (s: SweepState) => void } = {}): Promise<SweepState> {
     this.ensureLoaded();
-    let checked = 0;
-    let tagged = 0;
+    const yieldNow = () => new Promise<void>((r) => setImmediate(r));
+    const total = this.size;
+    const st: SweepState = { running: true, startedAt: Date.now(), checked: 0, total, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
+    this.sweepState = st;
     let after = 0;
-    for (;;) {
-      const rows = this.st('SELECT rid, data FROM items WHERE mature = 0 AND rid > ? ORDER BY rid LIMIT 2000').all(after) as Row[];
-      if (!rows.length) break;
-      this.transaction(() => {
-        for (const r of rows) {
-          after = r.rid;
-          checked++;
-          const it = JSON.parse(r.data) as IndexedImage;
-          if (!classifyWebImageMature(it)) continue;
-          const tags = [...(it.tags ?? [])];
-          if (!tags.includes('nsfw')) tags.push('nsfw');
-          if (!tags.includes('adult')) tags.push('adult');
-          this.update(r.rid, it, { ...it, mature: true, tags });
-          tagged++;
-        }
-      });
+    try {
+      for (;;) {
+        const rows = this.st('SELECT rid, data FROM items WHERE rid > ? ORDER BY rid LIMIT 1000').all(after) as Row[];
+        if (!rows.length) break;
+        this.transaction(() => {
+          for (const r of rows) {
+            after = r.rid;
+            st.checked++;
+            const it = JSON.parse(r.data) as IndexedImage;
+            let next: IndexedImage = it;
+            let forbidden = false;
+            // warnings stored before they were marked as ours: our labels, or a source that never warns
+            if (it.warning && !it.warnedByWords && (UNRATED_SOURCES.has(it.source) || OWN_WARNING_LABELS.has(it.warning))) next = { ...it, warnedByWords: true };
+            if (opts.unmark !== false && it.mature && UNRATED_SOURCES.has(it.source)) {
+              // our own earlier verdict: judge afresh
+              const fresh = judge({ ...next, mature: undefined, tags: (it.tags ?? []).filter((t) => t !== 'nsfw' && t !== 'adult') });
+              forbidden = fresh.forbidden;
+              if (!fresh.mature && !forbidden) {
+                next = { ...next, mature: undefined, tags: (it.tags ?? []).filter((t) => t !== 'nsfw' && t !== 'adult') };
+                st.unmarked++;
+              }
+            }
+            const t = tagContent(next);
+            if (forbidden || t.forbidden) {
+              this.remove(r.rid);
+              st.removed++;
+              continue;
+            }
+            if (t.item.mature && !it.mature) st.mature++;
+            if (t.item.warning && !it.warning) st.warned++;
+            if (!t.item.warning && it.warning) st.unwarned++;
+            if (t.item !== it) this.update(r.rid, it, t.item);
+          }
+        });
+        opts.onProgress?.(st);
+        await yieldNow();
+      }
+    } finally {
+      st.running = false;
+      st.finishedAt = Date.now();
+      this.statsCache = null;
+      if (st.removed) hit('minors', st.removed);
+      if (st.warned) hit('graphic-words', st.warned);
+      this.setMeta('contentSweep', { ...st, version: CONTENT_RULES_VERSION });
     }
-    if (tagged) this.statsCache = null;
-    return { checked, tagged };
+    return st;
+  }
+
+  sweepState: SweepState | null = null;
+
+  /** The last finished sweep (kept in the database). */
+  lastSweep(): (SweepState & { version?: number }) | undefined {
+    return this.getMeta('contentSweep');
   }
 
   /** Add or merge a web image into the index. Returns true when it was new. */
@@ -547,15 +610,16 @@ export class IndexStore {
     if (!item || typeof item.id !== 'string' || !item.thumbUrl) return false;
     // taken down: never (re)indexed; adult material near minors: never, in any index
     if (itemBlocked(item)) return false;
-    if (forbiddenAdult(item) || (item.mature !== true && classifyWebImageMature(item) && forbiddenAdult({ ...item, mature: true }))) {
-      hit('minors');
-      return false;
-    }
-    if (item.mature !== true && classifyWebImageMature(item)) {
-      const tags = item.tags ?? [];
-      item = { ...item, mature: true, tags: tags.includes('nsfw') ? tags : [...tags, 'nsfw', 'adult'] };
-    }
     const q = query.trim();
+    {
+      // judged with the search that found it: adult results of a search near minors never stay
+      const t = tagContent({ ...item, queries: q ? [q] : [] });
+      if (t.forbidden) {
+        hit('minors');
+        return false;
+      }
+      if (t.changed) item = { ...item, mature: t.item.mature, tags: t.item.tags, warning: t.item.warning, warnedByWords: t.item.warnedByWords };
+    }
     return this.transaction(() => {
       const rid = this.ridOf(item.id);
       if (rid === undefined) {
@@ -607,8 +671,20 @@ export class IndexStore {
         next.height = item.height;
         changed = true;
       }
+      if (item.warning && (!next.warning || (next.warnedByWords && !item.warnedByWords))) {
+        // a poster's or labeller's warning replaces one we read from words
+        next.warning = item.warning;
+        next.warnedByWords = item.warnedByWords;
+        changed = true;
+      }
       if (changed) {
-        this.update(rid, existing, next);
+        const t = tagContent(next);
+        if (t.forbidden) {
+          hit('minors');
+          this.remove(rid);
+          return false;
+        }
+        this.update(rid, existing, t.item);
         this.touchQuery(q, 0, page);
       }
       return false;

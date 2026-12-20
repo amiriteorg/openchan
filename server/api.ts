@@ -18,6 +18,8 @@ import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
 import { forbiddenAdult } from '../src/lib/minors';
+import { tagContent } from '../src/lib/contentTags';
+import { startSweep, sweepIfRulesChanged, sweepStatus } from './contentSweep';
 import { hit, ruleOn } from './rules';
 import { handleAdminApi, noteSourceOutcomes } from './admin';
 import { handleCanvasApi } from './canvasApi';
@@ -184,6 +186,8 @@ function startQualityWorker() {
     // a bulk crawl that was running before a restart carries on
     bulkCrawler.resume();
     adultCrawler.resume();
+    // stored pictures judged again when the content rules changed since the last run
+    sweepIfRulesChanged();
     // one-time repair: near-duplicate links made with a broken bit count (fixed in 2026-12)
     if (!indexStore.getMeta('dupeFix1')) {
       const t0 = Date.now();
@@ -508,11 +512,7 @@ async function search(
     // keep first paint light: a page is at most 240 images
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
     // a last check at serving time: the classifier improves, and older index rows keep their old verdict
-    const safe = [...fresh, ...local].filter((it) => {
-      if (itemBlocked(it)) return false;
-      if (!mature && ruleOn('adult-titles') && looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`)) return (hit('adult-titles'), false);
-      return true;
-    });
+    const safe = serveFilter([...fresh, ...local], mature);
     const results: WebImage[] = rerank(safe, { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
@@ -850,7 +850,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 200) : 48,
         offset: Number.isFinite(offset) ? Math.min(Math.max(offset, 0), 5000) : 0,
       });
-      sendJson(res, 200, result);
+      sendJson(res, 200, { ...result, items: serveFilter(result.items, mature) });
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : 'Index search failed' });
     }
@@ -939,8 +939,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       sendJson(res, 405, { error: 'Use POST' });
       return true;
     }
-    const result = indexStore.retagMature();
-    sendJson(res, 200, { ok: true, ...result, status: indexStatus() });
+    startSweep('asked from the index page');
+    sendJson(res, 200, { ok: true, sweep: sweepStatus(), status: indexStatus() });
     return true;
   }
 
@@ -1330,6 +1330,37 @@ ${items}
 }
 
 /** Connect/Express-style middleware wrapper used by the Vite plugin. */
+/**
+ * The last check before anything is served: today's content rules on every
+ * item (index rows keep the verdict they were stored with until the background
+ * re-check reaches them). Drops what is forbidden, hides 18+ when the switch is
+ * off, and sends warned pictures behind 18+ when blurring is switched off.
+ */
+function serveFilter<T extends WebImage>(items: T[], mature: boolean): T[] {
+  const out: T[] = [];
+  for (const raw of items) {
+    if (itemBlocked(raw)) continue;
+    const t = tagContent(raw);
+    if (t.forbidden) {
+      hit('minors');
+      continue;
+    }
+    const it = t.item;
+    if (!mature && it.mature) continue;
+    if (!mature && ruleOn('adult-titles') && looksMatureText(`${it.title} ${(it.tags ?? []).join(' ')}`)) {
+      hit('adult-titles');
+      continue;
+    }
+    if (it.warning && !ruleOn('blur-warned')) {
+      if (!mature) continue;
+      out.push({ ...it, mature: true });
+      continue;
+    }
+    out.push(it);
+  }
+  return out;
+}
+
 export function apiMiddleware(req: IncomingMessage, res: ServerResponse, next: Next) {
   handleApi(req, res)
     .then((handled) => {

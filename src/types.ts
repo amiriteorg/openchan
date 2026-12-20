@@ -63,6 +63,8 @@ export interface WebImage {
   mature?: boolean;
   /** A poster's or labeller's warning (violence, death, politics…): shown blurred, tap to view. */
   warning?: string;
+  /** The warning came from openchan's own reading of the words (src/lib/contentTags.ts), not from the poster or a labeller. */
+  warnedByWords?: boolean;
   /** True when the item was served from (or saved into) the local index. */
   indexed?: boolean;
   /** Page URL to send as Referer when relaying arbitrary web-crawled images. */

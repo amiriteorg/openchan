@@ -1,7 +1,7 @@
 import type { WebImage, WebSourceId } from '../src/types';
 import { TOPICS, isSpam, isTextScreenshot } from '../src/lib/categories';
 import { adultIndex, indexStore, type IndexStore } from './indexStore';
-import { forbiddenAdult } from '../src/lib/minors';
+import { judge } from '../src/lib/contentTags';
 import { ARENA_CHANNELS, getSourceInfos, runSources } from './sources';
 import { ARENA_API, arenaHeaders, arenaImage, channelsIn, type V3Page } from './arena';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
@@ -410,9 +410,14 @@ class BulkCrawler {
         let it = raw;
         if (adult) {
           // the 18+ index keeps only what is adult (the main crawl has the rest), never anything near minors
-          if (!(it.mature === true || classifyWebImageMature(it))) continue;
+          const v = judge({ ...it, queries: [query] });
+          if (!v.mature) continue;
+          if (v.forbidden) {
+            hit('minors');
+            continue;
+          }
           it = { ...it, mature: true };
-          if (forbiddenAdult(it) || !worthIndexingAny(it)) continue;
+          if (!worthIndexingAny(it)) continue;
         } else if (!worthIndexing(it)) continue;
         if (this.store.add(it, query, page)) added++;
       }

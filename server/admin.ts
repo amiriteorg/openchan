@@ -17,6 +17,7 @@ import { adultCrawler, bulkCrawler } from './bulk';
 import { adultIndex, indexStore, type IndexStore } from './indexStore';
 import { webCrawler } from './webCrawler';
 import { rulesReport, setRule } from './rules';
+import { startSweep, sweepStatus } from './contentSweep';
 import { getProxyCacheStats } from './proxy';
 import { getSourceInfos, runSources } from './sources';
 
@@ -159,6 +160,7 @@ export async function handleAdminApi(
       settings: { instances: s.instances, vocab: s.vocab, adultVocab: s.adultVocab ?? [], sites: s.sites ?? [], pausedLanes: s.pausedLanes },
       takedowns: s.takedowns.slice().sort((a, b) => b.at - a.at).slice(0, 200),
       rules: rulesReport(),
+      sweep: sweepStatus(),
       ...(helpers.extra?.() ?? {}),
     });
     return true;
@@ -287,6 +289,14 @@ export async function handleAdminApi(
       return sendJson(res, 400, { error: (e as Error).message }), true;
     }
     sendJson(res, 200, { ok: true, rules: rulesReport() });
+    return true;
+  }
+
+  if (path === '/api/admin/sweep') {
+    const b = await post();
+    if (!b) return true;
+    startSweep('asked from the admin panel');
+    sendJson(res, 200, { ok: true, sweep: sweepStatus() });
     return true;
   }
 

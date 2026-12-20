@@ -95,6 +95,19 @@ interface Overview {
   settings: { instances: Record<'mastodon' | 'pixelfed' | 'lemmy' | 'arena', string[]>; vocab: string[]; adultVocab: string[]; sites: Site[]; pausedLanes: string[] };
   takedowns: TakedownRow[];
   rules: RuleRow[];
+  sweep?: { version: number; running: boolean; main: SweepRun | null; adult: SweepRun | null };
+}
+interface SweepRun {
+  running: boolean;
+  startedAt: number;
+  finishedAt?: number;
+  checked: number;
+  total: number;
+  removed: number;
+  mature: number;
+  unmarked: number;
+  warned: number;
+  unwarned?: number;
 }
 interface RuleRow {
   id: string;
@@ -907,6 +920,7 @@ function RulesTab({ d, reload }: { d: Overview; reload: () => Promise<unknown> }
                     </strong>
                     <span className="dim small">{r.what}</span>
                     {r.kind === 'words' && <WordsEditor r={r} set={set} />}
+                    {r.id === 'content-sweep' && <SweepStatus s={d.sweep} reload={reload} />}
                     <span className="rule-meta small">
                       {r.counts && <span>fired {n(r.hits24h)}× in 24 h</span>}
                       {r.customised && (
@@ -935,6 +949,39 @@ function RulesTab({ d, reload }: { d: Overview; reload: () => Promise<unknown> }
         </section>
       ))}
     </>
+  );
+}
+
+function SweepStatus({ s, reload }: { s: Overview['sweep']; reload: () => Promise<unknown> }) {
+  const runs = [s?.main, s?.adult].filter((x): x is SweepRun => !!x);
+  const sum = (k: keyof SweepRun) => runs.reduce((a, r) => a + (Number(r[k]) || 0), 0);
+  const running = !!s?.running;
+  // while it runs, the overview's own refresh keeps this moving
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => void reload(), 4000);
+    return () => clearInterval(t);
+  }, [running, reload]);
+  const last = runs.map((r) => r.finishedAt ?? 0).reduce((a, b) => Math.max(a, b), 0);
+  return (
+    <span className="rule-meta small sweep">
+      {running ? (
+        <span>
+          Re-checking: {n(sum('checked'))} of {n(sum('total'))}
+        </span>
+      ) : runs.length ? (
+        <span>
+          Last run {ago(last)}: {n(sum('checked'))} checked · {n(sum('removed'))} removed · {n(sum('mature'))} newly 18+ · {n(sum('unmarked'))} 18+ taken back · {n(sum('warned'))} warned · {n(sum('unwarned'))} warnings taken back
+        </span>
+      ) : (
+        <span>Not run yet</span>
+      )}
+      {!running && (
+        <button className="linkish" onClick={() => void adminCall('/api/admin/sweep', {}).then(reload)}>
+          Re-check now
+        </button>
+      )}
+    </span>
   );
 }
 

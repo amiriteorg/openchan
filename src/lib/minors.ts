@@ -8,7 +8,7 @@
  * descriptions (and Danbooru's full tag lists, see sources.ts).
  */
 const MINOR_TERMS =
-  /(^|[^\p{L}\p{N}])(loli|lolis|lolicon|shota|shotacon|toddlercon|toddler|child|children|childs|kid|kids|kiddie|minor|minors|underage|under-age|preteen|pre-teen|tween|teen|teens|teenage|teenager|jailbait|schoolgirl|schoolgirls|school girl|schoolboy|school boy|school uniform|elementary school|middle school|junior high|infant|baby|babies|cub|young girl|young boy|little girl|little boy|ロリ|ショタ|児童)(?=$|[^\p{L}\p{N}])/iu;
+  /(^|[^\p{L}\p{N}])(loli|lolis|lolicon|shota|shotacon|toddlercon|toddler|child|children|childs|kid|kids|kiddie|minor|minors|underage|under-age|preteen|pre-teen|tween|teen|teens|teenage|teenager|jailbait|schoolgirl|schoolgirls|school girl|schoolboy|school boy|school uniform|elementary school|middle school|junior high|infant|baby|babies|cub|young girl|young boy|little girl|little boy|cunny|ddlg|pedo|pedophile|pedophilia|paedo|paedophile|pedobear|cp|csam|prepubescent|barely legal|young teen|high school|highschool|high schooler|joshi kousei|joshikousei|enfant|enfants|fillette|fillettes|jeune fille|jeunes filles|adolescente|adolescentes|adolescent|adolescents|niña|niñas|niño|niños|menor|menores|kinder|mädchen|jugendliche|minderjährig|minderjährige|schülerin|schülerinnen|ロリ|ショタ|児童|女子高生|女子中学生|中学生|小学生)(?=$|[^\p{L}\p{N}])/iu;
 
 /** Extra words from the admin panel's Rules (stricter only: the built-in list always applies). */
 let extra: RegExp | null = null;

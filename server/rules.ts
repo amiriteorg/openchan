@@ -1,6 +1,7 @@
 import { adminSettings, updateSettings } from './adminSettings';
 import { setExtraMinorTerms } from '../src/lib/minors';
 import { setAdultRules } from '../src/lib/webCrawl';
+import { setGraphicRules } from '../src/lib/contentTags';
 
 /*
  * Every rule openchan applies to what it shows, crawls or serves, in one
@@ -47,7 +48,10 @@ export const RULES: RuleDef[] = [
   { id: 'adult-titles', group: 'Adult and safety', label: 'Adult words in titles (18+ off)', what: 'With 18+ off, hides results whose title or tags read as sexual, even when the source didn’t mark them.', kind: 'toggle', default: true, counts: true },
   { id: 'adult-magazines', group: 'Adult and safety', label: 'Adult magazine scans', what: 'Treats scans of men’s magazines (Playboy, Penthouse, Gallery…) as 18+.', kind: 'toggle', default: true },
   { id: 'adult-words', group: 'Adult and safety', label: 'More adult words', what: 'Extra words that mark an item as 18+, on top of the built-in classifier.', kind: 'words', default: [] },
+  { id: 'graphic-words', group: 'Adult and safety', label: 'Graphic pictures from their words', what: 'Blurs pictures whose own title, description or tags describe death, injury, violence, surgery and disease, self-harm or animal death, for everyone, under a label (“Graphic: death”, “Medical”). Phrases weigh more than single words (“dead soldiers”, “open wound”), so a “hanging scroll”, “blood pressure” or “Al Gore” never count; paintings, prints and diagrams need twice the evidence.', kind: 'toggle', default: true, counts: true },
+  { id: 'graphic-extra', group: 'Adult and safety', label: 'More graphic words', what: 'Extra words or phrases that blur a picture on their own, on top of the built-in ones.', kind: 'words', default: [] },
   { id: 'blur-warned', group: 'Adult and safety', label: 'Warned posts shown blurred', what: 'Posts with a non-sexual content warning (violence, death, politics) show to everyone, blurred with the warning. Off: they go behind 18+ instead.', kind: 'toggle', default: true },
+  { id: 'content-sweep', group: 'Adult and safety', label: 'Stored pictures are re-checked', what: 'When these rules change, every picture in both indexes is judged again in the background: adult items near minors are deleted, newly recognised 18+ and graphic pictures are marked, and museum or archive pictures lose an 18+ mark that only our words gave them once the words no longer read as sexual. Sources’ own ratings are never undone.', kind: 'info' },
   { id: 'safe-suggestions', group: 'Adult and safety', label: 'Clean search suggestions', what: 'With 18+ off, search suggestions never offer adult words.', kind: 'toggle', default: true },
   // ranking
   { id: 'design-first', group: 'Ranking', label: 'Design categories: topic first', what: 'In Web design, UI, Typography and the other design categories, how clearly a picture is on topic outweighs its size and sharpness.', kind: 'toggle', default: true },
@@ -94,6 +98,7 @@ export function setRule(id: string, v: unknown): void {
     else x.rules[id] = (Array.isArray(v) ? v : String(v).split(/[\n,]+/)).map((w) => String(w).trim().toLowerCase()).filter((w) => w.length > 1).slice(0, 500);
   });
   pushRules();
+  for (const fn of listeners) fn(id);
 }
 
 /* ---------- how often each rule fired: 24 hourly buckets, in memory ---------- */
@@ -130,5 +135,14 @@ export function rulesReport() {
 function pushRules() {
   setExtraMinorTerms(ruleWords('minor-words'));
   setAdultRules({ magazines: ruleOn('adult-magazines'), extraWords: ruleWords('adult-words') });
+  setGraphicRules({ on: ruleOn('graphic-words'), extraWords: ruleWords('graphic-extra') });
 }
 pushRules();
+
+/** Rules whose change means stored pictures should be judged again. */
+export const CONTENT_RULES = new Set(['minor-words', 'adult-magazines', 'adult-words', 'graphic-words', 'graphic-extra']);
+const listeners: ((id: string) => void)[] = [];
+/** Called after a rule changes (the API re-checks stored pictures for content rules). */
+export function onRuleChange(fn: (id: string) => void) {
+  listeners.push(fn);
+}

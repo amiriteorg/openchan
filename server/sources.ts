@@ -1,7 +1,7 @@
 import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
-import { classifyWebImageMature } from '../src/lib/webCrawl';
+import { judge, tagContent } from '../src/lib/contentTags';
 import { fromContentWarning, fromLabels } from '../src/lib/warnings';
-import { forbiddenAdult, minorRisk } from '../src/lib/minors';
+import { minorRisk } from '../src/lib/minors';
 import { hit, ruleOn } from './rules';
 import { extraInstances, sourceDisabled } from './adminSettings';
 import { keysOf } from '../src/lib/dedupe';
@@ -787,6 +787,9 @@ const wikimedia: Adapter = async (query, page, opts) => {
       .filter((c) => c && !WIKI_NOISE.test(c));
     const tags = cleanTags([...categories, ...keywordsOf(displayTitle, 3)], 7);
     const license = val('LicenseShortName') || 'See source';
+    // Commons categories are curated ("Nude women in art", "Corpses in Ukraine"):
+    // judge on all of them, not just the seven kept as tags
+    const verdict = judge({ title: displayTitle, description: val('ImageDescription'), tags: categories });
     items.push({
       id: `wikimedia:${p.pageid}`,
       source: 'wikimedia',
@@ -806,6 +809,8 @@ const wikimedia: Adapter = async (query, page, opts) => {
       description: truncate(val('ImageDescription'), 280) || undefined,
       tags,
       sourceQuery: query,
+      mature: verdict.mature || undefined,
+      warning: verdict.warning,
     });
   }
   return { items };
@@ -2543,20 +2548,22 @@ export async function runSources(
         const q = opts.topic && !TOPIC_NATIVE.has(def.id) ? opts.topic.query ?? query : query;
         const res = await def.adapter(q, page, runOpts);
         const items: WebImage[] = [];
-        for (const it of res.items) {
-          const mature = it.mature === true || classifyWebImageMature(it);
-          if (mature && !runOpts.mature) continue;
-          if (mature && forbiddenAdult({ ...it, mature: true })) {
+        for (const raw of res.items) {
+          const t = tagContent(raw);
+          if (t.forbidden) {
             hit('minors');
             continue;
           }
+          if (t.item.warning && !raw.warning) hit('graphic-words');
+          const it = t.item;
+          if (it.mature && !runOpts.mature) continue;
           // Rules → "Warned posts shown blurred" off: warned posts go behind 18+ instead
           if (it.warning && !ruleOn('blur-warned')) {
             if (!runOpts.mature) continue;
             items.push({ ...it, mature: true });
             continue;
           }
-          items.push(mature && it.mature !== true ? { ...it, mature: true } : it);
+          items.push(it);
         }
         return {
           id: def.id,

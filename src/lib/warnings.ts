@@ -42,6 +42,8 @@ export function fromContentWarning(sensitive: boolean, cw: string | null | undef
 export function fromLabels(labels: string[]): Warning {
   const sexual = labels.some((l) => l === 'porn' || l === 'sexual' || l === 'nudity' || l === 'sexual-figurative');
   if (sexual) return { mature: true };
-  if (labels.some((l) => l === 'graphic-media' || l === 'gore')) return { warning: 'Graphic' };
+  if (labels.some((l) => l === 'graphic-media' || l === 'gore' || l === 'nsfl' || l === 'corpse')) return { warning: 'Graphic' };
+  if (labels.some((l) => l === 'self-harm')) return { warning: 'Self-harm' };
+  if (labels.some((l) => l === '!warn')) return { warning: 'Content warning' };
   return {};
 }

@@ -179,7 +179,6 @@ const HARD_WORDS = [
   'handjobs',
   'footjob',
   'titjob',
-  'hardcore',
   'threesome',
   'foursome',
   'orgasm',
@@ -206,19 +205,12 @@ const HARD_WORDS = [
   'boob',
   'pussy',
   'pussies',
-  'cock',
-  'cocks',
-  'dick',
-  'dicks',
   'penis',
   'vagina',
   'vulva',
   'clitoris',
   'nipple',
   'nipples',
-  'ass',
-  'asses',
-  'booty',
   'anal',
   'anilingus',
   'gangbang',
@@ -226,8 +218,6 @@ const HARD_WORDS = [
   'jizz',
   'bukkake',
   'deepthroat',
-  'cum',
-  'cums',
   'cumshot',
   'cumshots',
   'squirting',
@@ -250,7 +240,6 @@ const HARD_WORDS = [
   'stripper',
   'strippers',
   'striptease',
-  'burlesque',
   'horny',
   'jav',
   'av idol',
@@ -260,9 +249,6 @@ const HARD_WORDS = [
   'desnudo',
   'desnudas',
   'nackt',
-  'nudo',
-  'nudi',
-  'nu',
   'nue',
   'erotique',
   'erotico',
@@ -276,6 +262,72 @@ const HARD_WORDS = [
   'boobies',
   'celebnsfw',
   '18only',
+  'nudist',
+  'nudists',
+  'nudism',
+  'naturist',
+  'naturists',
+  'naturism',
+  'fkk',
+  'freikörperkultur',
+  'skinny dip',
+  'skinny dipping',
+  'skinny-dipping',
+  'bare-breasted',
+  'bare breasted',
+  'bare breasts',
+  'exposed breasts',
+  'naked breasts',
+  'labia',
+  'sexual intercourse',
+  'coitus',
+  'aktfoto',
+  'aktfotografie',
+  'aktstudie',
+  'männlicher akt',
+  'weiblicher akt',
+  'liegender akt',
+  'sitzender akt',
+  'stehender akt',
+  'nu féminin',
+  'nu masculin',
+  'femme nue',
+  'nue',
+  'desnuda',
+  'erotik',
+  'erotisch',
+  'erotische',
+  'erotikmesse',
+  'pornographic',
+  'pornografia',
+  'pornographie',
+  'pornografie',
+  'fansly',
+  'chaturbate',
+  'stripchat',
+  'nsfwart',
+  'nsfw art',
+  'lewds',
+  'thirst trap',
+  'sex work',
+  'sexwork',
+  'cunny',
+  'naturiste',
+  'naturistes',
+  'nudiste',
+  'nudistes',
+  'nudité',
+  'desnudos',
+  'desnudez',
+  'nacktheit',
+  'nua',
+  'nuas',
+  'nudez',
+  'cos nu',
+  'torse nu',
+  'demi nue',
+  'nacktfoto',
+  'nacktfotos',
 ];
 
 const SOFT_WORDS = [
@@ -329,6 +381,30 @@ const SOFT_WORDS = [
   'curvy',
   'petite',
   'tattooed',
+  'nudo',
+  'nudi',
+  'ass',
+  'asses',
+  'cock',
+  'cocks',
+  'dick',
+  'dicks',
+  'cum',
+  'cums',
+  'booty',
+  'hardcore',
+  'burlesque',
+  'nude model',
+  'see-through',
+  'see through',
+  'wet t-shirt',
+  'no bra',
+  'braless',
+  'thighs',
+  'genitals',
+  'genitalia',
+  'testicles',
+  'scrotum',
 ];
 
 /** Flat export kept for callers that want the full vocabulary. */
@@ -349,6 +425,45 @@ function wordListRe(words: string[]): RegExp {
 const HARD_RE = wordListRe(HARD_WORDS);
 const SOFT_RE = wordListRe(SOFT_WORDS);
 const SOFT_COUNT_RE = new RegExp(SOFT_RE.source, 'gi');
+
+/**
+ * Phrases that contain an adult word but aren't adult: removed before
+ * scoring. “Six” in Swedish, the Met's Dick Fund, birds, fish anatomy,
+ * make-up shades, Latin titles, roman numerals.
+ */
+const BENIGN_ADULT =
+  /(?:^|[^a-z0-9])(same[- ]sex|opposite sex|sex (education|ed|ratio|differences?|chromosomes?|determination|hormones?|discrimination|pistols|and the city)|unisex|(double|single)[- ]breasted|breast(stroke|plate|pocket|feeding)|(robin )?redbreast|(blue|great|coal|marsh|willow|crested|bearded|long[- ]tailed|penduline) tits?|tit ?mouse|tits? (on|in|at) (the )?(feeder|branch|tree)|pussy ?(willows?|cats?)|nude (lipsticks?|colou?rs?|palettes?|tones?|shades?|heels|shoes|pumps|make-?up|lips?|nails|beige|mesh)|naked (eye|mole[- ]rats?|city|lunch|truth|flames?|ladies|juice|lights?)|naked[- ]eye|anal (fins?|glands?|canal|cancer|fistulas?|fissures?|regions?|plates?|scales?|spines?|segments?|retentive)|(paint|wire|cable|stain) strippers?|(of )?human bondage|hardcore (punk|bands?|music|shows?|gigs?|techno|gabber)|(vol\.?|volume|chapter|book|part|no\.?|plate|corps|tome|bd\.?|band|super bowl|pl\.?|psalm|canto) xxx|xxx (corps|olympiad)|magna cum|summa cum|cum laude|cum (grano|privilegio|figuris|tabulis|notis)|(nkisi|power|nail|ritual|reliquary) (fetish|figures?)|fetish (figures?|objects?|statues?|statuettes?|nails?)|harris brisbane dick|moby[- ]dick|philip k\.? dick|cock ?(fights?|fighting|erels?|tails?|pits?|roach)|weather ?cocks?|stop ?cocks?|ass(es)?'?s? milk|wild ass(es)?|(food|earth|cabin|architecture|city|sky|space|ruin|ruins|book|car|gear|map|design|desk|room|plant|village|water|machine|history|art|tech|nature|weather|fire|beach|winter|autumn|cloud|house|interior|wood|abandoned|military|tool|type|font|cozy|cosy|travel|mountain|rail|train|bike|garden|kitchen|cat|dog|bird|pixel|wallpaper)[ _-]?porn)(?=$|[^a-z0-9])/gi;
+
+/** Scandinavian text, where “sex” is six. */
+const SCANDI = /(?:^|[^a-zåäöæø])(och|med|för|på|är|som|från|eller|ikke|ett|til|af|fra|og)(?=$|[^a-zåäöæø])/gi;
+
+/** Hashtag and tag compounds: #nsfwart, #nudegirl, eroticfair. */
+const ADULT_COMPOUND = /#(?:nsfw|porn|hentai|erotic|erotik|onlyfans|lewd|bdsm|nude|naked|sexy|xxx|r18)[\p{L}\p{N}_]*|#[\p{L}\p{N}_]*(?:nsfw|hentai|onlyfans|lewds?|bdsm|nudes?|sexy|xxx)(?![\p{L}\p{N}_])|(?:#|^|[\s,|])(?:gay|amateur|lesbian|anal|homemade|teen|milf|ebony|asian|latina|hentai|furry|cartoon|3d|ai|celeb|free|hd|real|hot|hardcore|softcore|vintagegay|bdsm|fetish|trans|shemale|public|voyeur|hidden|spy|cam|webcam|ass|tit|tits|boob|feet|foot|sex|x)porn(?![\p{L}\p{N}_])|(?:^|[\s,|])(?:nsfw|hentai|onlyfans|erotic|erotik)[a-z]+|[a-z]*(?:nsfw|hentai|lewds?)(?=$|[\s,|])/iu;
+
+/** Text with the harmless look-alikes taken out. */
+export function stripBenignAdult(text: string): string {
+  let t = text.replace(BENIGN_ADULT, ' ');
+  SCANDI.lastIndex = 0;
+  const scandi = (t.match(SCANDI) ?? []).length;
+  if (scandi >= 2) t = t.replace(/(?:^|[^a-z0-9])sex(?=$|[^a-z0-9])/gi, ' ');
+  return t;
+}
+
+/** Which explicit words a text holds, after the harmless look-alikes are taken out (for tests and the admin panel). */
+export function explainMature(raw: string): string[] {
+  const t = stripBenignAdult(raw);
+  const out: string[] = [];
+  const h = new RegExp(HARD_RE.source, 'gi');
+  for (const m of t.matchAll(h)) out.push(m[0].replace(/^[^\p{L}\p{N}]+/u, '').toLowerCase());
+  const c = ADULT_COMPOUND.exec(t);
+  if (c) out.push(c[0].trim().replace(/^[#,|]+/, '').toLowerCase());
+  if (adultRules.magazines && ADULT_MAGAZINE_RE.test(t)) out.push('magazine');
+  return [...new Set(out)];
+}
+
+function hardIn(text: string): boolean {
+  return HARD_RE.test(text) || ADULT_COMPOUND.test(text);
+}
 
 function countSoftWords(text: string): number {
   if (!text) return 0;
@@ -425,7 +540,7 @@ export function isAdultUrl(raw: string): boolean {
  * or an issue date.
  */
 const ADULT_MAGAZINE_RE =
-  /\b(playboy|penthouse|hustler|oui|swank|cheri|club international|high society|juggs|leg show|score|gallery|genesis|velvet|chic|mayfair|escort|men only|razzle|fiesta|knave|whitehouse|lui|private|perfect 10|nugget|stag|rogue|cavalier|adam|knight|dude|gent|sir!?)\b[^\n]{0,40}\b((19|20)\d\d|vol\.?\s*\d+|issue|magazine|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(tember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b[^\n]{0,60}\(?magazine\)?|\b(playboy|penthouse|hustler)\b/i;
+  /\b(playboy|penthouse|hustler|oui|swank|cheri|club international|high society|juggs|leg show|score|gallery|genesis|velvet|chic|mayfair|escort|men only|razzle|fiesta|knave|whitehouse|lui|private|perfect 10|nugget|stag|rogue|cavalier|adam|knight|dude|gent|sir!?)\b[^\n]{0,40}\b((19|20)\d\d|vol\.?\s*\d+|issue|magazine|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(tember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b[^\n]{0,60}\(?magazine\)?|\b(playboy|hustler) (magazine|centerfold|centrefold|playmates?|bunny|bunnies|cover|issue|pictorial)\b|\bpenthouse (magazine|pets?|letters|forum|pictorial)\b|\bplaymates?\b/i;
 
 /** Settings from the admin panel's Rules (server only; defaults apply elsewhere). */
 let adultRules: { magazines: boolean; extra: RegExp | null } = { magazines: true, extra: null };
@@ -434,10 +549,11 @@ export function setAdultRules(r: { magazines: boolean; extraWords: string[] }) {
   adultRules = { magazines: r.magazines, extra: w.length ? new RegExp(`(^|[^\\p{L}\\p{N}])(${w.join('|')})(?=$|[^\\p{L}\\p{N}])`, 'iu') : null };
 }
 
-export function matureTextScore(text: string): number {
-  if (!text) return 0;
+export function matureTextScore(raw: string): number {
+  if (!raw) return 0;
+  const text = stripBenignAdult(raw);
   let score = 0;
-  if (HARD_RE.test(text)) score += 4;
+  if (hardIn(text)) score += 4;
   if (adultRules.magazines && ADULT_MAGAZINE_RE.test(text)) score += 4;
   if (adultRules.extra?.test(text)) score += 4;
   // Hard words also count as soft; skip double counting is fine for threshold.
@@ -494,9 +610,10 @@ export function classifyMature(sig: MatureSignals): MatureVerdict {
   if (sig.tags?.length) parts.push(sig.tags.join(' '));
   let score = 0;
   let hard = false;
-  for (const part of parts) {
-    if (!part) continue;
-    if (HARD_RE.test(part)) {
+  for (const raw of parts) {
+    if (!raw) continue;
+    const part = stripBenignAdult(raw);
+    if (hardIn(part) || (adultRules.magazines && ADULT_MAGAZINE_RE.test(part)) || adultRules.extra?.test(part)) {
       hard = true;
       break;
     }
