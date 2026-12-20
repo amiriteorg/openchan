@@ -1092,6 +1092,9 @@ html.on-canvas .main { padding: 0; max-width: none; }
 /* the tile grows into the viewer and back (see morph() in ui.tsx) */
 .lb-frame:not(.zoomed) { view-transition-name: oc-pic; }
 ::view-transition-group(oc-pic) { animation-duration: 0.3s; animation-timing-function: cubic-bezier(0.2, 0.85, 0.25, 1); }
-::view-transition-old(oc-pic), ::view-transition-new(oc-pic) { animation-duration: 0.3s; height: 100%; object-fit: cover; overflow: clip; }
+::view-transition-old(oc-pic), ::view-transition-new(oc-pic) { height: 100%; object-fit: cover; overflow: clip; }
+/* one picture that changes size, not two crossfading: the arriving one is there at once, the leaving one gets out of the way */
+::view-transition-new(oc-pic) { animation: none; mix-blend-mode: normal; }
+::view-transition-old(oc-pic) { animation-duration: 0.12s; mix-blend-mode: normal; }
 ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.22s; }
 @media (prefers-reduced-motion: reduce) { .lb-frame { view-transition-name: none !important; } }
