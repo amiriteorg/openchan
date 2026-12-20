@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, ImagePlus, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, ImagePlus, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
 import { openThreadCanvas, pinImage } from './canvasPage';
 import {
   allCatalogs,
@@ -58,6 +58,14 @@ const keepSnap = (key: string, s: Snap) => {
 
 const MAX_PAGES = 8;
 
+/** Scroll a sideways row (only sideways, never the page) so `el` is in sight, clear of the edge fade. */
+function revealIn(row: HTMLElement, el: HTMLElement, pad = 48) {
+  const c = el.getBoundingClientRect();
+  const r = row.getBoundingClientRect();
+  if (c.right > r.right - pad) row.scrollLeft += c.right - r.right + pad;
+  else if (c.left < r.left + pad) row.scrollLeft = Math.max(0, row.scrollLeft + c.left - r.left - pad);
+}
+
 /** the tiles of the feed just left: a switch to another topic shows them dimmed instead of a blank page */
 let handover: { pins: Pin[]; at: number } = { pins: [], at: 0 };
 
@@ -71,7 +79,7 @@ export function Feed({ q }: { q?: string }) {
   };
   const fk = filtersKey(filters);
   /** phones: the filter row folds away until asked for (or while a filter is on) */
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(() => !!filtersKey(lastFilters));
   const similar = q?.startsWith('like:');
   const [pins, setPins] = useState<Pin[]>(() => (Date.now() - handover.at < 1500 ? handover.pins : []));
   const [page, setPage] = useState(1);
@@ -199,16 +207,21 @@ export function Feed({ q }: { q?: string }) {
     });
   }, [query, q, mature, showAi, fk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // opening the filters: what's picked is in sight, not scrolled off the end of its row
+  useLayoutEffect(() => {
+    if (!filtersOpen) return;
+    for (const row of document.querySelectorAll<HTMLElement>('.filters .filter-row')) {
+      const picked = [...row.querySelectorAll<HTMLElement>('[aria-pressed="true"]:not([data-default])')].pop();
+      if (picked) revealIn(row, picked);
+    }
+  }, [filtersOpen]);
+
   // the chosen topic stays in sight (the row starts over on each topic): sideways only, never the page
   useLayoutEffect(() => {
     const on = document.querySelector<HTMLElement>('.chips.topics .chip.on');
     const row = on?.parentElement;
     if (!on || !row) return;
-    const pad = 48;
-    const c = on.getBoundingClientRect();
-    const r = row.getBoundingClientRect();
-    if (c.right > r.right - pad) row.scrollLeft += c.right - r.right + pad;
-    else if (c.left < r.left + pad) row.scrollLeft = Math.max(0, row.scrollLeft + c.left - r.left - pad);
+    revealIn(row, on);
   }, [q]);
 
   // switching topic from here: the next feed dims these tiles until its own arrive
@@ -259,10 +272,15 @@ export function Feed({ q }: { q?: string }) {
   // the page has a title row (a search): the filters button sits there; otherwise at the end of the topics
   const titled = !!similar || (!!q && !TOPICS.includes(q));
   const filtersToggle = (
-    <button className={`chip filters-toggle${filtersOpen || fk ? ' on' : ''}`} onClick={() => setFiltersOpen(!filtersOpen)} aria-expanded={filtersOpen || !!fk} aria-label="Filters">
-      <SlidersHorizontal size={14} />
+    <button
+      className={`chip filters-toggle${filtersOpen ? ' on' : ''}`}
+      onClick={() => setFiltersOpen(!filtersOpen)}
+      aria-expanded={filtersOpen}
+      aria-label={fk ? `Filters, ${fk.split('|').length} on` : 'Filters'}
+    >
+      <SlidersHorizontal size={15} />
       <span className="ft-label">Filters</span>
-      {fk ? ` · ${fk.split('|').length}` : ''}
+      {fk && <span className="ft-dot" aria-hidden="true" />}
     </button>
   );
   return (
@@ -280,7 +298,7 @@ export function Feed({ q }: { q?: string }) {
         </ScrollRow>
         {!titled && filtersToggle}
       </div>
-      <div className={`filters${filtersOpen || fk ? ' open' : ''}`}>
+      <div className={`filters${filtersOpen ? ' open' : ''}`}>
         {similar ? <h1 className="title">More like this</h1> : q && !TOPICS.includes(q) ? <h1 className="title">{q}</h1> : <span />}
         {titled && filtersToggle}
         <ScrollRow className="filter-row scroll" label="Filters">
@@ -289,7 +307,13 @@ export function Feed({ q }: { q?: string }) {
               HD
             </button>
             {(['any', 'portrait', 'landscape', 'square'] as Shape[]).map((s) => (
-              <button key={s} className={shape === s ? 'on' : ''} aria-pressed={shape === s} onClick={() => setFilters({ ...filters, shape: s === 'any' ? undefined : s })}>
+              <button
+                key={s}
+                className={shape === s ? 'on' : ''}
+                aria-pressed={shape === s}
+                data-default={s === 'any' || undefined}
+                onClick={() => setFilters({ ...filters, shape: s === 'any' ? undefined : s })}
+              >
                 {s === 'any' ? 'All shapes' : s[0].toUpperCase() + s.slice(1)}
               </button>
             ))}
@@ -306,6 +330,8 @@ export function Feed({ q }: { q?: string }) {
               </button>
             ))}
           </div>
+        </ScrollRow>
+        <ScrollRow className="filter-row scroll colours" label="Colour">
           <div className="swatches" role="group" aria-label="Colour">
             {COLOURS.map((c) => (
               <button
@@ -439,7 +465,7 @@ export function Boards({ board }: { board?: string }) {
                     /{b._id}/ {b.settings.name}
                   </strong>
                   {b.settings.description && <span className="dim">{b.settings.description}</span>}
-                  <span className="btn small">Open</span>
+                  <ChevronRight size={18} className="go" aria-hidden="true" />
                 </a>
               ))}
             </div>

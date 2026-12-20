@@ -174,6 +174,13 @@ describe('IndexStore (SQLite)', () => {
     expect(store.search({ allTags: ['red'] }).total).toBe(2);
     expect(store.search({ allTags: ['red', 'graphic'] }).items.map((i) => i.id)).toEqual([a.id]);
     expect(store.search({ q: 'red', allTags: ['photo'] }).items.map((i) => i.id)).toEqual([b.id]);
+    // a topic walk with filters (tags checked before the item row), and with a shape on top
+    expect(store.search({ tag: 'red', allTags: ['graphic'] }).items.map((i) => i.id)).toEqual([a.id]);
+    expect(store.search({ tag: 'red', allTags: ['photo', 'graphic'] }).items).toEqual([]);
+    expect(store.search({ tag: 'red', allTags: ['graphic'], orientation: 'portrait' }).items.map((i) => i.id)).toEqual(
+      store.search({ allTags: ['red', 'graphic'], orientation: 'portrait' }).items.map((i) => i.id),
+    );
+    expect(store.search({ q: 'red', tag: 'graphic' }).items.map((i) => i.id)).toEqual([a.id]);
   });
 
   it('finds similar pictures by their distinctive words, not by the item itself', () => {

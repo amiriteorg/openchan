@@ -34,3 +34,27 @@ export function useScrollLock(active = true) {
 }
 
 export const coarsePointer = () => matchMedia('(pointer: coarse)').matches;
+
+/**
+ * A dark overlay (the viewer) is open: the browser's own chrome above the page (the
+ * status-bar strip on iPhone) turns dark with it instead of staying light.
+ */
+let darks = 0;
+export function useDarkChrome(active = true) {
+  useEffect(() => {
+    if (!active) return;
+    const metas = [...document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')];
+    if (darks++ === 0) {
+      document.documentElement.classList.add('dark-chrome');
+      for (const m of metas) {
+        m.dataset.was ??= m.content;
+        m.content = '#080809';
+      }
+    }
+    return () => {
+      if (--darks > 0) return;
+      document.documentElement.classList.remove('dark-chrome');
+      for (const m of metas) if (m.dataset.was) m.content = m.dataset.was;
+    };
+  }, [active]);
+}

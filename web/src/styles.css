@@ -92,6 +92,8 @@ img { display: block; max-width: 100%; }
 .menu-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 9px 10px; border-radius: 8px; text-align: left; font-weight: 600; }
 .menu-item:hover { background: var(--raised); }
 .menu-item.head { flex-direction: column; align-items: flex-start; gap: 1px; }
+/* (the page-header rule for phones, `.head`, mustn't move the menu's first row off the others' edge) */
+.menu-item.head { padding: 9px 10px; }
 .menu-item.head .dim { font-size: 13px; font-weight: 400; }
 .menu-sep { height: 1px; background: var(--line); margin: 5px 4px; }
 .confirm-row { flex-direction: column; align-items: flex-start; font-size: 13px; }
@@ -286,7 +288,7 @@ img { display: block; max-width: 100%; }
 .lb {
   --top: max(16px, env(safe-area-inset-top));
   position: fixed; inset: 0; z-index: 50;
-  background: rgba(8, 8, 9, 0.97);
+  background: #080809;
   display: grid; place-items: center;
   padding: var(--top) max(16px, env(safe-area-inset-right)) calc(var(--bar-h, 84px) + 8px) max(16px, env(safe-area-inset-left));
   overscroll-behavior: contain;
@@ -638,6 +640,8 @@ form.coll.new { gap: 8px; justify-items: stretch; }
 
 /* ================= Apple platforms: Safari on iPhone, iPad and Mac ================= */
 html.locked { overflow: hidden; }
+/* the viewer is open: what the browser paints around the page (iPhone status-bar strip) goes dark too */
+html.dark-chrome, html.dark-chrome body { background: #080809; }
 a, button, [role='option'], summary { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 input[type='search'] { -webkit-appearance: none; appearance: none; }
 input[type='search']::-webkit-search-cancel-button, input[type='search']::-webkit-search-decoration { -webkit-appearance: none; }
@@ -645,6 +649,9 @@ input[type='search']::-webkit-search-cancel-button, input[type='search']::-webki
 
 /* overlays follow the visual viewport, so the iOS keyboard pushes sheets up instead of covering them */
 .sheet-bg, .modal-bg { top: var(--vv-top, 0px); bottom: auto; height: var(--vvh, 100%); }
+/* the keyboard's floating toolbar sits over the page but outside the visual viewport: the sheet's
+   surface carries on beneath it, so the feed never shows through between sheet and keys */
+.sheet-bg::after { content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 50vh; background: var(--surface); pointer-events: none; }
 .sheet { max-height: calc(var(--vvh, 100dvh) - 40px); }
 @media (max-width: 760px) { .modal { max-height: calc(var(--vvh, 100dvh) - 24px); } }
 
@@ -869,19 +876,38 @@ input[type='search']::-webkit-search-cancel-button, input[type='search']::-webki
 .head .sub { max-width: 62ch; }
 /* empty boards: the boards themselves, each a way in */
 .board-starts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 18px; text-align: left; width: min(100%, 760px); }
-.board-start { display: grid; gap: 4px; padding: 14px; border-radius: var(--r); background: var(--surface); border: 1px solid var(--line); }
+.board-start { display: grid; grid-template-columns: 1fr auto; column-gap: 12px; row-gap: 3px; align-items: center; padding: 14px 14px 14px 16px; border-radius: var(--r); background: var(--surface); border: 1px solid var(--line); }
 .board-start strong { font-size: 15px; }
-.board-start .dim { font-size: 13px; }
-.board-start .btn { justify-self: start; margin-top: 6px; }
+.board-start .dim { font-size: 13px; grid-column: 1; }
+/* the whole card opens the board: a chevron says so, no extra button */
+.board-start .go { grid-column: 2; grid-row: 1 / span 2; color: var(--muted); }
+@media (max-width: 760px) {
+  /* cards on the page's edge, not inset twice */
+  .empty:has(.board-starts) { padding: 48px 6px 24px; }
+  .board-starts { gap: 8px; }
+}
 
 /* filters: a row on wide screens; on phones behind one chip */
 .filters-toggle { display: none; }
 @media (max-width: 760px) {
   .filters { flex-wrap: wrap; }
-  .filters-toggle { display: inline-flex; gap: 6px; margin-left: auto; height: 32px; font-size: 13px; }
+  .filters-toggle { display: inline-flex; gap: 6px; margin-left: auto; height: 32px; font-size: 13px; position: relative; }
   .filters:not(.open) .row-wrap:has(.filter-row) { display: none; }
   .filters .row-wrap:has(.filter-row) { flex-basis: 100%; }
+  .filters.open { row-gap: 8px; }
+  /* Library: the canvas chips start on the headings' edge, like chips everywhere */
+  .canvas-list { padding: 0 6px; }
+  /* the filter pills start on the topic chips' edge, not the tiles' */
+  .filters .filter-row { padding-left: 6px; padding-right: 6px; }
+  /* every colour and Clear in sight on a phone (they scroll only on the narrowest) */
+  .filter-row.colours .swatches { gap: 3px; padding: 5px; }
+  /* room for the swatches' 44pt tap areas inside the row, so it never scrolls up and down */
+  .filter-row.colours { padding-block: 4px; margin-block: -4px; }
+  /* a search's Filters button sits on the avatar's edge */
+  .filters > .filters-toggle { margin-right: 6px; }
 }
+/* filters on: a quiet dot on the button, not a count squeezed into it */
+.ft-dot { position: absolute; top: 2px; right: 2px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg); pointer-events: none; }
 
 /* ---------- canvases ---------- */
 html.on-canvas, html.on-canvas body { overflow: hidden; overscroll-behavior: none; }

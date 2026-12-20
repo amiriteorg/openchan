@@ -5,7 +5,7 @@ import { TakedownForm } from './admin';
 import { hashImage } from './visualdup';
 import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
-import { coarsePointer, useScrollLock } from './viewport';
+import { coarsePointer, useDarkChrome, useScrollLock } from './viewport';
 import { isZoomed, usePinchZoom } from './zoom';
 import { overlayOpen, useBackClose } from './history';
 import {
@@ -880,6 +880,7 @@ function Lightbox({
     return () => removeEventListener('keydown', k);
   }, []);
   useScrollLock();
+  useDarkChrome();
   useBackClose(true, onClose);
   useDialogFocus(lbRef);
   // the picture gets whatever room the caption bar leaves (it wraps on iPad, grows with tags)

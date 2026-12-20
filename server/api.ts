@@ -397,7 +397,10 @@ async function search(
 
     let partial = false;
     const topic = topicFor(query);
-    const outcomes = fast ? [] : await runSources(query, page, {
+    // colour and photo/graphic come from our own quality check: live pictures can't pass those
+    // filters, so waiting for them would only delay the page
+    const liveCanPass = !filters.color && !filters.kind;
+    const outcomes = fast || !liveCanPass ? [] : await runSources(query, page, {
       mature,
       topic,
       // keep search snappy: answer with what arrived; stragglers feed the index

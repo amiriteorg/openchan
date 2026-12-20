@@ -800,11 +800,8 @@ export class IndexStore {
       where.push('i.qscore >= ?');
       args.push(minQuality);
     }
-    for (const t of params.allTags ?? []) {
-      if (!t) continue;
-      where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
-      args.push(t.toLowerCase());
-    }
+    // filter tags (colour, photo/graphic): placed per plan below, after we know what drives the walk
+    const filterTags = [...new Set((params.allTags ?? []).filter(Boolean).map((t) => t.toLowerCase()))];
     if (params.tier) {
       where.push('i.tier = ?');
       args.push(params.tier);
@@ -844,9 +841,10 @@ export class IndexStore {
       fromArgs.push(
         params.any && params.notAll && terms.length > 1 ? `(${terms.join(' OR ')}) NOT (${terms.join(' AND ')})` : terms.join(params.any ? ' OR ' : ' AND '),
       );
-      if (tag) {
-        where.push('i.rid IN (SELECT rid FROM item_tags WHERE tag = ?)');
-        args.push(tag);
+      // per candidate, a point lookup in the tag index (never the whole list of a common tag)
+      for (const t of tag ? [tag, ...filterTags] : filterTags) {
+        where.push('EXISTS (SELECT 1 FROM item_tags x WHERE x.tag = ? AND x.rid = i.rid)');
+        args.push(t);
       }
       const boost = params.boostTag ? ' + (CASE WHEN EXISTS (SELECT 1 FROM item_tags b WHERE b.tag = ? AND b.rid = i.rid) THEN 1.5 ELSE 0 END)' : '';
       const rel = `(-bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) + (${quality} - 50) / 25.0 + (CASE WHEN i.w > 0 THEN 0.3 ELSE 0 END)${boost})`;
@@ -857,16 +855,22 @@ export class IndexStore {
         : sort === 'newest' ? 'i.indexed_at DESC'
         : `${rel} DESC, i.indexed_at DESC`;
     } else if (tag) {
-      // walk the topic's tag list in quality order: stops as soon as the page is full
-      from = 'item_tags t JOIN items i ON i.rid = t.rid';
-      where.unshift('t.tag = ?');
-      fromArgs.push(tag);
+      // walk the topic's tag list in quality order: stops as soon as the page is full. Filter tags
+      // are checked in the small tag index before a (large) item row is read
+      const joins = filterTags.map((_, k) => ` CROSS JOIN item_tags f${k}`).join('');
+      from = `item_tags t${joins} CROSS JOIN items i`;
+      where.unshift(['t.tag = ?', ...filterTags.map((_, k) => `f${k}.tag = ? AND f${k}.rid = t.rid`), 'i.rid = t.rid'].join(' AND '));
+      fromArgs.push(tag, ...filterTags);
       order =
         sort === 'quality' || sort === 'relevance' ? 't.q DESC, i.indexed_at DESC'
         : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
         : 'i.indexed_at DESC';
     } else {
       from = 'items i';
+      for (const t of filterTags) {
+        where.push('EXISTS (SELECT 1 FROM item_tags x WHERE x.tag = ? AND x.rid = i.rid)');
+        args.push(t);
+      }
       order =
         sort === 'quality' ? 'i.qscore DESC NULLS LAST, i.indexed_at DESC'
         : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
@@ -878,8 +882,14 @@ export class IndexStore {
     let total: number;
     try {
       rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as Row[];
-      // counting a million rows exactly is wasted work: cap it
-      total = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM ${from} ${whereSql} LIMIT 10000)`).get(...allArgs) as { n: number }).n;
+      if (!tokens.length && tag && rows.length === limit) {
+        // a full page of a topic: counting walked the whole topic (seconds, with a colour filter)
+        // and nothing pages a topic by its total: say "more than this page"
+        total = offset + rows.length + limit;
+      } else {
+        // counting a million rows exactly is wasted work: cap it
+        total = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM ${from} ${whereSql} LIMIT 10000)`).get(...allArgs) as { n: number }).n;
+      }
     } catch {
       return { items: [], total: 0 };
     }
