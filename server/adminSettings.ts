@@ -66,6 +66,27 @@ const EMPTY: AdminSettings = {
 const file = () => path.join(process.env.OPENCHAN_DATA_DIR || path.join(process.cwd(), 'data'), 'admin.json');
 
 let settings: AdminSettings = load();
+let loadedMtime = mtimeOf();
+function mtimeOf(): number {
+  try {
+    return fs.statSync(file()).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * For the index writer thread, which has its own copy of the settings: read admin.json
+ * again when the API process saved a change (a takedown, a rule). True when it did.
+ */
+export function reloadSettingsIfChanged(): boolean {
+  const m = mtimeOf();
+  if (m === loadedMtime) return false;
+  loadedMtime = m;
+  settings = load();
+  rebuild();
+  return true;
+}
 function load(): AdminSettings {
   try {
     const raw = JSON.parse(fs.readFileSync(file(), 'utf8')) as Partial<AdminSettings>;

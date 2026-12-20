@@ -321,7 +321,7 @@ export function Feed({ q }: { q?: string }) {
               </button>
             )}
             <div className="origin-text">
-              <h1 className="title">More like this</h1>
+              <h1 className="title">{q && q.slice(5).trim().includes(' ') ? 'More like these' : 'More like this'}</h1>
               {origin?.title && (
                 <span className="origin-sub" dir="auto">
                   {origin.title}

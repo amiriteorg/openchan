@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Download, PenTool, Plus, Send, Trash2 } from 'lucide-react';
+import { ArrowLeft, Download, PenTool, Plus, Send, Sparkles, Trash2 } from 'lucide-react';
 import { canvasHref, myCanvases } from './canvas';
 import { openNewCanvas } from './canvasPage';
 import type { Collection } from './api';
@@ -67,7 +67,14 @@ function Overview({ collections }: { collections: Collection[] }) {
 
       <Canvases />
 
-      <h2 className="h2">Saved · {saved.length}</h2>
+      <div className="h2-row">
+        <h2 className="h2">Saved · {saved.length}</h2>
+        {saved.length > 1 && href.likeThese(saved) && (
+          <a className="chip" href={href.likeThese(saved)} title="A feed of pictures like the ones you saved">
+            <Sparkles size={14} /> More like these
+          </a>
+        )}
+      </div>
       {saved.length === 0 ? (
         <Empty title="Nothing saved yet.">
           <p className="sub">Tap the bookmark on any image.</p>
@@ -147,6 +154,11 @@ function CollectionView({ c }: { c: Collection }) {
           >
             <PenTool size={16} /> {c.canvas ? 'Open canvas' : 'Canvas'}
           </button>
+          {href.likeThese(c.pins) && (
+            <a className="btn" href={href.likeThese(c.pins)} title="A feed of pictures like the ones in this collection">
+              <Sparkles size={16} /> More like these
+            </a>
+          )}
           <button className="btn" onClick={download} disabled={busy || !c.pins.length}>
             <Download size={16} /> {busy ? 'Exporting…' : 'Export PNG'}
           </button>

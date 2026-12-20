@@ -403,39 +403,28 @@ class BulkCrawler {
   }
 
   /**
-   * Into the index a slice at a time (one transaction each, the event loop free in
-   * between): a whole page in one go held every visitor's request for 100+ ms.
+   * Into the index on its writer thread: which pictures qualify is decided here, the
+   * tagging, judging and writing happen there, off the API's thread.
    */
   private async ingest(items: WebImage[], query: string, page: number): Promise<number> {
-    let added = 0;
-    for (let i = 0; i < items.length; i += 16) {
-      if (i) await new Promise((r) => setImmediate(r));
-      added += this.ingestSlice(items.slice(i, i + 16), query, page);
-    }
-    return added;
-  }
-
-  private ingestSlice(items: WebImage[], query: string, page: number): number {
-    let added = 0;
     const adult = this.profile.mature;
-    this.store.transaction(() => {
-      for (const raw of items) {
-        let it = raw;
-        if (adult) {
-          // the 18+ index keeps only what is adult (the main crawl has the rest), never anything near minors
-          const v = judge({ ...it, queries: [query] });
-          if (!v.mature) continue;
-          if (v.forbidden) {
-            hit('minors');
-            continue;
-          }
-          it = { ...it, mature: true };
-          if (!worthIndexingAny(it)) continue;
-        } else if (!worthIndexing(it)) continue;
-        if (this.store.add(it, query, page)) added++;
-      }
-    });
-    return added;
+    const keep: WebImage[] = [];
+    for (const raw of items) {
+      let it = raw;
+      if (adult) {
+        // the 18+ index keeps only what is adult (the main crawl has the rest), never anything near minors
+        const v = judge({ ...it, queries: [query] });
+        if (!v.mature) continue;
+        if (v.forbidden) {
+          hit('minors');
+          continue;
+        }
+        it = { ...it, mature: true };
+        if (!worthIndexingAny(it)) continue;
+      } else if (!worthIndexing(it)) continue;
+      keep.push(it);
+    }
+    return this.store.addMany(keep, query, page);
   }
 
   private async runLane(def: LaneDef, lane: LaneState) {

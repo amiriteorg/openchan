@@ -57,7 +57,7 @@ export class ReaderPool {
     while (this.slots.length < this.size) this.slots.push(this.spawn());
   }
 
-  run<T>(method: 'search' | 'similar', args: unknown[], timeoutMs = 20_000): Promise<T> {
+  run<T>(method: 'search' | 'similar' | 'nextToProbe', args: unknown[], timeoutMs = 20_000): Promise<T> {
     this.warm();
     const slot = this.slots.reduce((a, b) => (b.busy < a.busy ? b : a));
     const id = ++this.seq;

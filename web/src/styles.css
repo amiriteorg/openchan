@@ -1098,3 +1098,20 @@ html.on-canvas .main { padding: 0; max-width: none; }
 ::view-transition-old(oc-pic) { animation-duration: 0.12s; mix-blend-mode: normal; }
 ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.22s; }
 @media (prefers-reduced-motion: reduce) { .lb-frame { view-transition-name: none !important; } }
+
+/* a section heading with one action on its line (Library: Saved · More like these) */
+.h2-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 22px 0 10px; }
+.h2-row .h2 { margin: 0; }
+.h2-row .chip { height: 30px; font-size: 13px; gap: 6px; }
+@media (max-width: 760px) { .h2-row { padding-right: 6px; } }
+
+/* long-press menu of a tile (phones) */
+.tile .hit { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.tile .hit img { -webkit-touch-callout: none; }
+.tm-head { display: flex; align-items: center; gap: 12px; padding: 2px 10px 12px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
+.tm-head img { flex: none; width: 48px; height: 48px; border-radius: 10px; object-fit: cover; background: var(--raised); }
+.tm-head div { display: flex; flex-direction: column; min-width: 0; }
+.tm-head strong { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tm-head .dim { font-size: 13px; }
+.tile-menu .menu-item.sub { padding-left: 22px; font-weight: 500; }
+.tile-menu .menu-item svg { flex: none; color: var(--muted); }

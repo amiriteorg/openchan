@@ -143,6 +143,8 @@ server/
   indexStore.ts Persistent local index (SQLite, data/index.db), scoring search, stats, auto-prune
   indexReader.ts Read-only connections on worker threads: searches never block the event loop
                  (the WAL checkpoint runs on a thread of its own too; /api/health reports loopLagMs)
+  indexWriter.ts The index's writer thread: crawl results and quality checks are tagged, judged and
+                 written there, in short transactions, never on the API's thread
   crawler.ts    Polite job queue over channels/queries, live progress + log, stop/clear hooks
   webCrawler.ts Indiscriminate BFS site crawler: robots.txt, image/link extraction, adult auto-tagging
   proxy.ts      Image relay (allowlist + any-host mode with Referer) with in-memory LRU cache

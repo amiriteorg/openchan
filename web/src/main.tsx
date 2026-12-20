@@ -4,7 +4,7 @@ import './styles.css';
 import { Boards, Feed, Thread } from './pages';
 import { PostSheet } from './post';
 import { href, loadSession, useRoute } from './state';
-import { Spinner, TopBar } from './ui';
+import { Spinner, TileMenuHost, TopBar } from './ui';
 
 // pages most visits never open load on their own, so the feed's first paint doesn't wait
 // for them; once the feed is up they're fetched in idle time, so opening one is instant
@@ -52,6 +52,7 @@ function App() {
         </Suspense>
       </main>
       <PostSheet />
+      <TileMenuHost />
     </>
   );
 }

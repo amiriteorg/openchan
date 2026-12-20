@@ -53,6 +53,17 @@ export function parseRoute(hash = location.hash): Route {
 // absolute ("/#/…") so links also work from the real /account path
 export const href = {
   feed: (q?: string) => (q ? `/#/?q=${encodeURIComponent(q)}` : '/#/'),
+  /** "More like these": a feed from a set of pictures (the indexed ones; board posts aren't) */
+  likeThese: (pins: { id: string; thread?: unknown }[]) => {
+    const ids: string[] = [];
+    let len = 0;
+    for (const p of pins) {
+      if (p.thread || /\s/.test(p.id) || ids.length >= 16 || len + p.id.length > 1800) continue;
+      ids.push(p.id);
+      len += p.id.length + 1;
+    }
+    return ids.length ? `/#/?q=${encodeURIComponent(`like:${ids.join(' ')}`)}` : undefined;
+  },
   boards: (b?: string) => (b ? `/#/boards/${b}` : '/#/boards'),
   thread: (b: string, id: number) => `/#/t/${b}/${id}`,
   saved: () => '/#/saved',
@@ -397,6 +408,8 @@ applyHand();
 handStore.subscribe(applyHand);
 
 export const searchSheetStore = memory<boolean>(false);
+/** The long-press menu of a tile (phones): which picture, and how to hide its tile */
+export const tileMenuStore = memory<{ pin: Pin; hide?: () => void } | null>(null);
 export const recentStore = persisted<string[]>('oc.recent', []);
 export function rememberSearch(q: string) {
   const s = q.trim();

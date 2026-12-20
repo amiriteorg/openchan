@@ -221,6 +221,22 @@ describe('IndexStore (SQLite)', () => {
     expect(r.terms).toContain('bauhaus');
   });
 
+  it('finds pictures like a set of pictures, leaving the set itself out', () => {
+    const a = img({ title: 'Brutalist concrete tower', tags: ['brutalism'] });
+    const b = img({ title: 'Brutalist housing block', tags: ['brutalism'] });
+    const near = img({ title: 'Concrete brutalism in Belgrade', tags: ['brutalism'] });
+    const far = img({ title: 'Mountain lake at dawn' });
+    for (const x of [a, b, near, far]) store.add(x, 'q');
+    for (let i = 0; i < 60; i++) store.add(img({ title: `filler ${i} landscape` }), 'q');
+    for (let i = 0; i < 3; i++) store.add(img({ title: `brutalist estate ${i}`, tags: ['brutalism'] }), 'q');
+    const r = store.similar(`${a.id} ${b.id} missing:1`);
+    const ids = r.items.map((i) => i.id);
+    expect(ids).not.toContain(a.id);
+    expect(ids).not.toContain(b.id);
+    expect(ids).toContain(near.id);
+    expect(ids).not.toContain(far.id);
+  });
+
   it('counts differing bits correctly', () => {
     expect(hamming('0000000000000000', '0000000000000000')).toBe(0);
     expect(hamming('0000000000000000', 'ffffffffffffffff')).toBe(64);

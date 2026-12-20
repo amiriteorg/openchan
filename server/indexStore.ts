@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { ReaderPool } from './indexReader';
+import { WriterClient } from './indexWriter';
 import type {
   ImageQuality,
   IndexSearchResponse,
@@ -156,6 +157,8 @@ export interface SearchParams {
   q?: string;
   /** match every word as a prefix (the fallback when the precise words find nothing) */
   prefix?: boolean;
+  /** rank every match, not just the text index's best few thousand (see search()) */
+  exhaustive?: boolean;
   /** with `any`: only pictures that match some words but not all (the "all" ones were on earlier pages) */
   notAll?: boolean;
   mature?: boolean;
@@ -193,10 +196,18 @@ export class IndexStore {
   private readOnly: boolean;
   private readers: ReaderPool | null = null;
 
-  /** `readOnly`: a reader thread's connection (no schema work, no writes, no threads of its own) */
-  constructor(file?: string, opts: { readOnly?: boolean; readers?: number } = {}) {
+  /** the writer thread's own connection: writes, but no schema work and no threads of its own */
+  private writerConn: boolean;
+  private writer: WriterClient | null = null;
+
+  /**
+   * `readOnly`: a reader thread's connection (no schema work, no writes, no threads of its own).
+   * `writer`: the writer thread's connection.
+   */
+  constructor(file?: string, opts: { readOnly?: boolean; readers?: number; writer?: boolean } = {}) {
     this.file = file ?? null;
     this.readOnly = !!opts.readOnly;
+    this.writerConn = !!opts.writer;
     this.readerCount = opts.readers ?? 2;
   }
   private readerCount: number;
@@ -214,6 +225,15 @@ export class IndexStore {
       this.db = ro;
       return ro;
     }
+    if (this.writerConn) {
+      const wdb = new DatabaseSync(file);
+      // the API process made the schema and runs the checkpoints; this side only writes rows
+      wdb.exec(
+        'PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536; PRAGMA mmap_size = 2147418112; PRAGMA busy_timeout = 10000; PRAGMA wal_autocheckpoint = 0;',
+      );
+      this.db = wdb;
+      return wdb;
+    }
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     const db = new DatabaseSync(file);
     this.db = db;
@@ -223,7 +243,7 @@ export class IndexStore {
       PRAGMA temp_store = MEMORY;
       PRAGMA cache_size = -131072;
       PRAGMA mmap_size = 2147418112;
-      PRAGMA busy_timeout = 1000;
+      PRAGMA busy_timeout = 3000;
       PRAGMA journal_size_limit = 134217728;
       CREATE TABLE IF NOT EXISTS items (
         rid INTEGER PRIMARY KEY,
@@ -285,6 +305,11 @@ export class IndexStore {
     if (file !== ':memory:' && this.readerCount > 0 && process.env.OPENCHAN_READERS !== '0') {
       this.readers = new ReaderPool(file, this.readerCount);
       this.readers.warm();
+    }
+    if (file !== ':memory:' && process.env.OPENCHAN_WRITER !== '0') {
+      // the thread's own count (it tracks its inserts and prunes) replaces ours
+      this.writer = new WriterClient(file, (n) => (this.countCache = { at: Date.now(), n }));
+      this.writer.start();
     }
     if (!this.getMeta('prioTopics1')) {
       // one-time: unprobed pictures that belong to a feed topic get probed before the long tail
@@ -350,7 +375,9 @@ export class IndexStore {
   transaction<T>(fn: () => T): T {
     const db = this.ensureLoaded();
     if (db.isTransaction) return fn();
-    db.exec('BEGIN');
+    // IMMEDIATE: take the write lock up front (waiting for the writer thread if it holds it).
+    // A deferred BEGIN that reads first fails outright when the other side wrote meanwhile.
+    db.exec('BEGIN IMMEDIATE');
     try {
       const out = fn();
       db.exec('COMMIT');
@@ -374,7 +401,21 @@ export class IndexStore {
   }
 
   setMeta(k: string, v: unknown) {
-    this.st('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, JSON.stringify(v));
+    this.lenient(() => this.st('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, JSON.stringify(v)));
+  }
+
+  /**
+   * Bookkeeping writes (crawl cursors, queue positions) that the next round writes again
+   * anyway: if the writer thread holds the database past the wait, skip it rather than
+   * throw into a crawl lane and stop it.
+   */
+  private lenient(fn: () => void) {
+    try {
+      fn();
+    } catch (err) {
+      if ((err as { errcode?: number }).errcode !== 5) throw err;
+      console.error('[index] busy, bookkeeping write skipped');
+    }
   }
 
   /* ---------------- crawl queue (graph crawlers such as Are.na channels) ---------------- */
@@ -399,7 +440,7 @@ export class IndexStore {
   }
 
   queueUpdate(src: string, key: string, page: number, done: boolean) {
-    this.st('UPDATE crawl_queue SET page = ?, state = ? WHERE src = ? AND key = ?').run(page, done ? 1 : 0, src, key);
+    this.lenient(() => this.st('UPDATE crawl_queue SET page = ?, state = ? WHERE src = ? AND key = ?').run(page, done ? 1 : 0, src, key));
   }
 
   queueCounts(src: string): { todo: number; done: number } {
@@ -848,6 +889,67 @@ export class IndexStore {
     this.countCache = null;
   }
 
+  /** add() for a batch, on the writer thread when there is one; inline (in slices) otherwise. Resolves to how many were new. */
+  async addMany(items: WebImage[], query: string, page = 1): Promise<number> {
+    if (!items.length) return 0;
+    this.ensureLoaded();
+    if (this.writer) {
+      try {
+        return await this.writer.run<number>('add', { items, query, page });
+      } catch (err) {
+        console.error('[index] writer add failed, adding inline:', err instanceof Error ? err.message : err);
+      }
+    }
+    let added = 0;
+    for (let i = 0; i < items.length; i += 16) {
+      if (i) await new Promise((r) => setImmediate(r));
+      try {
+        this.transaction(() => {
+          for (const it of items.slice(i, i + 16)) if (this.add(it, query, page)) added++;
+        });
+      } catch {
+        // one bad batch mustn't stop the rest
+      }
+    }
+    return added;
+  }
+
+  /** applyQuality() for a batch, on the writer thread when there is one. */
+  async applyQualityMany(batch: [string, ImageQuality | null][]): Promise<void> {
+    if (!batch.length) return;
+    this.ensureLoaded();
+    if (this.writer) {
+      try {
+        await this.writer.run('quality', batch);
+        return;
+      } catch (err) {
+        console.error('[index] writer quality failed, writing inline:', err instanceof Error ? err.message : err);
+      }
+    }
+    this.transaction(() => {
+      for (const [id, q] of batch) {
+        try {
+          this.applyQuality(id, q);
+        } catch (err) {
+          console.error('[quality] could not record', id, err instanceof Error ? err.message : err);
+        }
+      }
+    });
+  }
+
+  /** nextToProbe() on a reader thread (it reads a few hundred records across every source). */
+  async nextToProbeAsync(n: number): Promise<IndexedImage[]> {
+    this.ensureLoaded();
+    if (this.readers) {
+      try {
+        return await this.readers.run<IndexedImage[]>('nextToProbe', [n]);
+      } catch (err) {
+        console.error('[index] reader nextToProbe failed, inline:', err instanceof Error ? err.message : err);
+      }
+    }
+    return this.nextToProbe(n);
+  }
+
   /** search() on a reader thread when there is one (the event loop stays free); inline otherwise. */
   async searchAsync(params: SearchParams): Promise<IndexSearchResponse> {
     this.ensureLoaded();
@@ -918,14 +1020,22 @@ export class IndexStore {
 
     const tag = params.tag ? params.tag.toLowerCase() : null;
     const quality = 'coalesce(i.qscore, 50)';
+    let pool = 0;
     let from: string;
     let order: string;
     const fromArgs: (string | number)[] = [];
     const orderArgs: (string | number)[] = [];
     if (tokens.length) {
-      // every token must match (prefix), weighted by column; quality nudges the order
-      from = 'fts JOIN items i ON i.rid = fts.rowid';
-      where.unshift('fts MATCH ?');
+      // every token must match (prefix), weighted by column; quality nudges the order.
+      // Ranked by relevance: the text index picks its best few thousand first, and only those
+      // rows are read. Joining every match (80,000 for a few common words) read that many
+      // 3 KB records off disk: seconds per page.
+      pool = sort === 'relevance' && !params.exhaustive ? Math.min(6000, Math.max(1500, (offset + limit) * 4)) : 0;
+      if (pool) from = `(SELECT rowid AS r, bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) AS b FROM fts WHERE fts MATCH ? ORDER BY b LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
+      else {
+        from = 'fts JOIN items i ON i.rid = fts.rowid';
+        where.unshift('fts MATCH ?');
+      }
       // precise words first; a half-typed word ("typo") falls back to a prefix match below
       const terms = params.prefix ? tokens.map((t) => `"${t.replace(/"/g, '')}"*`) : tokens.map(ftsTerm);
       fromArgs.push(
@@ -937,7 +1047,8 @@ export class IndexStore {
         args.push(t);
       }
       const boost = params.boostTag ? ' + (CASE WHEN EXISTS (SELECT 1 FROM item_tags b WHERE b.tag = ? AND b.rid = i.rid) THEN 1.5 ELSE 0 END)' : '';
-      const rel = `(-bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) + (${quality} - 50) / 25.0 + (CASE WHEN i.w > 0 THEN 0.3 ELSE 0 END)${boost})`;
+      const text = pool ? '-c.b' : '-bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6)';
+      const rel = `(${text} + (${quality} - 50) / 25.0 + (CASE WHEN i.w > 0 THEN 0.3 ELSE 0 END)${boost})`;
       if (params.boostTag && (sort === 'relevance' || sort === 'quality')) orderArgs.push(params.boostTag.toLowerCase());
       order =
         sort === 'quality' ? `i.qscore DESC NULLS LAST, ${rel} DESC`
@@ -979,6 +1090,12 @@ export class IndexStore {
       } else {
         // counting a million rows exactly is wasted work: cap it
         total = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM ${from} ${whereSql} LIMIT 10000)`).get(...allArgs) as { n: number }).n;
+      }
+      // the best few thousand ran out under the filters (18+, duplicates, AI, colour…) while
+      // the words match more: rank them all after all
+      if (pool && rows.length < limit) {
+        const more = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM fts WHERE fts MATCH ? LIMIT ${pool + 1})`).get(fromArgs[0]) as { n: number }).n;
+        if (more > pool) return this.search({ ...params, exhaustive: true });
       }
     } catch (err) {
       console.error('[index] search failed:', err instanceof Error ? err.message : err, JSON.stringify(params).slice(0, 300));
@@ -1044,42 +1161,61 @@ export class IndexStore {
    * neither too rare nor too common across the index), matched as an OR query
    * and ranked by relevance and quality, with a nudge for the same dominant colour.
    */
+  /**
+   * Pictures like one picture, or like a set of them (ids separated by spaces: a
+   * collection, someone's saves). With several, words they share lead.
+   */
   similar(id: string, params: Omit<SearchParams, 'q' | 'any' | 'boostTag' | 'sort'> = {}): IndexSearchResponse & { terms: string[] } {
-    const it = this.get(id);
-    if (!it) return { items: [], total: 0, terms: [] };
-    const words = new Set<string>();
-    const add = (text: string) => {
-      for (const w of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
-        if (w.length > 2 && !SIMILAR_STOP.has(w) && !/\d/.test(w)) words.add(w);
-      }
-    };
-    for (const t of it.tags ?? []) if (!DERIVED_TAGS.has(t) && !SIMILAR_SKIP_TAGS.has(t)) add(t);
-    add(it.title || '');
-    if (words.size < 3) add((it.description || '').slice(0, 300));
+    const ids = [...new Set(id.split(/\s+/).filter(Boolean))].slice(0, 40);
+    const seeds = ids.map((x) => this.get(x)).filter((x): x is IndexedImage => !!x);
+    if (!seeds.length) return { items: [], total: 0, terms: [] };
+    /** word → how many of the pictures use it */
+    const shared = new Map<string, number>();
+    for (const it of seeds) {
+      const words = new Set<string>();
+      const add = (text: string) => {
+        for (const w of text.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+          if (w.length > 2 && !SIMILAR_STOP.has(w) && !/\d/.test(w)) words.add(w);
+        }
+      };
+      for (const t of it.tags ?? []) if (!DERIVED_TAGS.has(t) && !SIMILAR_SKIP_TAGS.has(t)) add(t);
+      add(it.title || '');
+      if (words.size < 3) add((it.description || '').slice(0, 300));
+      for (const w of words) shared.set(w, (shared.get(w) ?? 0) + 1);
+    }
     const n = Math.max(this.size, 1);
-    const freq = this.docFreq([...words]);
+    const freq = this.docFreq([...shared.keys()]);
     // the rarest words, but only as many as keep the match set small: ranking every picture
-    // that says "building" or "house" (hundreds of thousands) took seconds per page
-    const ranked = [...words]
+    // that says "building" or "house" (hundreds of thousands) took seconds per page.
+    // Several pictures: what they have in common first (one caption's odd word isn't the set)
+    // ranked by how many of the pictures say it and how rare it is (shared × idf)
+    const idf = (w: string) => Math.log(n / Math.max(1, freq.get(w) ?? 1));
+    const ranked = [...shared.keys()]
       .filter((w) => {
         const d = freq.get(w) ?? 0;
-        return d >= 3 && d <= n * 0.08;
+        return d >= 3 && d <= n * 0.08 && (seeds.length < 4 || (shared.get(w) ?? 0) >= 2);
       })
-      .sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0));
+      .sort((a, b) => (shared.get(b) ?? 0) * idf(b) - (shared.get(a) ?? 0) * idf(a));
     const budget = Math.max(20_000, n * 0.02);
     const terms: string[] = [];
     let matches = 0;
     for (const w of ranked) {
       const d = freq.get(w) ?? 0;
-      if (terms.length >= 6 || (terms.length >= 2 && matches + d > budget)) break;
+      if (terms.length >= (seeds.length > 1 ? 8 : 6)) break;
+      // a word that alone matches more than the budget would make the page slow: skip it
+      if (d > budget || (terms.length >= 2 && matches + d > budget)) continue;
       terms.push(w);
       matches += d;
     }
+    // nothing rare enough: the single rarest word, as before
+    if (!terms.length && ranked.length) terms.push([...ranked].sort((a, b) => (freq.get(a) ?? 0) - (freq.get(b) ?? 0))[0]);
     if (!terms.length) return { items: [], total: 0, terms };
-    const dominant = it.quality?.dominant ? colourTag(it.quality.tags) : undefined;
-    const res = this.search({ ...params, q: terms.join(' '), any: true, boostTag: dominant, sort: 'relevance', limit: (params.limit ?? 48) + 1 });
-    const items = res.items.filter((x) => x.id !== id && x.dupeOf !== id && it.dupeOf !== x.id).slice(0, params.limit ?? 48);
-    return { items, total: Math.max(0, res.total - 1), terms };
+    const one = seeds.length === 1 ? seeds[0] : undefined;
+    const dominant = one?.quality?.dominant ? colourTag(one.quality.tags) : undefined;
+    const skip = new Set([...ids, ...seeds.map((x) => x.dupeOf).filter((x): x is string => !!x)]);
+    const res = this.search({ ...params, q: terms.join(' '), any: true, boostTag: dominant, sort: 'relevance', limit: Math.min(120, (params.limit ?? 48) + skip.size) });
+    const items = res.items.filter((x) => !skip.has(x.id) && !(x.dupeOf && skip.has(x.dupeOf))).slice(0, params.limit ?? 48);
+    return { items, total: Math.max(0, res.total - seeds.length), terms };
   }
 
   /**
@@ -1440,6 +1576,8 @@ export class IndexStore {
     void w?.terminate();
     this.readers?.close();
     this.readers = null;
+    this.writer?.close();
+    this.writer = null;
     this.stmts.clear();
     this.db?.close();
     this.db = null;
@@ -1454,7 +1592,9 @@ function aiFlag(it: IndexedImage): number {
 const TOPIC_ID_SET = new Set<string>(TOPICS.map((t) => t.id));
 const COLOUR_TAGS = ['black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'monochrome'];
 const colourTag = (tags: string[]) => tags.find((t) => COLOUR_TAGS.includes(t));
-const SIMILAR_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'its', 'are', 'was', 'his', 'her', 'their', 'our', 'you', 'your', 'untitled', 'image', 'photo', 'picture', 'view', 'new', 'one', 'two', 'des', 'les', 'der', 'die', 'das', 'und', 'von', 'del', 'por', 'una', 'het', 'een', 'jpg', 'png', 'file', 'detail', 'part', 'no', 'object']);
+const SIMILAR_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'its', 'are', 'was', 'his', 'her', 'their', 'our', 'you', 'your', 'untitled', 'image', 'photo', 'picture', 'view', 'new', 'one', 'two', 'des', 'les', 'der', 'die', 'das', 'und', 'von', 'del', 'por', 'una', 'het', 'een', 'jpg', 'png', 'file', 'detail', 'part', 'no', 'object',
+  // caption filler that says nothing about the picture
+  'example', 'examples', 'img', 'pic', 'pics', 'photos', 'images', 'pictures', 'shows', 'showing', 'shot', 'via', 'more', 'some', 'very', 'just', 'like', 'what', 'about', 'here', 'there', 'when', 'which', 'have', 'has', 'had', 'been', 'being', 'also', 'other', 'than', 'then', 'them', 'they', 'these', 'those', 'opinion', 'divides', 'sharply', 'titled', 'holding', 'random']);
 const SIMILAR_SKIP_TAGS = new Set(['web crawl', 'nsfw', 'adult', 'openverse', 'wikimedia', 'flickr', 'museum', 'public domain', 'cc0']);
 
 function popcount(n: number): number {

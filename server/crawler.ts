@@ -139,10 +139,7 @@ class Crawler {
             sourceIds: this.sources,
           });
           const items = interleave(outcomes);
-          let added = 0;
-          for (const item of items) {
-            if (indexStore.add(item, job.query, job.page)) added++;
-          }
+          const added = await indexStore.addMany(items, job.query, job.page);
           this.done++;
           this.found += items.length;
           this.added += added;

@@ -18,6 +18,7 @@ import {
   samePin,
   searchSheetStore,
   showAiStore,
+  tileMenuStore,
   toggleSaved,
   reveal,
   unblurStore,
@@ -677,6 +678,8 @@ function TileView({
     if (near && imgRef.current?.complete && imgRef.current.naturalWidth) setInstant(true);
   }, [near]);
   const [failed, setFailed] = useState(false);
+  // a finger held still on a tile: its menu (save, collect, more like this, hide), not the viewer
+  const held = useRef(false);
   // one quiet retry: a slow source often answers the second time (the proxy kept working on it)
   const [attempt, setAttempt] = useState(0);
   const gone = () => {
@@ -694,7 +697,14 @@ function TileView({
     >
       <button
         className="hit"
-        onClick={() => onOpen(pin)}
+        onClick={(e) => {
+          if (held.current) {
+            held.current = false;
+            return e.preventDefault();
+          }
+          onOpen(pin);
+        }}
+        onContextMenu={(e) => coarsePointer() && e.preventDefault()}
         aria-label={pin.title || 'Image'}
         // the viewer image starts loading on intent: a hovering mouse, or a finger that rests
         // (not one that's scrolling past: the browser cancels the pointer when a scroll starts)
@@ -706,10 +716,33 @@ function TileView({
         onPointerDown={(e) => {
           if (e.pointerType === 'mouse') return;
           const el = e.currentTarget;
+          held.current = false;
           const t = setTimeout(() => warmFull(pin), 90);
-          const stop = () => clearTimeout(t);
+          const x0 = e.clientX;
+          const y0 = e.clientY;
+          const lp = setTimeout(() => {
+            held.current = true;
+            tileMenuStore.set({ pin, hide: onGone ? gone : undefined });
+          }, 480);
+          const stop = () => {
+            clearTimeout(t);
+            clearTimeout(lp);
+            el.removeEventListener('pointermove', move);
+          };
+          // a scroll or drag isn't a hold (the browser usually cancels the pointer anyway)
+          const move = (m: PointerEvent) => Math.hypot(m.clientX - x0, m.clientY - y0) > 8 && clearTimeout(lp);
+          el.addEventListener('pointermove', move);
           el.addEventListener('pointercancel', stop, { once: true });
           el.addEventListener('pointerleave', stop, { once: true });
+          el.addEventListener(
+            'pointerup',
+            () => {
+              clearTimeout(lp);
+              // the lifted finger's click lands on the menu's backdrop: that isn't "close"
+              if (held.current) liftedAt = performance.now();
+            },
+            { once: true },
+          );
         }}
       >
         <img
@@ -765,6 +798,122 @@ function TileView({
         </button>
       </figcaption>
     </figure>
+  );
+}
+
+/* ---------- long-press menu (phones) ---------- */
+
+let liftedAt = 0;
+
+/** Mounted once (main.tsx); shows the menu of whichever tile was held. */
+export function TileMenuHost() {
+  const cur = useStore(tileMenuStore);
+  if (!cur) return null;
+  return createPortal(<TileMenu key={cur.pin.id} pin={cur.pin} hide={cur.hide} onClose={() => tileMenuStore.set(null)} />, document.body);
+}
+
+function TileMenu({ pin, hide, onClose }: { pin: Pin; hide?: () => void; onClose: () => void }) {
+  useScrollLock();
+  useBackClose(true, onClose);
+  const saved = useIsSaved(pin);
+  const collections = useStore(collectionsStore);
+  const [collecting, setCollecting] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const like = href.feed(`like:${pin.id}`);
+  const share = async () => {
+    const url = new URL(like, location.href).toString();
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ url, title: pin.title || undefined });
+        onClose();
+      } catch {
+        /* dismissed */
+      }
+      return;
+    }
+    await navigator.clipboard?.writeText(url).catch(() => {});
+    setCopied(true);
+    setTimeout(onClose, 700);
+  };
+  return (
+    <div className="sheet-bg" onClick={(e) => e.target === e.currentTarget && performance.now() - liftedAt > 400 && onClose()}>
+      <div className="sheet menu-sheet tile-menu" role="dialog" aria-label="Picture actions">
+        <div className="tm-head">
+          <img src={pin.thumb} alt="" style={{ backgroundColor: pin.color }} />
+          <div>
+            <strong dir="auto">{pin.title || 'Untitled'}</strong>
+            <span className="dim">{pin.source}</span>
+          </div>
+        </div>
+        <button
+          className="menu-item"
+          onClick={() => {
+            toggleSaved(pin);
+            onClose();
+          }}
+        >
+          {saved ? 'Saved — remove' : 'Save'}
+          <Bookmark size={18} fill={saved ? 'currentColor' : 'none'} />
+        </button>
+        {collecting ? (
+          <>
+            {collections.map((c) => {
+              const has = c.pins.some((p) => samePin(p, pin));
+              return (
+                <button key={c.id} className="menu-item sub" onClick={() => toggleInCollection(c.id, pin)} aria-pressed={has}>
+                  {c.name || 'Untitled'}
+                  {has ? <Check size={18} /> : <Plus size={18} />}
+                </button>
+              );
+            })}
+            <button
+              className="menu-item sub"
+              onClick={() => {
+                createCollection('New collection', [pin]);
+              }}
+            >
+              New collection
+              <FolderPlus size={18} />
+            </button>
+          </>
+        ) : (
+          <button className="menu-item" onClick={() => setCollecting(true)}>
+            Add to a collection
+            <FolderPlus size={18} />
+          </button>
+        )}
+        {!pin.thread && (
+          <a className="menu-item" href={like} onClick={onClose}>
+            More like this
+            <Sparkles size={18} />
+          </a>
+        )}
+        {pin.href && (
+          <a className="menu-item" href={pin.href} target="_blank" rel="noopener noreferrer" onClick={onClose}>
+            Open where it came from
+            <ArrowUpRight size={18} />
+          </a>
+        )}
+        {!pin.thread && (
+          <button className="menu-item" onClick={share}>
+            {copied ? 'Link copied' : 'Share'}
+            {copied ? <Check size={18} /> : <Send size={18} />}
+          </button>
+        )}
+        {hide && (
+          <button
+            className="menu-item"
+            onClick={() => {
+              hide();
+              onClose();
+            }}
+          >
+            Hide from this feed
+            <EyeOff size={18} />
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -1032,6 +1181,8 @@ function Lightbox({
         touch.current = null;
         setDrag(0);
         if (dy > 110 && Math.abs(dx) < 80) return onClose(); // swipe down closes
+        // swipe up: more like this picture (its own page)
+        if (dy < -110 && Math.abs(dx) < 80) return void lbRef.current?.querySelector<HTMLAnchorElement>('a[title="More like this"]')?.click();
         if (dx > 50 && Math.abs(dy) < 60) prev();
         if (dx < -50 && Math.abs(dy) < 60) next();
       }}

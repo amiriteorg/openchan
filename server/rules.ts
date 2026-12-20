@@ -132,6 +132,20 @@ export function rulesReport() {
 
 /* ---------- rules that live in shared code get their settings pushed in ---------- */
 
+/** After settings were read again from disk (the index writer thread). */
+export const refreshRules = () => pushRules();
+
+/** Everything counted so far, and start again (the writer thread hands its counts to the API process). */
+export function drainHits(): [string, number][] {
+  const out: [string, number][] = [];
+  for (const [id, b] of hits) {
+    const n = b.reduce((a, x) => a + x, 0);
+    if (n) out.push([id, n]);
+  }
+  hits.clear();
+  return out;
+}
+
 function pushRules() {
   setExtraMinorTerms(ruleWords('minor-words'));
   setAdultRules({ magazines: ruleOn('adult-magazines'), extraWords: ruleWords('adult-words') });

@@ -93,39 +93,34 @@ export const loopLag = () => lagP95;
 /* ---------------- background quality probe ---------------- */
 
 /**
- * Probe results are written in batches, one transaction every quarter second: a commit
- * per picture (dozens a second when the probe catches up) was a large share of the
- * main thread's time.
+ * Probe results are written in batches, by the index's writer thread (a commit per
+ * picture on this thread, dozens a second when the probe catches up, was a large share
+ * of the API's time).
  */
 const applyQueue: [string, ImageQuality | null][] = [];
 /** probed, not yet written: the queue mustn't hand these out again meanwhile */
 const applyPending = new Set<string>();
 let applyTimer: NodeJS.Timeout | null = null;
+let applying = false;
 function queueQuality(id: string, q: ImageQuality | null) {
   applyQueue.push([id, q]);
   applyPending.add(id);
   applyTimer ??= setTimeout(flushQuality, 250);
 }
-/** ~15 ms of writes per turn of the event loop, then the rest after other work had its go */
-function flushQuality() {
+async function flushQuality() {
   applyTimer = null;
-  const t0 = performance.now();
+  if (applying) return;
+  applying = true;
+  const batch = applyQueue.splice(0, 200);
   try {
-    indexStore.transaction(() => {
-      while (applyQueue.length && performance.now() - t0 < 15) {
-        const [bid, bq] = applyQueue.shift()!;
-        applyPending.delete(bid);
-        try {
-          indexStore.applyQuality(bid, bq);
-        } catch (err) {
-          console.error('[quality] could not record', bid, err instanceof Error ? err.message : err);
-        }
-      }
-    });
+    await indexStore.applyQualityMany(batch);
   } catch (err) {
     console.error('[quality] batch failed', err);
+  } finally {
+    for (const [id] of batch) applyPending.delete(id);
+    applying = false;
+    if (applyQueue.length) applyTimer ??= setTimeout(flushQuality, 50);
   }
-  if (applyQueue.length) applyTimer = setTimeout(flushQuality, 20);
 }
 
 let qualityStarted = false;
@@ -158,13 +153,20 @@ function startQualityWorker() {
     }
   };
   let refilledAt = 0;
+  let refilling = false;
   const take = (): IndexedImage | undefined => {
     // refilling reads and parses 400 records: when the backlog is thin (or its hosts are
     // resting) every lane asked for it on every turn, several times a second
     const now0 = Date.now();
-    if (queue.length < CONCURRENCY * 2 && now0 - refilledAt > (queue.length ? 5000 : 1000)) {
+    if (!refilling && queue.length < CONCURRENCY * 2 && now0 - refilledAt > (queue.length ? 5000 : 1000)) {
+      // read on a reader thread; the lanes carry on with what's queued meanwhile
       refilledAt = now0;
-      queue = indexStore.nextToProbe(400).filter((it) => !inFlight.has(it.id) && !applyPending.has(it.id));
+      refilling = true;
+      void indexStore
+        .nextToProbeAsync(400)
+        .then((fresh) => (queue = fresh.filter((it) => !inFlight.has(it.id) && !applyPending.has(it.id))))
+        .catch((err) => console.error('[quality] refill failed', err))
+        .finally(() => (refilling = false));
     }
     const now = Date.now();
     const i = queue.findIndex((it) => {
@@ -423,18 +425,9 @@ function slimResult(it: WebImage) {
   };
 }
 
-/** Into the index a slice at a time, the event loop free in between (a page at once held requests ~0.2 s). */
-async function addInSlices(items: WebImage[], query: string, page: number) {
-  for (let i = 0; i < items.length; i += 16) {
-    if (i) await new Promise((r) => setImmediate(r));
-    try {
-      indexStore.transaction(() => {
-        for (const item of items.slice(i, i + 16)) indexStore.add(item, query, page);
-      });
-    } catch {
-      // never let indexing break search
-    }
-  }
+/** Into the index on its writer thread (a page at once on this thread held requests ~0.2 s). */
+function addInSlices(items: WebImage[], query: string, page: number) {
+  return indexStore.addMany(items, query, page).catch(() => 0);
 }
 
 async function search(
@@ -864,7 +857,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
   }
 
   if (path === '/api/search') {
-    const q = (url.searchParams.get('q') || '').trim().slice(0, 120);
+    const qRaw = (url.searchParams.get('q') || '').trim();
+    // "like:" a set of pictures carries their ids (a collection's worth); words stay short
+    const q = qRaw.slice(0, qRaw.startsWith('like:') ? 2400 : 120);
     const pageRaw = parseInt(url.searchParams.get('page') || '1', 10);
     const page = Number.isFinite(pageRaw) ? Math.min(Math.max(pageRaw, 1), 20) : 1;
     const mature = url.searchParams.get('mature') === '1';

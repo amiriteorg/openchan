@@ -1560,7 +1560,7 @@ class WebCrawler {
       }
       this.seenImages.add(imageKey);
       const item = buildWebImage({ url: finalUrl }, finalUrl, '', mature);
-      const isNew = indexStore.add(item, `web:${host}`, 1);
+      const isNew = (await indexStore.addMany([item], `web:${host}`, 1)) > 0;
       this.imagesFound++;
       if (isNew) this.added++;
       this.logLine(
@@ -1606,6 +1606,8 @@ class WebCrawler {
 
     let seenOnPage = 0;
     let addedOnPage = 0;
+    // the page's pictures go to the index together (on its writer thread)
+    const batch: WebImage[] = [];
     for (const img of page.images) {
       if (this.added >= this.maxImages || this.stopRequested) break;
       const imageKey = canonicalKey(img.url);
@@ -1621,13 +1623,13 @@ class WebCrawler {
           alt: img.alt,
           extra: img.context,
         }).mature;
-      const item = buildWebImage(img, finalUrl, page.title, mature);
-      const isNew = indexStore.add(item, `web:${host}`, 1);
+      batch.push(buildWebImage(img, finalUrl, page.title, mature));
       this.imagesFound++;
-      if (isNew) {
-        this.added++;
-        addedOnPage++;
-      }
+    }
+    if (batch.length) {
+      const n = await indexStore.addMany(batch, `web:${host}`, 1);
+      this.added += n;
+      addedOnPage += n;
     }
 
     // Queue links for deeper hops — content/thread/gallery links first, pagination
