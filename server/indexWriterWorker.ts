@@ -127,7 +127,8 @@ async function sweep(id: number, opts: { unmark?: boolean; resume?: boolean }) {
         parentPort!.postMessage({ id, ok: true, progress: { ...st } });
         store.setMeta('contentSweep:resume', { version, after, st } satisfies Resume);
       }
-      await new Promise((r) => setTimeout(r, 5));
+      // and a rest: reading the whole table pushes searches' pages out of memory
+      await new Promise((r) => setTimeout(r, 300));
     }
     store.setMeta('contentSweep:resume', null);
   } finally {

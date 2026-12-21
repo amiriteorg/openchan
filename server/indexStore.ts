@@ -94,6 +94,9 @@ function tokenize(q: string): string[] {
  * for long words a prefix ("brutalist" finds "brutalism") — but never a bare
  * prefix on short words, so "red" doesn't find "Redlands".
  */
+/** A reader thread gave up on a query (it was replaced): running it again inline would stall the API. */
+const slowReader = (err: unknown) => err instanceof Error && err.message === 'reader timed out';
+
 /** A word in at least this many pictures takes the quick path in search(). */
 export const COMMON_DOCS = 250_000;
 
@@ -1054,6 +1057,8 @@ export class IndexStore {
       try {
         return await this.readers.run<IndexedImage[]>('nextToProbe', [n]);
       } catch (err) {
+        // a query that took 20 s on its own thread would hold the API's thread as long: not here
+        if (slowReader(err)) return [];
         console.error('[index] reader nextToProbe failed, inline:', err instanceof Error ? err.message : err);
       }
     }
@@ -1065,8 +1070,10 @@ export class IndexStore {
     this.ensureLoaded();
     if (this.readers) {
       try {
-        return await this.readers.run<IndexSearchResponse>('search', [params]);
+        return await this.readers.run<IndexSearchResponse>('search', [params], 8000);
       } catch (err) {
+        // timed out: the page goes out without the index's half rather than freeze every visitor
+        if (slowReader(err)) return { items: [], total: 0 };
         console.error('[index] reader search failed, searching inline:', err instanceof Error ? err.message : err);
       }
     }
@@ -1079,6 +1086,7 @@ export class IndexStore {
       try {
         return await this.readers.run<ReturnType<IndexStore['similar']>>('similar', [id, params]);
       } catch (err) {
+        if (slowReader(err)) return { items: [], total: 0, terms: [] };
         console.error('[index] reader similar failed, inline:', err instanceof Error ? err.message : err);
       }
     }
