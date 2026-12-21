@@ -11,6 +11,9 @@ type Slot = { w: Worker; busy: number; dead: boolean };
 
 export class ReaderPool {
   private slots: Slot[] = [];
+  /** background reads (the quality probe's next batch) get a thread of their own: a slow one
+   * held a search thread for up to 20 s, and every search sent to that thread waited behind it */
+  private bg: Slot | null = null;
   private jobs = new Map<number, Job>();
   private seq = 0;
 
@@ -59,7 +62,11 @@ export class ReaderPool {
 
   run<T>(method: 'search' | 'similar' | 'nextToProbe', args: unknown[], timeoutMs = 20_000): Promise<T> {
     this.warm();
-    const slot = this.slots.reduce((a, b) => (b.busy < a.busy ? b : a));
+    let slot: Slot;
+    if (method === 'nextToProbe') {
+      if (!this.bg || this.bg.dead) this.bg = this.spawn();
+      slot = this.bg;
+    } else slot = this.slots.reduce((a, b) => (b.busy < a.busy ? b : a));
     const id = ++this.seq;
     slot.busy++;
     return new Promise<T>((resolve, reject) => {
@@ -77,6 +84,8 @@ export class ReaderPool {
 
   close() {
     for (const s of this.slots) void s.w.terminate();
+    if (this.bg) void this.bg.w.terminate();
     this.slots = [];
+    this.bg = null;
   }
 }

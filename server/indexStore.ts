@@ -216,7 +216,7 @@ export class IndexStore {
     this.file = file ?? null;
     this.readOnly = !!opts.readOnly;
     this.writerConn = !!opts.writer;
-    this.readerCount = opts.readers ?? 2;
+    this.readerCount = opts.readers ?? 3;
   }
   private readerCount: number;
 
