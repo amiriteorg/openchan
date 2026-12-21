@@ -236,7 +236,11 @@ export class IndexStore {
     const file = this.dbFile;
     if (this.readOnly) {
       const ro = new DatabaseSync(file, { readOnly: true });
-      ro.exec('PRAGMA cache_size = -65536; PRAGMA mmap_size = 2147418112; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 2000;');
+      // a big page cache of its own and no mmap: on production the files sit on virtiofs, whose
+      // pages the guest kernel hardly keeps (under 1 GB cached with 10 GB free), so mmap reads
+      // went back to the host page by page; SQLite's own cache keeps the text index's hot pages
+      const cacheKb = Number(process.env.OPENCHAN_READER_CACHE_MB || 768) * 1024;
+      ro.exec(`PRAGMA cache_size = -${cacheKb}; PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 2000;`);
       this.db = ro;
       return ro;
     }
