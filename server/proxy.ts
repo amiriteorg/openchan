@@ -66,6 +66,9 @@ const ALLOWED_HOSTS = new Set([
   'cdn.donmai.us',
   'danbooru.donmai.us',
   'archive.org',
+  // app and website screens (server/apps.ts)
+  'dl.flathub.org',
+  'ts.w.org',
 ]);
 
 const ALLOWED_SUFFIXES = [

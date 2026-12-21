@@ -34,6 +34,9 @@ import { gate, identityKeys } from './relevance';
 import { parseQuery, rerank } from './rerank';
 import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
 import { adultPool, feedPool, handleForYou, homePool, startPool } from './foryouApi';
+import { appStore, lookFor, PLATFORMS, startApps, UI_INTENT, uiWords, type AppEntry } from './apps';
+import { handleMcp } from './mcp';
+import { handlePens } from './pens';
 import { readableTag, relatedTerms, safeSuggestion } from './suggest';
 
 const webHost = (it: WebImage) => (it.source === 'web' ? (it.sourceName || '').toLowerCase().replace(/^www\./, '') : undefined);
@@ -421,6 +424,19 @@ function warmResultImages(results: WebImage[], page?: object) {
   results.slice(0, 4).forEach((it) => jobs.push({ ...fullOrigin(it), width: FULL_WIDTH }));
   results.slice(30, 240).forEach((it) => jobs.push({ ...gridOrigin(it), width: GRID_WIDTH }));
   prefetchImages(jobs);
+}
+
+/** An app as the lists show it: its first few screens. */
+const appCard = (a: AppEntry) => ({ id: a.id, platform: a.platform, name: a.name, maker: a.maker, genre: a.genre, icon: a.icon, shots: a.shots.filter((s) => !s.pad).concat(a.shots.filter((s) => s.pad)).slice(0, 5), screens: a.shots.length });
+
+/** Searches about interfaces, or for an app by name, lead with a row of apps. */
+function appsFor(q: string): AppEntry[] {
+  if (/^(like|match):/.test(q)) return [];
+  const named = appStore.named(q);
+  if (named) return [named, ...appStore.search({ platform: named.platform, genre: named.genre, limit: 8 }).apps.filter((a) => a.id !== named.id)].slice(0, 8);
+  if (!UI_INTENT.test(q)) return [];
+  const w = uiWords(q);
+  return appStore.search({ q: w, limit: 10 }).apps;
 }
 
 /** What the web app reads of a search result (web/src/api.ts webPin), and nothing else. */
@@ -919,7 +935,22 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
   startQualityWorker();
   startPrewarm();
   startPool(loopLag, () => getSourceInfos().filter((x) => x.enabled !== false && x.id !== 'fourchan' && x.id !== 'openchan').map((x) => x.id));
+  startApps();
   const rawUrl = req.url || '/';
+  // the MCP server for AI assistants (server/mcp.ts)
+  if (/^\/mcp\/?(\?|$)/.test(rawUrl)) {
+    await handleMcp(req, res, clientCell(req), {
+      search: (q, page, mature, sp, hideAi) => search(q, page, mature, false, SEARCH_DEADLINE_MS, hideAi, parseFilters(sp)),
+      serve: serveFilter,
+      lookup: (id) => indexStore.get(id) ?? adultIndex.get(id),
+      image: async (target, any, width) => {
+        if (urlBlocked(target)) return { ok: false, message: 'removed' };
+        const t = { width, format: 'jpeg' as const, quality: 82 };
+        return any ? fetchAnyImage(target, undefined, t, clientCell(req)) : fetchProxiedImage(target, t, clientCell(req));
+      },
+    });
+    return true;
+  }
   if (!rawUrl.startsWith('/api/')) return false;
 
   let url: URL;
@@ -945,6 +976,38 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
   if (path.startsWith('/api/canvas'))
     if (await handleCanvasApi(req, res, url, { cell: clientCell(req), isAdmin: req.headers['x-openchan-admin'] === '1' })) return true;
 
+  if (path.startsWith('/api/pen'))
+    if (await handlePens(req, res, url, { cell: clientCell(req), isAdmin: req.headers['x-openchan-admin'] === '1', readJsonBody })) return true;
+
+  // app screens (server/apps.ts)
+  if (path === '/api/apps' || path.startsWith('/api/apps/')) {
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    const id = decodeURIComponent(path.slice('/api/apps/'.length));
+    if (id) {
+      const app = appStore.get(id);
+      if (!app) res.setHeader('Cache-Control', 'no-store');
+      const like = app ? appStore.search({ platform: app.platform, genre: app.genre, limit: 13 }).apps.filter((a) => a.id !== app.id).slice(0, 12) : [];
+      sendJson(res, app ? 200 : 404, app ? { app, like: like.map(appCard) } : { error: 'No such app' });
+      return true;
+    }
+    const sp = url.searchParams;
+    const o = {
+      q: (sp.get('q') || '').slice(0, 80),
+      platform: PLATFORMS.find((p) => p.id === sp.get('platform'))?.id,
+      genre: sp.get('genre')?.slice(0, 40) || undefined,
+      limit: 24,
+      offset: Math.min(Math.max(Number(sp.get('offset')) || 0, 0), 5000),
+    };
+    let r = appStore.search(o);
+    // little here for it: ask Apple's search, and show what comes back
+    if (o.q && r.total < 8 && !o.offset) {
+      await withDeadline(lookFor(o.q, o.platform), 5000, 'app search').catch(() => {});
+      r = appStore.search(o);
+    }
+    sendJson(res, 200, { apps: r.apps.map(appCard), total: r.total, genres: r.genres, platforms: PLATFORMS });
+    return true;
+  }
+
   // admin panel (the gate lets only admins reach /api/admin/*) and the public takedown log
   if (await handleAdminApi(req, res, path, { sendJson, readJsonBody })) return true;
 
@@ -956,6 +1019,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       publicBoards: publicStore.listBoards().length,
       loopLagMs: lagP95,
       homePool: homePool.size + adultPool.size,
+      apps: appStore.size,
     });
     return true;
   }
@@ -991,7 +1055,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       // the same for everyone who asks: browsers keep it briefly, the edge Worker for a minute
       // (an empty page may be a source hiccup, so that one is asked again)
       if (results.length) res.setHeader('Cache-Control', 'public, max-age=30');
-      sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult) });
+      const apps = page === 1 ? appsFor(q) : [];
+      sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult), apps: apps.length ? apps.map(appCard) : undefined });
       warmResultImages(results, found);
       // the quick half went out: the full page starts now, so the app's follow-up request
       // joins it in flight instead of starting from zero

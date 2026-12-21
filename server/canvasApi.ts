@@ -184,7 +184,7 @@ const header = (req: IncomingMessage, name: string): string | undefined => {
  * Writes are JSON only (a cross-site form can't send that without a preflight
  * we never answer) and, when the browser says where it came from, same-origin.
  */
-function writeAllowed(req: IncomingMessage): string | null {
+export function writeAllowed(req: IncomingMessage): string | null {
   const ct = header(req, 'content-type') || '';
   if (!ct.toLowerCase().startsWith('application/json')) return 'Content-Type must be application/json';
   // Browsers set Sec-Fetch-Site themselves; it survives dev proxies that rewrite Host.

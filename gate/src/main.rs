@@ -162,6 +162,12 @@ static RE_FILES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\.(png|jpg|jpeg|webmanifest|xml|ico|apng|bmp|webp|pjpeg|jfif|gif|mp4|webm|mov|mkv|svg|flac|mp3|m4a|ogg|oga|wav|opus|ttf|woff2)$").unwrap()
 });
 static RE_ATTACH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.(txt|pdf|tgkr)$").unwrap());
+/// A file someone uploaded (named by its SHA-256). jschan keeps the uploader's own extension.
+static RE_UPLOAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/file/(thumb/)?[a-f0-9]{64}").unwrap());
+/// The uploads a browser may open as what they are: pictures, sound and video.
+static RE_UPLOAD_MEDIA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/file/(thumb/)?[a-f0-9]{64}\.(png|jpg|jpeg|apng|bmp|webp|pjpeg|jfif|gif|mp4|webm|mov|mkv|flac|mp3|m4a|ogg|oga|wav|opus)$").unwrap()
+});
 static RE_CAPTCHA_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}$").unwrap());
 
 #[derive(Clone, Copy)]
@@ -236,9 +242,12 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         return finish(r, Cache::Private);
     }
-    // The old studio registered a service worker at "/" — replace it with one
-    // that unregisters itself so it can't shadow jschan pages.
+    // The app's service worker (web/public/sw.js: opens offline, survives a restart of ours).
+    // Without a web app, one that unregisters itself: the old studio's mustn't shadow jschan pages.
     if decoded == "/sw.js" {
+        if let Some(web) = app.web_root.clone().filter(|w| w.join("sw.js").is_file()) {
+            return serve_file(&web.join("sw.js"), req, Cache::Revalidate, &app).await;
+        }
         let mut r = (StatusCode::OK, SW_KILLSWITCH).into_response();
         r.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript"));
@@ -302,6 +311,23 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
         return redirect("/");
     }
     if let Some(studio) = app.studio.clone() {
+        // the MCP server for AI assistants (server/mcp.ts): anonymous, rate-limited by the API
+        if decoded == "/mcp" || decoded == "/mcp/" {
+            let mut req = req;
+            req.headers_mut().remove("x-openchan-admin");
+            let r = proxy_to(&app, req, &studio, true).await;
+            return finish(r, Cache::Passthrough);
+        }
+        // the page pens run in (server/pens.ts): a sandbox of its own, so its own policy
+        if decoded == "/api/pen/frame" {
+            let r = proxy_to(&app, req, &studio, true).await;
+            let mut r = finish(r, Cache::Passthrough);
+            r.headers_mut().insert(
+                HeaderName::from_static("content-security-policy"),
+                HeaderValue::from_static(PEN_FRAME_CSP),
+            );
+            return r;
+        }
         if decoded == "/feed" {
             return redirect(&format!("/feed/{query}"));
         }
@@ -337,6 +363,31 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             let r = proxy_to(&app, req, &studio, true).await;
             return finish_studio(r, cache);
         }
+    }
+    // Uploads that aren't media (code, text, PDFs, 3D models, fonts), whatever they're named:
+    // a download, typed as plain text and sandboxed, so an uploaded .html or .js can never run
+    // as openchan. The app reads them with fetch() and shows them itself. PDFs may open in place.
+    if RE_UPLOAD.is_match(&decoded) && !RE_UPLOAD_MEDIA.is_match(&decoded) {
+        let Some(rel) = safe_rel(&decoded) else {
+            return plain(StatusCode::BAD_REQUEST, "bad path");
+        };
+        let pdf = decoded.to_ascii_lowercase().ends_with(".pdf") && query == "?inline";
+        let mut r = static_or(&app, req, &[&rel], Cache::Forever, false).await;
+        if r.status().is_success() || r.status() == StatusCode::NOT_MODIFIED {
+            let h = r.headers_mut();
+            if pdf {
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+                h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+            } else {
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+                h.insert(
+                    HeaderName::from_static("content-security-policy"),
+                    HeaderValue::from_static("sandbox; default-src 'none'"),
+                );
+            }
+        }
+        return r;
     }
     if decoded == "/robots.txt" {
         let mut r = (StatusCode::OK, ROBOTS).into_response();
@@ -434,16 +485,29 @@ fn is_upload(method: &Method, headers: &HeaderMap) -> bool {
 fn public_api_read(path: &str) -> bool {
     matches!(
         path,
-        "/api/search" | "/api/suggest" | "/api/img" | "/api/stream" | "/api/sources" | "/api/health"
+        "/api/search"
+            | "/api/suggest"
+            | "/api/img"
+            | "/api/stream"
+            | "/api/sources"
+            | "/api/health"
+            | "/api/apps"
+            | "/api/pen"
     ) || path.starts_with("/api/public/")
+        || path.starts_with("/api/apps/")
+        || path.starts_with("/api/pen/")
         || path == "/api/canvas"
         || path.starts_with("/api/canvas/")
 }
 
-/** The writes anyone may make: creating a canvas and drawing on one (rate-limited by the API). */
+/** The writes anyone may make: canvases, pens, and asking for a home feed (rate-limited by the API). */
 fn public_api_write(path: &str) -> bool {
-    if path == "/api/canvas" {
+    if matches!(path, "/api/canvas" | "/api/pen" | "/api/foryou") {
         return true;
+    }
+    if let Some(rest) = path.strip_prefix("/api/pen/") {
+        // saving and deleting need the pen's edit key (or an admin): the API checks
+        return matches!(rest.split_once('/'), Some((id, "save" | "delete" | "report")) if !id.is_empty() && !id.contains('/'));
     }
     let Some(rest) = path.strip_prefix("/api/canvas/") else {
         return false;
@@ -562,10 +626,14 @@ fn finish_web(r: Response, cache: Cache) -> Response {
     let mut r = finish(r, cache);
     r.headers_mut().insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"),
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"),
     );
     r
 }
+
+/// Someone else's code, on nobody's origin: no cookies, storage, network, forms or popups, and
+/// only openchan's own pages may frame it. Keep in step with FRAME_CSP in server/pens.ts.
+const PEN_FRAME_CSP: &str = "sandbox allow-scripts allow-pointer-lock; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' data:; img-src data: blob: https://openchan.app; media-src data: blob:; font-src data:; worker-src blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'self'";
 
 /// POST /auth/boards {uri, name, description}: create a jschan board for a signed-in account.
 async fn create_board(app: &App, req: Request) -> Response {
@@ -999,7 +1067,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_api_writes_are_canvas_only() {
+    fn uploads_that_could_run_are_told_from_media() {
+        let f = |ext: &str| format!("/file/{}{ext}", "a1".repeat(32));
+        for ext in [".png", ".MP4", ".mp3", ".webp"] {
+            assert!(RE_UPLOAD_MEDIA.is_match(&f(ext)), "{ext}");
+        }
+        for ext in [".html", ".js", ".svg", ".xml", ".css", ".pdf", ".glb", ".png.html", "", ".xhtml"] {
+            assert!(RE_UPLOAD.is_match(&f(ext)) && !RE_UPLOAD_MEDIA.is_match(&f(ext)), "{ext}");
+        }
+        assert!(!RE_UPLOAD.is_match("/file/spoiler.png"));
+    }
+
+    #[test]
+    fn public_api_writes_are_named() {
+        assert!(public_api_write("/api/foryou"));
+        assert!(public_api_write("/api/pen"));
+        assert!(public_api_write("/api/pen/abc/save"));
+        assert!(!public_api_write("/api/pen/abc/list"));
+        assert!(!public_api_write("/api/pen/a/b/save"));
+        assert!(!public_api_write("/api/pen//save"));
         assert!(public_api_write("/api/canvas"));
         assert!(public_api_write("/api/canvas/t-art-12/ops"));
         assert!(!public_api_write("/api/canvas/t-art-12/admin"));

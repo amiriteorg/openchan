@@ -19,7 +19,10 @@ const OVERRIDES = {
 	dnsbl: { enabled: false },
 	enableWebring: false,
 	captchaOptions: { type: 'text' },
-	boardDefaults: { theme: 'openchan', codeTheme: 'github', hideBanners: true },
+	boardDefaults: { theme: 'openchan', codeTheme: 'github', hideBanners: true, allowedFileTypes: { animatedImage: true, image: true, video: true, audio: true, other: true } },
+	// what boards take besides pictures, sound and video. The app sends every kind of code and
+	// text as text/plain; the gate serves all of these as inert downloads (RE_UPLOAD in main.rs)
+	otherMimeTypes: ['text/plain', 'application/pdf', 'model/gltf-binary', 'model/stl', 'font/ttf', 'font/otf', 'font/woff2'],
 	thumbSize: 360, // larger thumbnails for the masonry catalog
 	globalAnnouncement: {
 		markdown: 'OpenChan pilot. Illegal content is removed and reported; everything else is up to each board. Removals are logged publicly.',
@@ -63,6 +66,7 @@ function merge(target, src) {
 		{ 'settings.theme': { $in: ['yotsuba-b', 'yotsuba'] } },
 		{ $set: { 'settings.theme': 'openchan', 'settings.codeTheme': 'github' } },
 	);
+	await Mongo.db.collection('boards').updateMany({}, { $set: { 'settings.allowedFileTypes.audio': true, 'settings.allowedFileTypes.other': true } });
 	// boards without their own banners shouldn't show jschan's placeholder
 	await Mongo.db.collection('boards').updateMany(
 		{ $or: [{ banners: { $size: 0 } }, { banners: { $exists: false } }] },

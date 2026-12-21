@@ -3,6 +3,16 @@
 # Only the account flows are challenged (proof-of-work, the anime-girl page);
 # known AI scrapers are refused; everything else passes straight through.
 bots:
+  # the MCP server is for AI assistants: they may ask it (and only it)
+  - name: mcp
+    path_regex: ^/mcp/?$
+    action: ALLOW
+
+  # pictures an assistant was handed by the MCP server (view links it follows)
+  - name: mcp-images
+    path_regex: ^/api/img$
+    action: ALLOW
+
   - import: (data)/meta/ai-block-aggressive.yaml
 
   - name: account-pages
