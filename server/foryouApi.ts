@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { gridOrigin } from '../src/lib/gridImage';
 import type { IndexedImage, WebImage } from '../src/types';
 import { forYou, Pool, poolFile, type ForYouRequest, type Seed } from './foryou';
 import { adultIndex, indexStore } from './indexStore';
+import { liveImageWork, readyTile } from './proxy';
 import { gate } from './relevance';
 
 /**
@@ -13,9 +15,33 @@ import { gate } from './relevance';
 export const homePool = new Pool(Number(process.env.OPENCHAN_POOL || 30_000));
 export const adultPool = new Pool(Number(process.env.OPENCHAN_ADULT_POOL || 6_000));
 
-/** Pictures a search just found: fresh, checked by the gate, already in memory. */
+/** Pictures one of the topic pages just found: fresh, checked by the gate, already in memory. */
 export function feedPool(items: WebImage[]) {
-  for (const it of items) (it.mature ? adultPool : homePool).add(it);
+  for (const it of items) put(it.mature ? adultPool : homePool, it);
+}
+
+/* A picture joins, then its tile is fetched into the image cache at a gentle pace. What can't
+ * be fetched leaves again: nobody gets a dead tile, and what shows, shows at once. */
+const waiting: { pool: Pool; it: WebImage }[] = [];
+let lanes = 0;
+function put(pool: Pool, it: WebImage) {
+  if (!pool.add(it) || pool.entries.get(it.id)?.ready) return;
+  waiting.push({ pool, it });
+  // more than can be fetched soon: the oldest wait for their next turn in the sample
+  if (waiting.length > 4000) waiting.splice(0, 500);
+  while (lanes < 6 && lanes < waiting.length) void lane();
+}
+async function lane() {
+  lanes++;
+  try {
+    for (let w = waiting.pop(); w; w = waiting.pop()) {
+      while (liveImageWork() > 2) await new Promise((r) => setTimeout(r, 200));
+      const g = gridOrigin(w.it);
+      w.pool.settle(w.it.id, /^https?:/.test(g.url) && (await readyTile(g.url, g.any)));
+    }
+  } finally {
+    lanes--;
+  }
 }
 const clean = (items: IndexedImage[]) => gate(items, { query: '', hideAi: false, keepOrder: true }).kept;
 
@@ -31,15 +57,16 @@ export function startPool(lag: () => number, sources: () => string[]) {
     const a = await adultPool.load(poolFile(true));
     if (n || a) console.log(`[foryou] pool restored: ${n} + ${a} pictures in ${Date.now() - t0} ms`);
     let i = 0;
-    let saved = Date.now();
+    // the first save comes a few minutes in, then every 20
+    let saved = Date.now() - 16 * 60_000;
     for (;;) {
       try {
         if (lag() < 80) {
           const list = sources();
           // half the draws from one source in turn (small ones get their say), half from anywhere
           const source = i % 2 ? undefined : list[(i / 2) % Math.max(1, list.length)];
-          for (const it of clean(await indexStore.sampleAsync({ n: 24, source }))) homePool.add(it);
-          if (i % 5 === 0) for (const it of clean(await adultIndex.sampleAsync({ n: 24, mature: true }))) adultPool.add(it);
+          for (const it of clean(await indexStore.sampleAsync({ n: 24, source }))) put(homePool, it);
+          if (i % 5 === 0) for (const it of clean(await adultIndex.sampleAsync({ n: 24, mature: true }))) put(adultPool, it);
           i++;
         }
         if (Date.now() - saved > 20 * 60_000 && homePool.size > 500) {
@@ -52,7 +79,7 @@ export function startPool(lag: () => number, sources: () => string[]) {
         await wait(30_000);
       }
       // quick while it fills, then a slow turnover
-      await wait(homePool.size < homePool.cap * 0.6 ? 1200 : 12_000);
+      await wait(waiting.length > 600 ? 4000 : homePool.size < homePool.cap * 0.6 ? 1500 : 12_000);
     }
   })();
 }
@@ -69,7 +96,7 @@ function deepen(terms: string[]): Promise<void> {
     if (lookedUp.size > 2000) lookedUp.delete(lookedUp.keys().next().value!);
     looking = looking.then(async () => {
       const r = await indexStore.searchAsync({ q: t, any: true, hideAi: true, limit: 80 }).catch(() => null);
-      for (const it of clean((r?.items ?? []) as IndexedImage[])) homePool.add(it);
+      for (const it of clean((r?.items ?? []) as IndexedImage[])) put(homePool, it);
     });
   }
   return looking;
@@ -131,7 +158,8 @@ export async function handleForYou(req: IncomingMessage, res: ServerResponse, ur
   };
   let page = forYou(homePool, ask, mature ? adultPool : undefined);
   if (page.thin.length) {
-    // a niche interest: worth a short wait the first time, ready in memory from then on
+    // a niche interest (its new pictures aren't fetched yet, so they come on the pages after this
+    // one): worth a short wait the first time, ready in memory from then on
     const more = deepen(page.thin);
     const size = homePool.size;
     await Promise.race([more, new Promise((r) => setTimeout(r, 900))]);

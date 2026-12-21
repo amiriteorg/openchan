@@ -99,6 +99,8 @@ interface Entry {
   score: number;
   at: number;
   ai: string;
+  /** its tile is in the image cache: shows at once, and is known to work */
+  ready: boolean;
 }
 
 const KEEP: (keyof IndexedImage)[] = [
@@ -148,10 +150,11 @@ export class Pool {
     return Math.max(Number(it.width) || 0, Number(it.height) || 0) >= 1000;
   }
 
-  add(raw: WebImage): boolean {
+  add(raw: WebImage, ready = false): boolean {
     if (!Pool.worthy(raw)) return false;
     const old = this.entries.get(raw.id);
     if (old) this.remove(old);
+    ready ||= !!old?.ready;
     const f = featuresOf(raw);
     if (!f.size) return false;
     const it = trim(raw);
@@ -159,7 +162,8 @@ export class Pool {
     const topic = (raw.tags ?? []).find((t) => TOPIC_IDS.has(t.toLowerCase()))?.toLowerCase() ?? null;
     let n2 = 0;
     for (const [k, [w]] of f) n2 += (w * this.idf(k)) ** 2;
-    const e: Entry = { it, hash: seenHash(it.id), f, norm: Math.sqrt(n2) || 1, topic, score: q?.score ?? 60, at: Date.now(), ai: itemAi(it) };
+    const e: Entry = { it, hash: seenHash(it.id), f, norm: Math.sqrt(n2) || 1, topic, score: q?.score ?? 60, at: Date.now(), ai: itemAi(it), ready };
+    if (ready) this.readyCount++;
     this.entries.set(it.id, e);
     for (const [k, [w]] of f) {
       let p = this.postings.get(k);
@@ -179,7 +183,22 @@ export class Pool {
     return true;
   }
 
+  readyCount = 0;
+  /** The tile was fetched (or can't be: then nobody should be shown it). */
+  settle(id: string, ok: boolean) {
+    const e = this.entries.get(id);
+    if (!e || e.ready) return;
+    if (!ok) return this.remove(e);
+    e.ready = true;
+    this.readyCount++;
+  }
+  /** Once there are enough, only pictures known to work are shown. */
+  get choosy() {
+    return this.readyCount >= 1200;
+  }
+
   private remove(e: Entry) {
+    if (e.ready) this.readyCount--;
     this.entries.delete(e.it.id);
     this.bySource.get(e.it.source)?.delete(e);
     for (const k of e.f.keys()) {
@@ -219,7 +238,7 @@ export class Pool {
     gz.pipe(out);
     let i = 0;
     for (const e of [...this.entries.values()]) {
-      gz.write(`${JSON.stringify(e.it)}\n`);
+      gz.write(`${JSON.stringify(e.ready ? { ...e.it, ready: 1 } : e.it)}\n`);
       if (++i % 200 === 0) await new Promise((r) => setTimeout(r, 15));
     }
     gz.end();
@@ -233,7 +252,10 @@ export class Pool {
     let n = 0;
     try {
       for await (const line of lines) {
-        if (line) this.add(JSON.parse(line) as IndexedImage);
+        if (line) {
+          const it = JSON.parse(line) as IndexedImage & { ready?: 1 };
+          this.add(it, it.ready === 1);
+        }
         if (++n % 200 === 0) await new Promise((r) => setTimeout(r, 4));
       }
     } catch (err) {
@@ -305,8 +327,8 @@ export function interestsOf(pools: Pool[], seeds: Seed[], mute: Set<string>): Cl
     // the pool's own copy knows all of a picture's tags; the browser keeps six
     const known = pools.map((p) => p.entries.get(s.id)).find(Boolean);
     const f = new Map(known ? known.f : featuresOf(s));
-    for (const k of f.keys()) if (mute.has(k)) f.delete(k);
-    if (!f.size) continue;
+    // removing an interest drops everything that spoke for it, not just the word
+    if (!f.size || [...f.keys()].some((k) => mute.has(k))) continue;
     const v = pool.vector(f);
     let best: Cluster | null = null;
     let bestSim = 0.22;
@@ -342,7 +364,9 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
   const mute = new Set(req.mute.map(featureKey));
   const avoided = new Set(req.avoid.map((s) => s.id));
   const seeded = new Set(req.seeds.map((s) => s.id));
+  const choosy = pool.choosy;
   const allowed = (e: Entry) =>
+    (e.ready || !choosy) &&
     !req.seen.has(e.hash) && !avoided.has(e.it.id) && !seeded.has(e.it.id) && !(req.hideAi && (e.ai === 'ai' || e.ai === 'likely')) && req.ok(e.it);
 
   // what they asked for less of: a gentle push down, never a ban on a subject
@@ -407,7 +431,7 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
       let bestS = -1;
       for (let i = 0; i < 5; i++) {
         const e = list[Math.floor(rand() * list.length)];
-        const s = e ? e.score * push(e) : -1;
+        const s = e ? e.score * push(e) * (e.ready ? 1 : 0.7) : -1;
         if (e && s > bestS && fits(e) && allowed(e)) (best = e), (bestS = s);
       }
       if (best) return best;

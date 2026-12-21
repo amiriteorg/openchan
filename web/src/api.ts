@@ -46,6 +46,10 @@ export interface Pin {
   alts?: { stream: string; type: string; h?: number }[];
   /** seconds */
   dur?: number;
+  /** For you: why it's here (their interest, next door to one, or something else entirely) */
+  why?: { k: 'taste' | 'near' | 'new'; l?: string };
+  /** an app's screen: which app (Apps, web/src/apps.tsx) */
+  app?: string;
 }
 
 export interface Collection {
@@ -121,17 +125,33 @@ interface WebImage {
   streamH?: number;
   streamAlts?: { url: string; sig: string; type: string; h?: number }[];
   duration?: number;
+  why?: Pin['why'];
 }
 
 /** Sources whose images live on arbitrary hosts (fediverse instances, crawls). */
 
 
+/**
+ * A dropped connection or a server that's restarting (502, 503, 504) is asked again, a few
+ * times over about ten seconds, before anyone hears of it. Nothing asked through here changes
+ * anything on the server, so asking twice is safe.
+ */
+const AGAIN = [500, 1500, 3000, 5000];
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...init, headers: { Accept: 'application/json', ...(init?.headers || {}) } });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as T;
+  for (let i = 0; ; i++) {
+    let res: Response | null = null;
+    let err: unknown;
+    try {
+      res = await fetch(url, { ...init, headers: { Accept: 'application/json', ...(init?.headers || {}) } });
+    } catch (e) {
+      err = e;
+    }
+    if (res?.ok) return (await res.json()) as T;
+    const passing = res ? res.status >= 502 && res.status <= 504 : navigator.onLine !== false && (err as Error)?.name !== 'AbortError' && (err as Error)?.name !== 'TimeoutError';
+    if (!passing || i >= AGAIN.length) throw res ? new Error(`HTTP ${res.status}`) : err;
+    await new Promise((r) => setTimeout(r, AGAIN[i]));
+  }
 }
-
 
 const TAG_NOISE = /^(the|and|of|picture|pictures|images|photos|photograph|photographs|pic|img|untitled|misc|other|uncategorized|featured|public domain|fediverse|forum|social|pics|design reference|museum|archive|general|wallpaper|photo|photography|image|art|design|2k|4k|hd|full hd|low-res|sharp|graphic|blurry|vivid|monochrome|dark|light|landscape|portrait|square|tall|wide|panorama|paper fiber product|modern movement|prints and drawings)$|^(pd|cc)[- ]|[:_/=|#]|\d{3,}/;
 
@@ -179,6 +199,7 @@ function webPin(it: WebImage): Pin {
     keys: keysOf(it),
     ai: it.ai,
     dh: it.quality?.dhash,
+    ...(it.why ? { why: it.why } : {}),
     ...streamOf(it),
   };
 }
@@ -209,10 +230,12 @@ export const fileThumb = (f: ChanFile) =>
   f.spoiler ? '/file/spoiler.png' : f.hasThumb && f.thumbextension ? `/file/thumb/${f.hash}${f.thumbextension}` : `/file/${f.filename}`;
 
 export const isImage = (f: ChanFile) => !f.mimetype || f.mimetype.startsWith('image/');
+/** Pictures, GIFs and video go in the viewer; sound, text, PDFs and the rest have their own (filekinds.tsx). */
+export const isViewable = (f: ChanFile) => !f.mimetype || /^(image|video)\//.test(f.mimetype);
 const isVideo = (f: ChanFile) => !!f.mimetype?.startsWith('video/');
 
 export function postPins(post: ChanPost): Pin[] {
-  return post.files.map((f, i) => ({
+  return post.files.filter(isViewable).map((f, i) => ({
     id: `${post.board}:${post.postId}:${i}`,
     thumb: fileThumb(f),
     full: isImage(f) && f.mimetype !== 'image/gif' ? `/file/${f.filename}` : fileThumb(f),
@@ -236,6 +259,8 @@ export interface Filters {
   kind?: 'photo' | 'graphic';
   /** one group of sources only (src/lib/sourceGroups.ts) */
   from?: SourceGroupId;
+  /** results in another order: newest added, or biggest, first */
+  sort?: 'new' | 'large';
   /** Videos is on: clips join the feed (not a filter the row shows; it's a setting) */
   video?: boolean;
 }
@@ -246,7 +271,7 @@ export const COLOURS: { id: string; hex: string }[] = [
   { id: 'brown', hex: '#8b5e3c' }, { id: 'black', hex: '#161616' }, { id: 'white', hex: '#f4f4f2' }, { id: 'grey', hex: '#9a9a9a' },
 ];
 
-export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind, f.from].filter(Boolean).join('|');
+export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind, f.from, f.sort].filter(Boolean).join('|');
 
 export interface Related {
   label: string;
@@ -264,6 +289,8 @@ export interface SearchPage {
   complete: boolean;
   /** like:<id> pages: the picture they start from */
   origin?: Pin;
+  /** searches about interfaces, or for an app by name: its screens */
+  apps?: AppCard[];
 }
 
 /**
@@ -272,11 +299,7 @@ export interface SearchPage {
  */
 const pageCache = new Map<string, { at: number; p: Promise<SearchPage> }>();
 
-/** A results page plus the refinements the server found in it. */
-export function searchPage(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}, fast = false): Promise<SearchPage> {
-  const p = new URLSearchParams({ q, page: String(page) });
-  // fast: the index half of the page only (~0.1 s), painted while live sources answer
-  if (fast) p.set('fast', '1');
+function filterParams(p: URLSearchParams, mature: boolean, showAi: boolean, f: Filters) {
   if (mature) p.set('mature', '1');
   if (!showAi) p.set('ai', 'hide');
   if (f.color) p.set('color', f.color);
@@ -285,14 +308,24 @@ export function searchPage(q: string, page: number, mature: boolean, showAi = fa
   if (f.kind) p.set('kind', f.kind);
   if (f.from) p.set('from', f.from);
   if (f.video) p.set('video', '1');
+  if (f.sort) p.set('sort', f.sort);
+}
+
+/** A results page plus the refinements the server found in it. */
+export function searchPage(q: string, page: number, mature: boolean, showAi = false, f: Filters = {}, fast = false): Promise<SearchPage> {
+  const p = new URLSearchParams({ q, page: String(page) });
+  filterParams(p, mature, showAi, f);
+  // fast: the index half of the page only (~0.1 s), painted while live sources answer
+  if (fast) p.set('fast', '1');
   const url = `/api/search?${p}`;
   const hit = pageCache.get(url);
   if (hit && Date.now() - hit.at < 60_000) return hit.p;
-  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; origin?: WebImage }>(url).then((d) => ({
+  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; origin?: WebImage; apps?: AppCard[] }>(url).then((d) => ({
     pins: d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin),
     related: d.related ?? [],
     complete: d.complete !== false,
     origin: d.origin ? webPin(d.origin) : undefined,
+    apps: d.apps,
   }));
   req.catch(() => pageCache.get(url)?.p === req && pageCache.delete(url));
   pageCache.set(url, { at: Date.now(), p: req });
@@ -321,6 +354,95 @@ export async function searchInSteps(
   if (first?.complete) return first;
   if (first?.pins.length) onFirst(first);
   return searchPage(q, page, mature, showAi, f);
+}
+
+/* ---------------- For you (server/foryou.ts) ---------------- */
+
+export interface TasteSeed {
+  id: string;
+  t: string;
+  g?: string[];
+  w: number;
+}
+export interface Interest {
+  key: string;
+  label: string;
+  share: number;
+}
+export const pinSeed = (p: Pin): { id: string; t: string; g?: string[] } => ({ id: p.id, t: (p.title || '').slice(0, 120), ...(p.tags?.length ? { g: p.tags } : {}) });
+export const featureKeyOf = (label: string) => label.toLowerCase().trim();
+
+export async function forYou(
+  taste: { seeds: TasteSeed[]; avoid: TasteSeed[]; mute: string[]; mix: number; seen: string[] },
+  mature: boolean,
+  showAi: boolean,
+  f: Filters,
+): Promise<{ pins: Pin[]; interests: Interest[] }> {
+  const p = new URLSearchParams();
+  filterParams(p, mature, showAi, f);
+  const d = await json<{ results: WebImage[]; interests: Interest[] }>(`/api/foryou?${p}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...taste, n: 60 }),
+    signal: AbortSignal.timeout(25_000),
+  });
+  return { pins: d.results.map(webPin), interests: d.interests };
+}
+
+/* ---------------- app screens (server/apps.ts) ---------------- */
+
+export interface Shot {
+  s: string;
+  l: string;
+  w?: number;
+  h?: number;
+  pad?: boolean;
+}
+export interface AppCard {
+  id: string;
+  platform: 'ios' | 'mac' | 'desktop' | 'web';
+  name: string;
+  maker: string;
+  genre: string;
+  icon: string;
+  shots: Shot[];
+  screens: number;
+}
+export interface AppFull extends Omit<AppCard, 'screens'> {
+  url: string;
+  blurb: string;
+}
+export interface AppList {
+  apps: AppCard[];
+  total: number;
+  genres: { id: string; n: number }[];
+  platforms: { id: AppCard['platform']; label: string }[];
+}
+export function listApps(o: { q?: string; platform?: string; genre?: string; offset?: number }): Promise<AppList> {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(o)) if (v) p.set(k, String(v));
+  return json<AppList>(`/api/apps?${p}`);
+}
+export const getApp = (id: string) => json<{ app: AppFull; like: AppCard[] }>(`/api/apps/${encodeURIComponent(id)}`);
+export const shotThumb = (s: Shot) => proxyPath(s.s, GRID_WIDTH);
+/** One of an app's screens as a picture: it can be saved, collected, posted and put on a canvas. */
+export function shotPin(a: Pick<AppFull, 'id' | 'name' | 'genre' | 'maker' | 'platform'> & { url?: string }, s: Shot, i: number): Pin {
+  const [w, h] = s.w && s.h ? [s.w, s.h] : a.platform === 'mac' ? [2880, 1800] : s.pad ? [2048, 2732] : [1290, 2796];
+  return {
+    id: `app:${a.id}:${i}`,
+    thumb: shotThumb(s),
+    full: proxyPath(s.l, FULL_WIDTH),
+    orig: proxyPath(s.l),
+    w,
+    h,
+    title: `${a.name}, screen ${i + 1}`,
+    creator: a.maker,
+    source: { ios: 'App Store', mac: 'Mac App Store', desktop: 'Flathub', web: 'WordPress themes' }[a.platform],
+    href: a.url,
+    tags: [a.genre.toLowerCase(), 'user interface', ...(a.platform === 'web' ? ['web design'] : ['app screen'])],
+    app: a.id,
+    keys: [`app:${s.l}`],
+  };
 }
 
 /** Search-box suggestions (tags and earlier searches that start with what's typed). */

@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, Check, ChevronRight, ImagePlus, Share, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, SlidersHorizontal, X } from 'lucide-react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { ArrowLeft, Bell, BellRing, Check, ChevronRight, CodeXml, FileText, ImagePlus, Share, Lock, MessageSquare, PenTool, Pin as PinIcon, Plus, RefreshCw, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import {
   allCatalogs,
   boards as loadBoards,
   catalog,
   fileThumb,
+  forYou,
   isImage,
+  isViewable,
   postPins,
   searchPage,
   searchInSteps,
@@ -15,8 +17,11 @@ import {
   filtersKey,
   type Filters,
   thread as loadThread,
+  type AppCard,
   type Board,
+  type ChanFile,
   type ChanPost,
+  type Interest,
   type Pin,
 } from './api';
 import { feedCache, href, matureStore, showAiStore, timeAgo, userStore, useStore, videoStore } from './state';
@@ -27,11 +32,13 @@ import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
 import { coarsePointer, useScrollLock } from './viewport';
 import { SOURCE_GROUPS } from '../../src/lib/sourceGroups';
+import { AppStrip } from './appcards';
+import { keepNext, markSeen, muteInterest, seeds, seenList, setLearning, setMix, startOver, takeNext, tasteKey, tasteStore, unmute, type Mix } from './taste';
+import { matchedFile } from './match';
+import { isWatched, noteThreadSeen, toggleWatch, watchStore } from './watch';
+import { asUpload, FileCard, fileKind, KindIcon, UPLOAD_ACCEPT } from './filekinds';
 
 /* ================================ Feed ================================ */
-
-const HOME_TOPIC_LIST = TOPICS;
-const HOME_TOPIC = HOME_TOPIC_LIST[Math.floor(Math.random() * HOME_TOPIC_LIST.length)];
 
 type Shape = 'any' | 'portrait' | 'landscape' | 'square';
 function passes(p: Pin, hd: boolean, shape: Shape) {
@@ -48,7 +55,7 @@ function passes(p: Pin, hd: boolean, shape: Shape) {
 let lastFilters: Filters = {};
 
 /** What each feed had loaded, so back / forward returns to it instead of starting over. */
-type Snap = { pins: Pin[]; page: number; done: boolean; related: Related[]; origin?: Pin };
+type Snap = { pins: Pin[]; page: number; done: boolean; related: Related[]; origin?: Pin; apps?: AppCard[] };
 const snaps = new Map<string, Snap>();
 const keepSnap = (key: string, s: Snap) => {
   snaps.delete(key);
@@ -56,7 +63,24 @@ const keepSnap = (key: string, s: Snap) => {
   if (snaps.size > 6) snaps.delete(snaps.keys().next().value!);
 };
 
+/** a search runs out; the home feed goes on (each page is new, so this is hundreds of pictures) */
 const MAX_PAGES = 8;
+const MAX_HOME_PAGES = 40;
+
+/** Board threads among the pictures: one every so often, never a block of them at the top. */
+function weave(pins: Pin[], board: Pin[], every = 9): Pin[] {
+  const out = [...pins];
+  board.forEach((p, i) => out.splice(Math.min(out.length, 3 + i * every), 0, p));
+  return out;
+}
+
+/** the last page's interests, for the Tune panel */
+let lastInterests: Interest[] = [];
+async function homePage(also: Pin[], mature: boolean, showAi: boolean, f: Filters) {
+  const r = await forYou({ ...seeds(), seen: seenList(also) }, mature, showAi, f);
+  lastInterests = r.interests;
+  return r;
+}
 
 /** Scroll a sideways row (only sideways, never the page) so `el` is in sight, clear of the edge fade. */
 function revealIn(row: HTMLElement, el: HTMLElement, pad = 48) {
@@ -85,7 +109,16 @@ export function Feed({ q }: { q?: string }) {
   const sk = `${fk}${video ? '|video' : ''}`;
   /** phones: the filter row folds away until asked for (or while a filter is on) */
   const [filtersOpen, setFiltersOpen] = useState(() => !!filtersKey(lastFilters));
+  /** no search: For you */
+  const home = !q;
   const similar = q?.startsWith('like:');
+  /** reverse image search: pictures that are copies of one the visitor gave */
+  const match = q?.startsWith('match:');
+  const taste = useStore(tasteStore);
+  const tk = home ? tasteKey() : '';
+  void taste;
+  const [tuning, setTuning] = useState(false);
+  const [apps, setApps] = useState<AppCard[] | undefined>(undefined);
   const [pins, setPins] = useState<Pin[]>(() => (Date.now() - handover.at < 1500 ? handover.pins : []));
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
@@ -99,10 +132,10 @@ export function Feed({ q }: { q?: string }) {
   const [origin, setOrigin] = useState<Pin | undefined>(undefined);
   /** tiles that hid themselves (broken image, visual duplicate): the viewer skips them */
   const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
-  const query = q || HOME_TOPIC;
+  const query = q ?? '';
   const gen = useRef(0);
   const [retryKey, setRetryKey] = useState(0);
-  const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${sk}`;
+  const cacheKey = `oc.feed:${q ? query.toLowerCase() : `home:${tk}`}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${sk}`;
 
   // one tile per picture: thread, id and canonical image keys all count
   const keysFor = (p: Pin) => [p.id, ...(p.thread ? [`t:${p.thread.board}:${p.thread.id}`] : []), ...(p.keys ?? [])];
@@ -139,7 +172,7 @@ export function Feed({ q }: { q?: string }) {
     // back / forward: the feed as you left it, no refetch
     const snap = cameBack() && retryKey === 0 ? snaps.get(cacheKey) : undefined;
     // what the server is asked, minus size and shape (the grid can filter those itself at once)
-    const base = `${query}|${mature}|${showAi}|${video}|${filters.color ?? ''}|${filters.kind ?? ''}|${filters.from ?? ''}`;
+    const base = `${query}|${mature}|${showAi}|${video}|${filters.color ?? ''}|${filters.kind ?? ''}|${filters.from ?? ''}|${filters.sort ?? ''}|${tk}`;
     const sameBase = base === prevBase.current;
     prevBase.current = base;
     replaceNext.current = false;
@@ -150,72 +183,126 @@ export function Feed({ q }: { q?: string }) {
       setDone(snap.done);
       setRelated(snap.related);
       setOrigin(snap.origin);
+      setApps(snap.apps);
       setBusy(false);
       setSettled(true);
       return;
-    }
-    // stale-while-revalidate: paint the last result for this query instantly
-    const cached = feedCache.get(cacheKey);
-    if (cached.length) setPins(cached);
-    else if (sameBase) {
-      // only HD or shape changed: the tiles on screen are filtered at once, new ones join
-    } else {
-      // keep the old tiles, dimmed, until the first new ones replace them
-      replaceNext.current = true;
-      setStale(true);
     }
     setPage(1);
     setDone(false);
     setSettled(false);
     setRelated([]);
-    setBusy(!cached.length);
-    // board posts lead the home feed, but never hold it up: if the boards are slow,
-    // the open web paints first and board posts join at the end when they come
-    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)).slice(0, 12)).catch(() => [] as Pin[]);
-    const chanSoon = Promise.race([chan, new Promise<null>((r) => setTimeout(() => r(null), 400))]);
-    let chanShown = false;
-    const withChan = async (s: Pin[]) => {
-      const c = (await chanSoon)?.filter((p) => video || p.media !== 'video');
-      if (c) chanShown = true;
-      return [...(c ?? []), ...s];
+    setApps(undefined);
+    // board posts join the home feed, but never hold it up
+    const chan = q || fk ? Promise.resolve<Pin[]>([]) : allCatalogs().then((ts) => ts.flatMap((t) => postPins(t).slice(0, 1)).filter((p) => video || p.media !== 'video').slice(0, 8)).catch(() => [] as Pin[]);
+    const finish = () => {
+      if (g !== gen.current) return;
+      // nothing new came: don't leave the old query's tiles standing in for it
+      if (replaceNext.current) {
+        replaceNext.current = false;
+        setPins([]);
+      }
+      setStale(false);
+      setBusy(false);
+      setSettled(true);
     };
-    // the index half paints at once (~0.1 s); live sources' pictures join at the end when they arrive
-    const steps = similar || cached.length
-      ? searchPage(query, 1, mature, showAi, filters)
-      : searchInSteps(query, 1, mature, showAi, filters, (first) => {
-          void withChan(first.pins).then((fresh) => {
-            if (g !== gen.current) return;
-            addPins(fresh);
-            setBusy(false);
+    const keepOld = () => {
+      // keep the old tiles, dimmed, until the first new ones replace them
+      replaceNext.current = true;
+      setStale(true);
+      setBusy(true);
+    };
+
+    if (home) {
+      const key = `${mature}|${showAi}|${sk}|${tk}`;
+      const ready = retryKey === 0 ? takeNext(key) : null;
+      const prepare = (also: Pin[]) =>
+        // the page after this one, for the next visit: opening openchan paints it without waiting
+        setTimeout(() => {
+          if (g === gen.current && navigator.onLine !== false) void homePage(also, mature, showAi, filters).then((r) => r.pins.length > 10 && keepNext({ at: Date.now(), key, pins: r.pins, interests: r.interests }), () => {});
+        }, 2500);
+      let undo: ReturnType<typeof setTimeout> | undefined;
+      const paint = (list: Pin[]) => {
+        addPins(list);
+        void chan.then((c) => {
+          if (g !== gen.current || !c.length) return;
+          // woven in while the page is still at its top; otherwise at the end, so nothing jumps
+          setPins((cur) => {
+            const have = new Set(cur.map((p) => p.id));
+            const more = c.filter((p) => !have.has(p.id));
+            return scrollY < 40 ? weave(cur, more) : [...cur, ...more];
           });
         });
+        undo = prepare(list);
+      };
+      if (ready) {
+        lastInterests = ready.interests;
+        replaceNext.current = pins.length > 0;
+        paint(ready.pins);
+        finish();
+        return () => clearTimeout(undo);
+      }
+      if (!sameBase) keepOld();
+      else setBusy(true);
+      homePage([], mature, showAi, filters)
+        .then((r) => {
+          if (g !== gen.current) return;
+          if (!r.pins.length) setDone(true);
+          paint(r.pins);
+          feedCache.put(cacheKey, r.pins);
+        })
+        .catch(() => {
+          if (g !== gen.current) return;
+          // no connection: the last feed is better than an apology
+          const last = feedCache.get(cacheKey);
+          if (last.length) addPins(last);
+          else setError('The feed is unreachable right now.');
+        })
+        .finally(finish);
+      return () => clearTimeout(undo);
+    }
+
+    // stale-while-revalidate: paint the last result for this query instantly
+    const cached = feedCache.get(cacheKey);
+    if (cached.length) setPins(cached);
+    else if (sameBase) {
+      // only HD or shape changed: the tiles on screen are filtered at once, new ones join
+    } else keepOld();
+    setBusy(!cached.length);
+    // the index half paints at once (~0.1 s); live sources' pictures join at the end when they arrive.
+    // A sorted page can't grow at the end: it comes whole
+    const steps = similar || match || filters.sort || cached.length
+      ? searchPage(query, 1, mature, showAi, filters)
+      : searchInSteps(query, 1, mature, showAi, filters, (first) => {
+          if (g !== gen.current) return;
+          setApps(first.apps);
+          addPins(first.pins);
+          setBusy(false);
+        });
     steps
-      .then(async ({ pins: s, related: rel, origin: o }) => {
-        const fresh = await withChan(s);
+      .then(({ pins: s, related: rel, origin: o, apps: a }) => {
         if (g !== gen.current) return;
-        setRelated(q && !similar && !TOPICS.includes(q) ? rel : []);
+        setRelated(!similar && !match && !TOPICS.includes(query) ? rel : []);
+        setApps(a);
         if (similar) setOrigin(o);
-        addPins(fresh);
-        if (!s.length) setDone(true);
-        feedCache.put(cacheKey, fresh);
+        addPins(s);
+        if (!s.length || match) setDone(true);
+        feedCache.put(cacheKey, s);
       })
       .catch(() => g === gen.current && !cached.length && setError('The feed is unreachable right now.'))
-      .finally(() => {
-        if (g !== gen.current) return;
-        // nothing new came: don't leave the old query's tiles standing in for it
-        if (replaceNext.current) {
-          replaceNext.current = false;
-          setPins([]);
-        }
-        setStale(false);
-        setBusy(false);
-        setSettled(true);
-      });
-    void chan.then((c) => {
-      // arrived after the first page was painted: append, don't shove the grid down
-      setTimeout(() => g === gen.current && !chanShown && c.length && addPins(c), 0);
-    });
-  }, [query, q, mature, showAi, sk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+      .finally(finish);
+  }, [query, q, mature, showAi, sk, tk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // what was scrolled past on the home feed doesn't come back
+  useLayoutEffect(() => {
+    if (!home) return;
+    const away = () => document.visibilityState === 'hidden' && markSeen();
+    document.addEventListener('visibilitychange', away);
+    return () => {
+      document.removeEventListener('visibilitychange', away);
+      markSeen();
+    };
+  }, [home]);
 
   // opening the filters: what's picked is in sight, not scrolled off the end of its row
   useLayoutEffect(() => {
@@ -239,22 +326,29 @@ export function Feed({ q }: { q?: string }) {
   // a finger on a topic chip: its first page is already on the way when the feed opens
   const goTo = (topic: string) => () => {
     leave();
-    if (topic !== query) void searchPage(topic, 1, mature, showAi, filters, true).catch(() => {});
+    if (topic && topic !== query) void searchPage(topic, 1, mature, showAi, filters, true).catch(() => {});
   };
 
   // remember this feed for back / forward
   useEffect(() => {
-    if (pins.length) keepSnap(cacheKey, { pins, page, done, related, origin });
-  }, [pins, page, done, related, origin, cacheKey]);
+    if (pins.length && !stale) keepSnap(cacheKey, { pins, page, done, related, origin, apps });
+  }, [pins, page, done, related, origin, apps, stale, cacheKey]);
 
+  const maxPages = home ? MAX_HOME_PAGES : MAX_PAGES;
   const more = useCallback(() => {
-    if (busy || done || !settled || page >= MAX_PAGES) return;
+    if (busy || done || !settled || page >= maxPages) return;
     const g = gen.current;
     const next = page + 1;
     setBusy(true);
     setMoreFailed(false);
+    if (home) markSeen();
     // the next page's index half joins at once; its live pictures follow
-    searchInSteps(query, next, mature, showAi, filters, (first) => g === gen.current && addPins(first.pins))
+    const load: Promise<{ pins: Pin[] }> = home
+      ? homePage(pins, mature, showAi, filters)
+      : filters.sort
+        ? searchPage(query, next, mature, showAi, filters)
+        : searchInSteps(query, next, mature, showAi, filters, (first) => g === gen.current && addPins(first.pins));
+    load
       .then(({ pins: s }) => {
         if (g !== gen.current) return;
         if (!s.length) setDone(true);
@@ -263,7 +357,7 @@ export function Feed({ q }: { q?: string }) {
       })
       .catch(() => g === gen.current && setMoreFailed(true))
       .finally(() => g === gen.current && setBusy(false));
-  }, [busy, done, settled, page, query, mature, showAi, sk]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [busy, done, settled, page, query, mature, showAi, sk, home, pins]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const hd = !!filters.hd;
   const shape: Shape = filters.shape ?? 'any';
@@ -286,11 +380,11 @@ export function Feed({ q }: { q?: string }) {
   }, []);
   // one visual-duplicate registry per feed (new query = fresh registry)
   const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, sk]);
-  const end = done || page >= MAX_PAGES;
+  const end = done || page >= maxPages;
   /** old tiles standing in while the new query loads */
   const dim = stale && pins.length > 0;
   // the page has a title row (a search): the filters button sits there; otherwise at the end of the topics
-  const titled = !!similar || (!!q && !TOPICS.includes(q));
+  const titled = !!similar || !!match || (!!q && !TOPICS.includes(q));
   const filtersToggle = (
     <button
       className={`chip filters-toggle${filtersOpen ? ' on' : ''}`}
@@ -307,8 +401,11 @@ export function Feed({ q }: { q?: string }) {
     <>
 <div className={`topics-bar${titled ? '' : ' with-toggle'}`}>
               <ScrollRow className={`chips scroll topics${q && !TOPICS.includes(q) ? ' searching' : ''}`} label="Topics">
-          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()} onPointerDown={goTo(HOME_TOPIC)} onClick={leave}>
+          <a className={`chip${!q ? ' on' : ''}`} href={href.feed()} onPointerDown={leave} onClick={leave}>
             For you
+          </a>
+          <a className="chip" href={href.apps()}>
+            Apps
           </a>
           {TOPICS.map((t) => (
             <a key={t} className={`chip${q === t ? ' on' : ''}`} href={href.feed(t)} onPointerDown={goTo(t)} onClick={leave}>
@@ -316,6 +413,12 @@ export function Feed({ q }: { q?: string }) {
             </a>
           ))}
         </ScrollRow>
+        {home && (
+          <button className="chip filters-toggle tune" onClick={() => setTuning(true)} aria-label="Tune what For you shows" title="Tune what For you shows">
+            <Sparkles size={15} />
+            <span className="ft-label">Tune</span>
+          </button>
+        )}
         {!titled && filtersToggle}
       </div>
       <div className={`filters${filtersOpen ? ' open' : ''}`}>
@@ -336,13 +439,35 @@ export function Feed({ q }: { q?: string }) {
             </div>
             <ShareButton />
           </div>
+        ) : match ? (
+          <div className="origin">
+            {matchedFile(q!) && (
+              <span className="origin-pic">
+                <img src={matchedFile(q!)} alt="Your picture" />
+              </span>
+            )}
+            <div className="origin-text">
+              <h1 className="title">Copies of your picture</h1>
+              <span className="origin-sub">Compared by a 64-bit fingerprint made on your device. The picture itself isn’t sent.</span>
+            </div>
+          </div>
         ) : q && !TOPICS.includes(q) ? (
           <h1 className="title">{q}</h1>
         ) : (
           <span />
         )}
         {titled && filtersToggle}
+        {!match && (<>
         <ScrollRow className="filter-row scroll" label="Filters">
+          {!home && !similar && (
+            <div className="seg-mini" role="group" aria-label="Sort">
+              {([undefined, 'new', 'large'] as const).map((o) => (
+                <button key={o ?? 'best'} className={filters.sort === o ? 'on' : ''} aria-pressed={filters.sort === o} data-default={!o || undefined} onClick={() => setFilters({ ...picked, sort: o })} title={o === 'new' ? 'Newest added first' : o === 'large' ? 'Most pixels first' : 'Best match first'}>
+                  {o === 'new' ? 'Newest' : o === 'large' ? 'Largest' : 'Best'}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="seg-mini" role="group" aria-label="Size">
             <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...picked, hd: !hd || undefined })} title="Long edge 1600 px or more">
               HD
@@ -410,9 +535,12 @@ export function Feed({ q }: { q?: string }) {
           )}
         </ScrollRow>
         <p className="filter-hint">
-          In the search: <kbd>-spider</kbd> leaves a word out, <kbd>"art deco"</kbd> keeps a phrase together.
+          In the search: <kbd>-spider</kbd> leaves a word out, <kbd>"art deco"</kbd> keeps a phrase together. Paste or drop a picture anywhere to find its copies.
         </p>
+        </>)}
       </div>
+      {tuning && <Tune interests={lastInterests} onClose={() => setTuning(false)} />}
+      {apps && apps.length > 0 && !fk && <AppStrip apps={apps} q={query} />}
       {related.length > 0 && (
         <ScrollRow className="chips scroll related" label="Related searches">
           {related.map((r) => (
@@ -429,14 +557,14 @@ export function Feed({ q }: { q?: string }) {
           </button>
         </Empty>
       )}
-      {!busy && !error && pins.length === 0 && <Empty title={q ? `Nothing for “${q}” yet. Try fewer words, or a related one.` : 'Nothing found.'} />}
+      {!busy && !error && pins.length === 0 && <Empty title={match ? 'No copy of it among the pictures openchan knows.' : similar ? 'Nothing like it yet.' : q ? `Nothing for “${q}” yet. Try fewer words, or a related one.` : fk ? 'Nothing matches these filters.' : 'Nothing found.'} />}
       {dim && <div className="feed-progress" role="progressbar" aria-label="Loading" />}
       <div className={dim ? 'stale' : undefined}>
       <Masonry
         items={shown}
         aspect={pinAspect}
         keyOf={pinKey}
-        render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={openPin} dedupe={dedupe} onGone={hide} />}
+        render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={openPin} dedupe={match ? undefined : dedupe} onGone={hide} />}
       />
       </div>
       {busy && !dim && <Spinner />}
@@ -458,7 +586,81 @@ export function Feed({ q }: { q?: string }) {
 
 const pinKey = (p: Pin) => p.id;
 
+/** What For you goes by, and the few things there are to change about it. */
+function Tune({ interests, onClose }: { interests: Interest[]; onClose: () => void }) {
+  const t = useStore(tasteStore);
+  const muted = new Set(t.mute ?? []);
+  const shown = interests.filter((i) => !muted.has(i.label));
+  const [sure, setSure] = useState(false);
+  const on = t.on !== false;
+  return (
+    <Modal title="For you" onClose={onClose}>
+      <div className="tune">
+        <div className="seg three" role="radiogroup" aria-label="How far to stray">
+          {(['Familiar', 'Balanced', 'Surprising'] as const).map((l, i) => (
+            <button key={l} role="radio" aria-checked={on && (t.mix ?? 1) === i} disabled={!on} className={on && (t.mix ?? 1) === i ? 'on' : ''} onClick={() => setMix(i as Mix)}>
+              {l}
+            </button>
+          ))}
+        </div>
+        <p className="dim">
+          {!on
+            ? 'A bit of everything, the same for anyone.'
+            : [
+                'Mostly what you like. A fifth is still from elsewhere.',
+                'About half what you like, the rest near it or new to you.',
+                'Mostly things you’ve shown no interest in.',
+              ][t.mix ?? 1]}{' '}
+          {on && 'No single interest fills more than a quarter of the feed.'}
+        </p>
+        {on && (
+          <>
+            <h2 className="h2">Your interests</h2>
+            {shown.length ? (
+              <div className="chips wrap">
+                {shown.map((i) => (
+                  <button key={i.key} className="chip" onClick={() => muteInterest(i)} aria-label={`Remove ${i.label}`} title="Remove">
+                    {i.label} <X size={14} />
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="dim">None yet. Save, open or search for things and they show up here.</p>
+            )}
+            {muted.size > 0 && (
+              <>
+                <h2 className="h2">Removed</h2>
+                <div className="chips wrap">
+                  {[...muted].map((l) => (
+                    <button key={l} className="chip ghost" onClick={() => unmute(l)} aria-label={`Bring back ${l}`}>
+                      <Plus size={14} /> {l}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </>
+        )}
+        <div className="menu-sep" />
+        <button className="menu-item switch-row" onClick={() => setLearning(!on)} role="switch" aria-checked={on}>
+          <span>
+            Learn from what I do
+            <span className="dim small">Kept on this device. Each request uses it once; the server stores nothing.</span>
+          </span>
+          <span className={`switch${on ? ' on' : ''}`} />
+        </button>
+        <button className="menu-item" disabled={!t.ev?.length && !muted.size} onClick={() => (sure ? (startOver(), onClose()) : setSure(true))}>
+          {sure ? 'Tap again to forget everything' : 'Start over'}
+          <RefreshCw size={16} />
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 /* =============================== Boards =============================== */
+
+let boardOrder: 'active' | 'new' | 'replies' | 'files' = 'active';
 
 export function Boards({ board }: { board?: string }) {
   const [list, setList] = useState<Board[]>([]);
@@ -474,6 +676,24 @@ export function Boards({ board }: { board?: string }) {
   }, [board]);
   useEffect(load, [load]);
   const current = list.find((b) => b._id === board);
+  const [order, setOrder] = useState<'active' | 'new' | 'replies' | 'files'>(boardOrder);
+  const [find, setFind] = useState('');
+  const watched = useStore(watchStore);
+  const shown = useMemo(() => {
+    const words = find.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = (threads ?? []).filter((t) => {
+      const text = `${t.subject ?? ''} ${t.nomarkup ?? ''} ${t.name ?? ''} ${t.files.map((f) => f.originalFilename).join(' ')}`.toLowerCase();
+      return words.every((w) => text.includes(w));
+    });
+    const by = {
+      active: (t: ChanPost) => Date.parse(t.bumped ?? t.date),
+      new: (t: ChanPost) => Date.parse(t.date),
+      replies: (t: ChanPost) => t.replyposts ?? 0,
+      files: (t: ChanPost) => t.replyfiles ?? 0,
+    }[order];
+    // on its own board a pinned thread stays on top, whatever the order
+    return hits.sort((a, b) => (board ? Number(b.sticky ?? 0) - Number(a.sticky ?? 0) : 0) || by(b) - by(a));
+  }, [threads, order, find, board]);
 
   return (
     <>
@@ -483,6 +703,9 @@ export function Boards({ board }: { board?: string }) {
         </a>
         <a className="chip" href={href.canvases()}>
           <PenTool size={13} /> Canvases
+        </a>
+        <a className="chip" href={href.pens()}>
+          <CodeXml size={14} /> Pens
         </a>
         {list.map((b) => (
           <a key={b._id} className={`chip${board === b._id ? ' on' : ''}`} href={href.boards(b._id)} title={b.settings.description}>
@@ -504,6 +727,31 @@ export function Boards({ board }: { board?: string }) {
           </button>
         )}
       </div>
+      {!board && watched.length > 0 && (
+        <div className="watched">
+          <h2 className="h2">Watching</h2>
+          <div className="row wrap">
+            {watched.map((w) => (
+              <a key={`${w.board}/${w.id}`} className="chip" href={href.thread(w.board, w.id)}>
+                <span className="dim">/{w.board}/</span> <span className="ellipsis">{w.title}</span>
+                {w.now > w.seen && <span className="unread">{w.now - w.seen}</span>}
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+      {!!threads?.length && (
+        <div className="board-tools">
+          <div className="seg-mini" role="group" aria-label="Order">
+            {([['active', 'Active'], ['new', 'New'], ['replies', 'Replies'], ['files', 'Images']] as const).map(([k, l]) => (
+              <button key={k} className={order === k ? 'on' : ''} aria-pressed={order === k} onClick={() => setOrder((boardOrder = k))}>
+                {l}
+              </button>
+            ))}
+          </div>
+          <input className="field board-find" type="search" placeholder={board ? `Find in /${board}/` : 'Find a thread'} aria-label="Find a thread" value={find} onChange={(e) => setFind(e.target.value)} />
+        </div>
+      )}
       {threads === null && !failed && <Spinner />}
       {failed && (
         <Empty title="The boards are unreachable right now.">
@@ -533,9 +781,10 @@ export function Boards({ board }: { board?: string }) {
           )}
         </Empty>
       )}
-      {threads && threads.length > 0 && (
+      {!!threads?.length && !shown.length && <Empty title={`No thread says “${find.trim()}”.`} />}
+      {shown.length > 0 && (
         <Masonry
-          items={threads}
+          items={shown}
           min={240}
           aspect={(t) => {
             const g = t.files[0]?.geometry;
@@ -572,7 +821,9 @@ export function Boards({ board }: { board?: string }) {
 }
 
 function ThreadCard({ t, showBoard }: { t: ChanPost; showBoard: boolean }) {
-  const f = t.files[0];
+  // a picture or video makes the card; other files are named under the text
+  const f = t.files.find(isViewable);
+  const other = t.files.find((x) => !isViewable(x));
   const title = t.subject || t.nomarkup?.split('\n')[0] || `No. ${t.postId}`;
   const g = f?.geometry;
   return (
@@ -587,6 +838,11 @@ function ThreadCard({ t, showBoard }: { t: ChanPost; showBoard: boolean }) {
       <div className="card-body">
         {f && <p className="card-title">{title}</p>}
         {t.subject && t.nomarkup && <p className="card-snip">{t.nomarkup}</p>}
+        {other && (
+          <p className="card-file">
+            <FileText size={13} /> <span className="ellipsis">{other.originalFilename || other.filename}</span>
+          </p>
+        )}
         <p className="meta">
           {!!t.sticky && <PinIcon size={12} />}
           {!!t.locked && <Lock size={12} />}
@@ -636,6 +892,24 @@ export function Thread({ board, id }: { board: string; id: number }) {
   }, [refresh]);
 
   const posts = useMemo(() => (op ? [op, ...(op.replies ?? [])] : []), [op]);
+  const watched = isWatched(useStore(watchStore), board, id);
+  // replies that came since the last visit get a line above them; it stays put while you read
+  const firstNew = useRef<number | null | undefined>(undefined);
+  if (op && firstNew.current === undefined) {
+    const w = watchStore.get().find((x) => x.board === board && x.id === id);
+    firstNew.current = w && w.seen < (op.replies?.length ?? 0) ? (op.replies?.[w.seen]?.postId ?? null) : null;
+  }
+  useEffect(() => {
+    if (op && document.visibilityState === 'visible') noteThreadSeen(board, id, op.replies?.length ?? 0);
+  }, [op, board, id]);
+  /** which posts answer which: >>123 in one shows as a link back under the other */
+  const answers = useMemo(() => {
+    const m = new Map<number, number[]>();
+    for (const p of posts)
+      for (const q of new Set([...(p.nomarkup ?? '').matchAll(/>>(\d+)/g)].map((x) => Number(x[1])))) if (q !== p.postId) m.set(q, [...(m.get(q) ?? []), p.postId]);
+    return m;
+  }, [posts]);
+  const peek = useQuotePeek(posts);
   const isAdmin = !!useStore(userStore)?.admin;
   const pins = useMemo(() => posts.flatMap(postPins), [posts]);
   const { open, view } = useLightbox(pins);
@@ -665,6 +939,10 @@ export function Thread({ board, id }: { board: string; id: number }) {
             {op.locked ? ' · locked' : ''}
           </p>
         </div>
+        <div className="row">
+        <button className={`btn${watched ? ' on' : ''}`} onClick={() => toggleWatch(op)} aria-pressed={watched} title="Shows new replies under Boards. Kept on this device.">
+          {watched ? <BellRing size={15} /> : <Bell size={15} />} {watched ? 'Watching' : 'Watch'}
+        </button>
         <button
           className="btn"
           onClick={() => void import('./canvasPage').then((m) => m.openThreadCanvas(board, id, pins.filter((p) => !/spoiler/.test(p.thumb)).map(m.pinImage)))}
@@ -672,11 +950,15 @@ export function Thread({ board, id }: { board: string; id: number }) {
         >
           <PenTool size={15} /> Canvas
         </button>
+        </div>
       </div>
       {posts.map((p) => {
         const start = pinIndex;
-        pinIndex += p.files.length;
-        return <Post key={p.postId} p={p} isOp={p === op} onImage={(i) => open(start + i)} admin={isAdmin} onModerated={() => void refresh()} />;
+        pinIndex += p.files.filter(isViewable).length;
+        return <Fragment key={p.postId}>
+          {p.postId === firstNew.current && <p className="new-line"><span>New since you last looked</span></p>}
+          <Post p={p} answers={answers.get(p.postId)} isOp={p === op} onImage={(i) => open(start + i)} admin={isAdmin} onModerated={() => void refresh()} />
+        </Fragment>;
       })}
       {op.locked ? (
         <p className="sub center">
@@ -688,6 +970,8 @@ export function Thread({ board, id }: { board: string; id: number }) {
             board={board}
             thread={id}
             onPosted={async (pid) => {
+              // you're in it now: hear about the answers
+              toggleWatch(op, true);
               for (let i = 0; i < 6; i++) {
                 const t = await refresh();
                 if (t && (t.postId === pid || t.replies?.some((r) => r.postId === pid))) break;
@@ -699,11 +983,64 @@ export function Thread({ board, id }: { board: string; id: number }) {
         </div>
       )}
       {view}
+      {peek}
     </div>
   );
 }
 
-function Post({ p, isOp, onImage, admin, onModerated }: { p: ChanPost; isOp: boolean; onImage: (i: number) => void; admin?: boolean; onModerated?: () => void }) {
+/** Resting on a >>quote shows the post it means, without going there. */
+function useQuotePeek(posts: ChanPost[]): ReactNode {
+  const [at, setAt] = useState<{ p: ChanPost; x: number; y: number; up: boolean } | null>(null);
+  const latest = useRef(posts);
+  latest.current = posts;
+  useEffect(() => {
+    if (!matchMedia('(hover: hover)').matches) return;
+    let t: ReturnType<typeof setTimeout>;
+    const over = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement).closest?.<HTMLAnchorElement>('.thread a.quote, .thread a.answer');
+      clearTimeout(t);
+      if (!a) return setAt(null);
+      const n = Number(a.getAttribute('href')?.match(/#p?(\d+)$/)?.[1] ?? a.dataset.no);
+      const p = latest.current.find((x) => x.postId === n);
+      const r = a.getBoundingClientRect();
+      const up = r.top > innerHeight * 0.55;
+      t = setTimeout(() => setAt(p ? { p, x: Math.min(r.left, innerWidth - 440), y: up ? innerHeight - r.top + 6 : r.bottom + 6, up } : null), 120);
+    };
+    const away = () => (clearTimeout(t), setAt(null));
+    document.addEventListener('mouseover', over);
+    addEventListener('scroll', away, { passive: true });
+    return () => {
+      away();
+      document.removeEventListener('mouseover', over);
+      removeEventListener('scroll', away);
+    };
+  }, []);
+  if (!at) return null;
+  const f = at.p.files.find(isViewable);
+  return (
+    <div className="quote-peek" style={{ left: Math.max(8, at.x), [at.up ? 'bottom' : 'top']: at.y }}>
+      {f && <img src={fileThumb(f)} alt="" />}
+      <div>
+        <span className="dim">No. {at.p.postId}</span>
+        <p>{(at.p.nomarkup ?? '').slice(0, 400) || at.p.subject}</p>
+      </div>
+    </div>
+  );
+}
+
+const jump = (no: number) => {
+  const el = document.getElementById(`p${no}`);
+  el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el?.classList.add('lit');
+  setTimeout(() => el?.classList.remove('lit'), 1400);
+};
+
+const PenEmbed = lazy(() => import('./pens').then((m) => ({ default: m.PenEmbed })));
+
+function Post({ p, isOp, onImage, admin, onModerated, answers }: { p: ChanPost; isOp: boolean; onImage: (i: number) => void; admin?: boolean; onModerated?: () => void; answers?: number[] }) {
+  const seen = p.files.filter(isViewable);
+  const others = p.files.filter((f) => !isViewable(f));
+  const pens = [...new Set([...(p.nomarkup ?? '').matchAll(/#\/pen\/([A-Za-z0-9_-]{10})\b/g)].map((m) => m[1]))].slice(0, 2);
   return (
     <article id={`p${p.postId}`} className={`post${isOp ? ' op' : ''}`}>
       <header className="post-head">
@@ -724,11 +1061,11 @@ function Post({ p, isOp, onImage, admin, onModerated }: { p: ChanPost; isOp: boo
         )}
         {!admin && <PostReportMenu board={p.board} postId={p.postId} />}
       </header>
-      {p.files.length > 0 && (
-        <div className={`files n${Math.min(p.files.length, 4)}`}>
-          {p.files.map((f, i) => {
+      {seen.length > 0 && (
+        <div className={`files n${Math.min(seen.length, 4)}`}>
+          {seen.map((f, i) => {
             // a lone image is shown large: use the original when it's light enough
-            const big = p.files.length === 1 && isImage(f) && !f.spoiler && (f.size ?? Infinity) < 3_000_000;
+            const big = seen.length === 1 && isImage(f) && !f.spoiler && (f.size ?? Infinity) < 3_000_000;
             const g = f.geometry;
             return (
               <button key={f.hash + i} className="file" onClick={() => onImage(i)} aria-label={f.originalFilename || 'image'}>
@@ -745,6 +1082,13 @@ function Post({ p, isOp, onImage, admin, onModerated }: { p: ChanPost; isOp: boo
           })}
         </div>
       )}
+      {others.length > 0 && (
+        <div className="file-cards">
+          {others.map((f) => (
+            <FileCard key={f.hash} f={f} />
+          ))}
+        </div>
+      )}
       {p.message && (
         <div
           className="msg"
@@ -755,10 +1099,24 @@ function Post({ p, isOp, onImage, admin, onModerated }: { p: ChanPost; isOp: boo
             const m = a?.getAttribute('href')?.match(/#(\d+)$/);
             if (a && m && document.getElementById(`p${m[1]}`)) {
               e.preventDefault();
-              document.getElementById(`p${m[1]}`)!.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              jump(Number(m[1]));
             }
           }}
         />
+      )}
+      {pens.map((x) => (
+        <Suspense key={x} fallback={null}>
+          <PenEmbed id={x} />
+        </Suspense>
+      ))}
+      {!!answers?.length && (
+        <p className="answers">
+          {answers.map((n) => (
+            <a key={n} className="answer" data-no={n} href={`#p${n}`} onClick={(e) => (e.preventDefault(), jump(n))}>
+              {'>>'}{n}
+            </a>
+          ))}
+        </p>
       )}
     </article>
   );
@@ -835,7 +1193,11 @@ export function Composer({
   useEffect(() => keepDraft(draftKey, { message, subject, files }), [draftKey, message, subject, files]);
   const [dragging, setDragging] = useState(false);
   const textRef = useRef<HTMLTextAreaElement>(null);
-  const addFiles = (more: File[]) => setFiles((cur) => [...cur, ...more.filter((f) => /^(image|video)\//.test(f.type))].slice(0, 4));
+  const addFiles = (more: File[]) => {
+    const ok = more.map(asUpload).filter((f): f is File => !!f);
+    if (ok.length < more.length) setError({ message: 'Boards take pictures, video, sound, text, code, PDFs, fonts and 3D models (.glb, .stl).' });
+    setFiles((cur) => [...cur, ...ok].slice(0, 4));
+  };
   useEffect(() => {
     if (!thread) return;
     const q = (e: Event) => {
@@ -860,9 +1222,9 @@ export function Composer({
   const sendingRef = useRef(false);
   const [error, setError] = useState<{ message: string; link?: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [previews, setPreviews] = useState<{ url: string; video: boolean }[]>([]);
+  const [previews, setPreviews] = useState<{ url: string; kind: ReturnType<typeof fileKind>; name: string }[]>([]);
   useEffect(() => {
-    const list = files.map((f) => ({ url: URL.createObjectURL(f), video: f.type.startsWith('video/') }));
+    const list = files.map((f) => ({ url: URL.createObjectURL(f), kind: fileKind({ filename: f.name, originalFilename: f.name, mimetype: f.type }), name: f.name }));
     setPreviews(list);
     return () => list.forEach((p) => URL.revokeObjectURL(p.url));
   }, [files]);
@@ -925,7 +1287,7 @@ export function Composer({
       <textarea
         ref={textRef}
         className="field"
-        placeholder={newThread ? 'What is this about? (paste or drop images)' : 'Reply… (paste or drop images)'}
+        placeholder={newThread ? 'What is this about? (paste or drop files, ``` around code)' : 'Reply… (paste or drop files, ``` around code)'}
         value={message}
         onChange={(e) => setMessage(e.target.value)}
         rows={newThread ? 5 : 3}
@@ -935,7 +1297,7 @@ export function Composer({
         <div className="previews">
           {previews.map((p, i) => (
             <div key={p.url} className="preview">
-              {p.video ? <video src={p.url} muted playsInline preload="metadata" /> : <img src={p.url} alt="" />}
+              {p.kind === 'video' ? <video src={p.url} muted playsInline preload="metadata" /> : p.kind === 'image' ? <img src={p.url} alt="" /> : <span className="preview-file"><KindIcon kind={p.kind} /><span>{p.name}</span></span>}
               <button type="button" className="icon" onClick={() => setFiles(files.filter((_, k) => k !== i))} aria-label="Remove">
                 <X size={13} />
               </button>
@@ -953,12 +1315,12 @@ export function Composer({
       )}
       <div className="composer-row">
         <button type="button" className="btn" onClick={() => fileRef.current?.click()}>
-          <ImagePlus size={16} /> Image
+          <ImagePlus size={16} /> File
         </button>
         <input
           ref={fileRef}
           type="file"
-          accept="image/*,video/*"
+          accept={UPLOAD_ACCEPT}
           multiple
           hidden
           onChange={(e) => addFiles(Array.from(e.target.files ?? []))}
@@ -972,7 +1334,7 @@ export function Composer({
   );
 }
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   useScrollLock();
   useBackClose(true, onClose);
   const ref = useRef<HTMLDivElement>(null);
@@ -992,7 +1354,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
   }, []);
   return (
     <div className="modal-bg" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label={title} ref={ref}>
+      <div className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
         <div className="modal-head">
           <strong>{title}</strong>
           <button className="icon" onClick={onClose} aria-label="Close">

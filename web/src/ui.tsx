@@ -1,6 +1,8 @@
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ArrowUpRight, Ban, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
-import { createCollection, downloadPin, toggleInCollection } from './collections';
+import { ArrowUpRight, Ban, Camera, LayoutPanelTop, ThumbsDown, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
+import { createCollection, downloadPin, paletteOf, toggleInCollection } from './collections';
+import { matchFile } from './match';
+import { useUnread } from './watch';
 import { hashWhenIdle, serverHash } from './visualdup';
 import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
@@ -20,6 +22,7 @@ import {
   samePin,
   searchSheetStore,
   showAiStore,
+  signals,
   videoStore,
   tileMenuStore,
   toggleSaved,
@@ -51,7 +54,7 @@ function useMedia(query: string) {
   return m;
 }
 /** like:<id> routes are "More like this", not something the user typed */
-export const visibleQuery = (q?: string) => (q && !q.startsWith('like:') ? q : '');
+export const visibleQuery = (q?: string) => (q && !/^(like|match):/.test(q) ? q : '');
 
 export const useMobile = () => useMedia('(max-width: 760px)');
 
@@ -85,12 +88,15 @@ export function TopBar({ route }: { route: Route }) {
     if (route.name === 'thread') dispatchEvent(new CustomEvent('oc-reply'));
     else openPost({ pins: [], board: inBoard });
   };
+  const unread = useUnread();
+  const on = (name: Route['name']) =>
+    route.name === name || (name === 'boards' && ['thread', 'canvases', 'pens', 'pen'].includes(route.name)) || (name === 'feed' && route.name === 'apps' && !matchMedia('(min-width: 761px)').matches);
   const tab = (name: Route['name'], label: string, to: string) => (
-    <a className={`tab${route.name === name || (name === 'boards' && (route.name === 'thread' || route.name === 'canvases')) ? ' on' : ''}`} href={to}>
+    <a className={`tab${on(name) ? ' on' : ''}`} href={to} aria-current={on(name) ? 'page' : undefined}>
       {label}
+      {name === 'boards' && unread > 0 && <span className="unread" aria-label={`${unread} new replies`}>{unread > 99 ? '99+' : unread}</span>}
     </a>
   );
-  const on = (name: Route['name']) => route.name === name || (name === 'boards' && (route.name === 'thread' || route.name === 'canvases'));
   return (
     <>
       <header className={`bar${hidden ? ' hide' : ''}`}>
@@ -101,6 +107,7 @@ export function TopBar({ route }: { route: Route }) {
         <SearchBox q={q} setQ={setQ} />
         <nav className="tabs">
           {tab('feed', 'Feed', href.feed())}
+          {tab('apps', 'Apps', href.apps())}
           {tab('boards', 'Boards', href.boards())}
           {tab('saved', 'Library', href.saved())}
         </nav>
@@ -116,7 +123,10 @@ export function TopBar({ route }: { route: Route }) {
           <span>Feed</span>
         </a>
         <a className={`dock-item d-boards${on('boards') ? ' on' : ''}`} href={href.boards()}>
-          <LayoutGrid size={21} />
+          <span className="dock-icon">
+            <LayoutGrid size={21} />
+            {unread > 0 && <span className="unread" aria-label={`${unread} new replies`}>{unread > 99 ? '99+' : unread}</span>}
+          </span>
           <span>Boards</span>
         </a>
         <button className={`dock-item d-search${searchOpen ? ' on' : ''}`} onClick={() => flushSync(() => searchSheetStore.set(true))}>
@@ -175,6 +185,38 @@ function Completion({ text, typed }: { text: string; typed: string }) {
     </>
   ) : (
     <>{text}</>
+  );
+}
+
+/** Find where a picture is from: its fingerprint is made here, only that is sent (match.ts). */
+function MatchButton({ onGo }: { onGo?: () => void }) {
+  const pick = useRef<HTMLInputElement>(null);
+  const [bad, setBad] = useState<string | null>(null);
+  return (
+    <>
+      <button type="button" className={`icon ghost cam${bad ? ' bad' : ''}`} onClick={() => pick.current?.click()} aria-label="Search with a picture" title={bad ?? 'Search with a picture: find its copies and where it’s from'}>
+        <Camera size={17} />
+      </button>
+      <input
+        ref={pick}
+        type="file"
+        accept="image/*"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          matchFile(f).then(
+            (q) => {
+              onGo?.();
+              location.href = href.feed(q);
+            },
+            (err: Error) => (setBad(err.message), setTimeout(() => setBad(null), 4000)),
+          );
+        }}
+      />
+      {bad && <span className="cam-bad" role="alert">{bad}</span>}
+    </>
   );
 }
 
@@ -256,6 +298,7 @@ function SearchBox({ q, setQ }: { q: string; setQ: (v: string) => void }) {
           <X size={15} />
         </button>
       )}
+      <MatchButton />
       {open && (
         <ul className="suggest" id="search-suggest" role="listbox">
           {list.map((s, i) => (
@@ -335,6 +378,7 @@ function SearchSheet({ initial }: { initial: string }) {
               <X size={16} />
             </button>
           )}
+          <MatchButton onGo={close} />
         </form>
         {suggestions.length > 0 && (
           <ul className="sheet-suggest" aria-label="Suggestions">
@@ -490,6 +534,9 @@ function AccountMenu() {
           Admin
         </a>
       )}
+      <a className="menu-item" href={href.connect()} onClick={() => setOpen(false)}>
+        Connect an AI assistant
+      </a>
       <a className="menu-item" href={href.log()}>
         Moderation log
       </a>
@@ -900,8 +947,14 @@ function TileMenu({ pin, hide, onClose }: { pin: Pin; hide?: () => void; onClose
             <FolderPlus size={18} />
           </button>
         )}
-        {!pin.thread && (
-          <a className="menu-item" href={like} onClick={onClose}>
+        {pin.app && (
+          <a className="menu-item" href={href.app(pin.app)} onClick={onClose}>
+            All its screens
+            <LayoutPanelTop size={18} />
+          </a>
+        )}
+        {!pin.thread && !pin.app && (
+          <a className="menu-item" href={like} onClick={() => (signals.note(pin, 'similar'), onClose())}>
             More like this
             <Sparkles size={18} />
           </a>
@@ -912,7 +965,7 @@ function TileMenu({ pin, hide, onClose }: { pin: Pin; hide?: () => void; onClose
             <ArrowUpRight size={18} />
           </a>
         )}
-        {!pin.thread && (
+        {!pin.thread && !pin.app && (
           <button className="menu-item" onClick={share}>
             {copied ? 'Link copied' : 'Share'}
             {copied ? <Check size={18} /> : <Send size={18} />}
@@ -922,12 +975,13 @@ function TileMenu({ pin, hide, onClose }: { pin: Pin; hide?: () => void; onClose
           <button
             className="menu-item"
             onClick={() => {
+              signals.note(pin, 'less');
               hide();
               onClose();
             }}
           >
-            Hide from this feed
-            <EyeOff size={18} />
+            {pin.thread ? 'Hide from this feed' : 'Less like this'}
+            {pin.thread ? <EyeOff size={18} /> : <ThumbsDown size={18} />}
           </button>
         )}
       </div>
@@ -1169,6 +1223,15 @@ function Lightbox({
     // warm the neighbours (two ahead: swiping forward is the common case)
     [pins[index + 1], pins[index + 2], pins[index - 1]].forEach((p) => p && warmFull(p));
   }, [index, pins]);
+  // time spent with a picture is the quietest sign of liking it (kept on this device: taste.ts)
+  useEffect(() => {
+    if (!pin) return;
+    const t0 = performance.now();
+    return () => {
+      const s = (performance.now() - t0) / 1000;
+      if (document.visibilityState === 'visible' && s > 2.5 && s < 600) signals.note(pin, s > 9 ? 'study' : 'look');
+    };
+  }, [pin?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const touch = useRef<{ x: number; y: number } | null>(null);
   const lastTap = useRef(0);
   const [burst, setBurst] = useState(false);
@@ -1275,9 +1338,26 @@ function Lightbox({
                 </Fragment>
               ))}
           </span>
-          {pin.tags && (
+          {pin.why && (
+            <span className="lb-why">
+              {pin.why.k === 'taste' ? <>Because you like <bdi>{pin.why.l}</bdi></> : pin.why.k === 'near' ? <>Not far from <bdi>{pin.why.l}</bdi></> : 'Something different'}
+              <button
+                className="linkish"
+                onClick={() => {
+                  signals.note(pin, 'less');
+                  dispatchEvent(new CustomEvent('oc-removed', { detail: pin.id }));
+                  if (index < pins.length - 1) onIndex(index + 1);
+                  else onClose();
+                }}
+              >
+                Less like this
+              </button>
+            </span>
+          )}
+          {(
             <div className="lb-tags">
-              {pin.tags.map((t) => (
+              <Swatches key={pin.id} pin={pin} />
+              {pin.tags?.map((t) => (
                 <a key={t} href={href.feed(t)} onClick={onClose}>
                   {t}
                 </a>
@@ -1292,13 +1372,18 @@ function Lightbox({
           <CollectMenu pin={pin} />
           <DownloadButton key={pin.id} pin={pin} />
           {isAdmin && !pin.thread && <TakedownButton pin={pin} onDone={onClose} />}
-          {!pin.thread && (
-            <a className="btn" href={href.feed(`like:${pin.id}`)} onClick={onClose} title="More like this">
+          {pin.app && (
+            <a className="btn" href={href.app(pin.app)} onClick={onClose} title="All its screens">
+              <LayoutPanelTop size={15} /> App
+            </a>
+          )}
+          {!pin.thread && !pin.app && (
+            <a className="btn" href={href.feed(`like:${pin.id}`)} onClick={() => (signals.note(pin, 'similar'), onClose())} title="More like this">
               <Sparkles size={15} /> Similar
             </a>
           )}
           {!pin.thread && (
-            <button className="btn" onClick={() => (onClose(), openPost({ pins: [pin], subject: pin.title.slice(0, 100), message: pin.href ? `Source: ${pin.href}` : undefined }))}>
+            <button className="btn" onClick={() => (signals.note(pin, 'post'), onClose(), openPost({ pins: [pin], subject: pin.title.slice(0, 100), message: pin.href ? `Source: ${pin.href}` : undefined }))}>
               <Send size={15} /> Post
             </button>
           )}
@@ -1329,6 +1414,42 @@ function Lightbox({
         </button>
       )}
     </div>
+  );
+}
+
+/** The picture's own colours: tap one to copy it. */
+function Swatches({ pin }: { pin: Pin }) {
+  const [cols, setCols] = useState<string[]>([]);
+  const [copied, setCopied] = useState<string | null>(null);
+  useEffect(() => {
+    if (pin.warn) return;
+    let live = true;
+    // after the picture itself: swiping past quickly costs nothing
+    const t = setTimeout(() => void paletteOf([pin], 5).then((c) => live && setCols([...new Set(c)]), () => {}), 350);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [pin]);
+  if (!cols.length) return null;
+  return (
+    <span className="lb-colours" role="group" aria-label="Colours">
+      {cols.map((c) => (
+        <button
+          key={c}
+          style={{ background: c }}
+          title={copied === c ? 'Copied' : `Copy ${c.toUpperCase()}`}
+          aria-label={`Copy ${c}`}
+          onClick={() =>
+            void navigator.clipboard?.writeText(c.toUpperCase()).then(() => {
+              setCopied(c);
+              setTimeout(() => setCopied(null), 1100);
+            })
+          }
+        />
+      ))}
+      {copied && <span className="lb-copied" role="status">{copied.toUpperCase()} copied</span>}
+    </span>
   );
 }
 

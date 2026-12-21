@@ -429,6 +429,17 @@ function warmResultImages(results: WebImage[], page?: object) {
 /** An app as the lists show it: its first few screens. */
 const appCard = (a: AppEntry) => ({ id: a.id, platform: a.platform, name: a.name, maker: a.maker, genre: a.genre, icon: a.icon, shots: a.shots.filter((s) => !s.pad).concat(a.shots.filter((s) => s.pad)).slice(0, 5), screens: a.shots.length });
 
+const warmApps = (list: AppEntry[]) =>
+  prefetchImages(list.flatMap((a) => [...appCard(a).shots.slice(0, 3).map((x) => ({ url: x.s, any: false, width: GRID_WIDTH })), ...(a.icon ? [{ url: a.icon, any: false, width: 160 }] : [])]));
+/** The front pages of Apps stay ready, a list every half minute. */
+let warmTurn = 0;
+setInterval(() => {
+  if (!appStore.size || lagP95 > 80) return;
+  const p = [undefined, ...PLATFORMS.map((x) => x.id)];
+  const n = warmTurn++;
+  warmApps(appStore.search({ platform: p[n % p.length], limit: 24, offset: 24 * (Math.floor(n / p.length) % 3) }).apps);
+}, 30_000).unref();
+
 /** Searches about interfaces, or for an app by name, lead with a row of apps. */
 function appsFor(q: string): AppEntry[] {
   if (/^(like|match):/.test(q)) return [];
@@ -727,8 +738,9 @@ async function search(
       : filters.sort === 'large' ? [...safe].sort((a, b) => edge(b) - edge(a))
       : rerank(safe, { query: topic ? '' : words, topic, hostOf: webHost })
     ).slice(0, 240);
-    // the home feed's pool learns about what was just found (after the answer has gone out)
-    if (!filters.sort) setImmediate(() => feedPool(results.slice(0, 120)));
+    // the topics' finds join the home feed's pool (after the answer has gone out). Nobody's own
+    // searches do: they'd show up on other people's home pages
+    if (topic && !filters.sort) setImmediate(() => feedPool(results.slice(0, 120)));
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
     const response: SearchResponse = {
@@ -987,6 +999,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       const app = appStore.get(id);
       if (!app) res.setHeader('Cache-Control', 'no-store');
       const like = app ? appStore.search({ platform: app.platform, genre: app.genre, limit: 13 }).apps.filter((a) => a.id !== app.id).slice(0, 12) : [];
+      if (app) prefetchImages(app.shots.map((x) => ({ url: x.s, any: false, width: GRID_WIDTH })));
       sendJson(res, app ? 200 : 404, app ? { app, like: like.map(appCard) } : { error: 'No such app' });
       return true;
     }
@@ -1005,6 +1018,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       r = appStore.search(o);
     }
     sendJson(res, 200, { apps: r.apps.map(appCard), total: r.total, genres: r.genres, platforms: PLATFORMS });
+    // these screens, and the next page's: Apple's image server takes a second or two the first time
+    warmApps([...r.apps, ...appStore.search({ ...o, offset: o.offset + o.limit }).apps]);
     return true;
   }
 
@@ -1019,6 +1034,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       publicBoards: publicStore.listBoards().length,
       loopLagMs: lagP95,
       homePool: homePool.size + adultPool.size,
+      homeReady: homePool.readyCount,
       apps: appStore.size,
     });
     return true;
@@ -1056,6 +1072,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       // (an empty page may be a source hiccup, so that one is asked again)
       if (results.length) res.setHeader('Cache-Control', 'public, max-age=30');
       const apps = page === 1 ? appsFor(q) : [];
+      if (apps.length) warmApps(apps);
       sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult), apps: apps.length ? apps.map(appCard) : undefined });
       warmResultImages(results, found);
       // the quick half went out: the full page starts now, so the app's follow-up request

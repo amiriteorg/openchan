@@ -245,7 +245,8 @@ export class AppStore {
   named(q: string): AppEntry | undefined {
     const phrase = words(q).join(' ');
     if (phrase.length < 3) return undefined;
-    const { apps } = this.search({ q, limit: 3 });
+    // the phone app is the one people mean when there are several
+    const apps = this.search({ q, limit: 12 }).apps.sort((a, b) => Number(b.platform === 'ios') - Number(a.platform === 'ios'));
     return apps.find((a) => {
       const name = this.hay.get(a.id)!.name;
       // "spotify" for "Spotify: Music and Podcasts", never "music" for some app called Music

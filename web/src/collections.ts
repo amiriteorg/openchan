@@ -1,5 +1,5 @@
 import type { Collection, Pin } from './api';
-import { collectionsStore, samePin } from './state';
+import { collectionsStore, samePin, signals } from './state';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
@@ -15,6 +15,7 @@ export function updateCollection(id: string, fn: (c: Collection) => Collection) 
 }
 
 export function toggleInCollection(id: string, pin: Pin) {
+  if (!collectionsStore.get().find((c) => c.id === id)?.pins.some((p) => samePin(p, pin))) signals.note(pin, 'collect');
   updateCollection(id, (c) => ({
     ...c,
     pins: c.pins.some((p) => samePin(p, pin)) ? c.pins.filter((p) => !samePin(p, pin)) : [pin, ...c.pins].slice(0, 500),
@@ -153,6 +154,7 @@ export function originalUrl(p: Pin): string {
 /** Save the original image to the device. */
 /** Fetch the original. With `asFile` the caller gets a File (to share) and nothing is downloaded. */
 export async function downloadPin(p: Pin, asFile = false): Promise<File | void> {
+  signals.note(p, 'download');
   const res = await fetch(originalUrl(p));
   if (!res.ok) throw new Error(`Download failed (${res.status})`);
   const blob = await res.blob();

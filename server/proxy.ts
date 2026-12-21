@@ -859,6 +859,13 @@ function pumpWarm() {
  * fetches every indexed picture once), under the exact key /api/img will look
  * up for `url`. Skips when that variant is already cached.
  */
+/** Fetch and keep one grid tile; false when its source has nothing to show for it. */
+export async function readyTile(url: string, any: boolean): Promise<boolean> {
+  const t = gridTransform(720);
+  const r = await (any ? fetchAnyImage(url, undefined, t) : fetchProxiedImage(url, t)).catch(() => null);
+  return !!r?.ok;
+}
+
 export async function seedVariant(url: string, any: boolean, buf: Buffer, type: string, width: number): Promise<boolean> {
   const raw = stripTracking(url);
   if (any ? !isAnyImageUrl(raw) : !isAllowedImageUrl(raw)) return false;

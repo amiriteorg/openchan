@@ -16,6 +16,12 @@ import { merge3 } from './merge';
 
 /* ---------- routing (hash, so it never collides with jschan paths) ---------- */
 
+/** What someone does with pictures, told to the taste store (taste.ts plugs itself in). */
+export const signals: { note: (pin: Pin, s: 'save' | 'unsave' | 'collect' | 'download' | 'post' | 'similar' | 'look' | 'study' | 'less') => void; search: (q: string) => void } = {
+  note: () => {},
+  search: () => {},
+};
+
 export type Route =
   | { name: 'feed'; q?: string }
   | { name: 'boards'; board?: string }
@@ -25,6 +31,10 @@ export type Route =
   | { name: 'log' }
   | { name: 'canvas'; id: string; key?: string }
   | { name: 'canvases' }
+  | { name: 'apps'; id?: string; q?: string; platform?: string; genre?: string }
+  | { name: 'pens' }
+  | { name: 'pen'; id: string; key?: string }
+  | { name: 'connect' }
   | { name: 'account' };
 
 export function parseRoute(hash = location.hash): Route {
@@ -44,6 +54,13 @@ export function parseRoute(hash = location.hash): Route {
   if (seg[0] === 'log') return { name: 'log' };
   if (seg[0] === 'canvases') return { name: 'canvases' };
   if (seg[0] === 'canvas' && seg[1]) return { name: 'canvas', id: seg[1], key: new URLSearchParams(qs || '').get('key') || canvasKeyFor(seg[1]) };
+  if (seg[0] === 'apps') {
+    const sp = new URLSearchParams(qs || '');
+    return { name: 'apps', id: seg[1], q: sp.get('q') || undefined, platform: sp.get('platform') || undefined, genre: sp.get('genre') || undefined };
+  }
+  if (seg[0] === 'pens') return { name: 'pens' };
+  if (seg[0] === 'pen') return { name: 'pen', id: seg[1] || 'new', key: new URLSearchParams(qs || '').get('key') || undefined };
+  if (seg[0] === 'connect') return { name: 'connect' };
   if (seg[0] === 'boards') return { name: 'boards', board: seg[1] };
   if (seg[0] === 't' && seg[1] && seg[2]) return { name: 'thread', board: seg[1], id: Number(seg[2]) };
   const q = new URLSearchParams(qs || '').get('q') || undefined;
@@ -72,6 +89,14 @@ export const href = {
   admin: (tab?: AdminTab) => (tab && tab !== 'overview' ? `/#/admin/${tab}` : '/#/admin'),
   log: () => '/#/log',
   canvases: () => '/#/canvases',
+  apps: (o: { q?: string; platform?: string; genre?: string } = {}) => {
+    const p = new URLSearchParams(Object.entries(o).filter((e): e is [string, string] => !!e[1]));
+    return `/#/apps${p.size ? `?${p}` : ''}`;
+  },
+  app: (id: string) => `/#/apps/${encodeURIComponent(id)}`,
+  pens: () => '/#/pens',
+  pen: (id: string) => `/#/pen/${id}`,
+  connect: () => '/#/connect',
 };
 
 export function useRoute(): Route {
@@ -169,7 +194,7 @@ try {
 /** Set while applying a change made in another tab (so it isn't pushed to the server twice). */
 export let fromOtherTab = false;
 
-function persisted<T>(key: string, initial: T) {
+export function persisted<T>(key: string, initial: T) {
   const read = (raw: string | null): T => {
     try {
       const parsed = raw ? (JSON.parse(raw) as unknown) : null;
@@ -274,6 +299,7 @@ export function samePin(a: Pin, b: Pin): boolean {
 
 export function toggleSaved(pin: Pin) {
   const list = savedStore.get();
+  signals.note(pin, list.some((p) => samePin(p, pin)) ? 'unsave' : 'save');
   savedStore.set(list.some((p) => samePin(p, pin)) ? list.filter((p) => !samePin(p, pin)) : [pin, ...list]);
 }
 
@@ -416,5 +442,6 @@ export const recentStore = persisted<string[]>('oc.recent', []);
 export function rememberSearch(q: string) {
   const s = q.trim();
   if (!s) return;
+  signals.search(s);
   recentStore.set([s, ...recentStore.get().filter((x) => x.toLowerCase() !== s.toLowerCase())].slice(0, 8));
 }

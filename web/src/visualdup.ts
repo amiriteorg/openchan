@@ -25,7 +25,7 @@ export function hamming(a: bigint, b: bigint): number {
 }
 
 let canvas: HTMLCanvasElement | null = null;
-export function hashImage(img: HTMLImageElement): bigint | null {
+export function hashImage(img: HTMLImageElement | HTMLCanvasElement): bigint | null {
   try {
     canvas ??= document.createElement('canvas');
     canvas.width = 9;
