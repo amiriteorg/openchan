@@ -701,13 +701,13 @@ export class IndexStore {
    * is disk work: on the writer thread when there is one, a batch at a time between
    * its other jobs, so the API's thread never waits on it.
    */
-  async sweep(opts: { unmark?: boolean; onProgress?: (s: SweepState) => void } = {}): Promise<SweepState> {
+  async sweep(opts: { unmark?: boolean; resume?: boolean; onProgress?: (s: SweepState) => void } = {}): Promise<SweepState> {
     this.ensureLoaded();
     if (this.writer) {
       const st0: SweepState = { running: true, startedAt: Date.now(), checked: 0, total: this.size, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
       this.sweepState = st0;
       try {
-        const st = await this.writer.run<SweepState>('sweep', { unmark: opts.unmark }, (p) => {
+        const st = await this.writer.run<SweepState>('sweep', { unmark: opts.unmark, resume: opts.resume }, (p) => {
           this.sweepState = p as SweepState;
           opts.onProgress?.(p as SweepState);
         });

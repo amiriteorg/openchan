@@ -125,12 +125,18 @@ export function adultWalks(): Walk[] {
     danbooruWalk('q'),
     e621Walk('e'),
     e621Walk('q'),
-    moebooruWalk('yandere', 'yande.re', 'yande.re', 'e'),
-    moebooruWalk('yandere', 'yande.re', 'yande.re', 'q'),
+    // yande.re turned busy at a request every 2.5 s per walk: half that
+    moebooruWalk('yandere', 'yande.re', 'yande.re', 'e', 5000),
+    moebooruWalk('yandere', 'yande.re', 'yande.re', 'q', 5000),
     moebooruWalk('konachan', 'Konachan', 'konachan.com', 'e'),
     moebooruWalk('konachan', 'Konachan', 'konachan.com', 'q'),
     xbooruWalk(),
-    philomenaWalk(DERPI),
-    philomenaWalk(FURBOORU),
+    // (not Derpibooru and Furbooru: one operator, and it shut our address out within
+    // minutes of two walks and two keyword lanes; their keyword lanes are slowed instead)
   ];
+}
+
+/** Kept for a slower day: Philomena walks (see adultWalks). */
+export function philomenaWalks(): Walk[] {
+  return [philomenaWalk(DERPI, 15_000), philomenaWalk(FURBOORU, 15_000)];
 }

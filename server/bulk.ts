@@ -71,8 +71,9 @@ const LANES: LaneDef[] = [
   { id: 'wikiart', gap: 4000, pages: 4, perPage: 0 },
   { id: 'sketchfab', gap: 2000, pages: 8, perPage: 24 },
   { id: 'artstation', gap: 3000, pages: 5, perPage: 50 },
-  { id: 'derpibooru', gap: 2500, pages: 6, perPage: 50 },
-  { id: 'furbooru', gap: 2500, pages: 6, perPage: 50 },
+  // one operator for both, and it blocks an address that asks often: a request every 15 s each
+  { id: 'derpibooru', gap: 15_000, pages: 3, perPage: 50 },
+  { id: 'furbooru', gap: 15_000, pages: 3, perPage: 50 },
   { id: 'desuarchive', gap: 8000, pages: 10, perPage: 0 },
   // keyed: a lane only runs once the key is set in Admin → Sources
   { id: 'digitalnz', gap: 1500, pages: 10, perPage: 100 },
@@ -681,8 +682,8 @@ export const bulkCrawler = new BulkCrawler({
 const ADULT_LANES: LaneDef[] = [
   { id: 'danbooru', gap: 2500, pages: 5, perPage: 200 },
   { id: 'e621', gap: 3000, pages: 5, perPage: 75 },
-  { id: 'yandere', gap: 3000, pages: 5, perPage: 100 },
-  { id: 'redgifs', gap: 3000, pages: 10, perPage: 80 },
+  { id: 'yandere', gap: 6000, pages: 5, perPage: 100 },
+  { id: 'redgifs', gap: 8000, pages: 10, perPage: 80 },
   { id: 'xbooru', gap: 3000, pages: 5, perPage: 100 },
   { id: 'gelbooru', gap: 2000, pages: 10, perPage: 100 },
   { id: 'rule34', gap: 2000, pages: 10, perPage: 100 },

@@ -11,18 +11,23 @@ import { CONTENT_RULES, onRuleChange } from './rules';
 let running: Promise<void> | null = null;
 let again = '';
 
-export function startSweep(reason: string): boolean {
+export function startSweep(reason: string, opts: { resume?: boolean } = {}): boolean {
   if (running) {
     again = reason;
     return false;
   }
   running = (async () => {
     let why = reason;
+    let resume = !!opts.resume;
     for (;;) {
       const t0 = Date.now();
       // the 18+ index first: it's where a new minors word matters, and it's the smaller one
-      const adult = await adultIndex.sweep({ unmark: false });
-      const main = await indexStore.sweep();
+      // (an index already done for this rules version is skipped when resuming after a restart)
+      const done = (v?: { version?: number }) => resume && v?.version === CONTENT_RULES_VERSION;
+      const skip = { checked: 0, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
+      const adult = done(adultIndex.lastSweep()) ? skip : await adultIndex.sweep({ unmark: false, resume });
+      const main = done(indexStore.lastSweep()) ? skip : await indexStore.sweep({ resume });
+      resume = false;
       console.log(
         `[content] re-checked ${main.checked + adult.checked} pictures (${why}) in ${Math.round((Date.now() - t0) / 1000)}s: ` +
           `${main.removed + adult.removed} removed, ${main.mature + adult.mature} newly 18+, ${main.unmarked} 18+ taken back, ${main.warned + adult.warned} warned, ${main.unwarned + adult.unwarned} warnings taken back`,
@@ -51,7 +56,7 @@ export function sweepStatus() {
 /** At boot: once per rules version. */
 export function sweepIfRulesChanged() {
   const done = (v?: { version?: number }) => v?.version === CONTENT_RULES_VERSION;
-  if (!done(indexStore.lastSweep()) || !done(adultIndex.lastSweep())) startSweep(`rules version ${CONTENT_RULES_VERSION}`);
+  if (!done(indexStore.lastSweep()) || !done(adultIndex.lastSweep())) startSweep(`rules version ${CONTENT_RULES_VERSION}`, { resume: true });
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined;

@@ -22,6 +22,7 @@ registerHooks({
 const { IndexStore } = await import('./indexStore');
 const { reloadSettingsIfChanged } = await import('./adminSettings');
 const { refreshRules, drainHits } = await import('./rules');
+const { CONTENT_RULES_VERSION } = await import('../src/lib/contentTags');
 type Quality = Parameters<InstanceType<typeof IndexStore>['applyQuality']>[1];
 type Item = Parameters<InstanceType<typeof IndexStore>['add']>[0];
 
@@ -79,11 +80,19 @@ let chain: Promise<unknown> = Promise.resolve();
  * waiting, so crawl results and quality checks keep flowing while millions of rows
  * are read. Progress goes back to the API process now and then.
  */
-async function sweep(id: number, opts: { unmark?: boolean }) {
+async function sweep(id: number, opts: { unmark?: boolean; resume?: boolean }) {
   type St = Parameters<InstanceType<typeof IndexStore>['sweepBatch']>[1];
   const st: St = { running: true, startedAt: Date.now(), checked: 0, total: store.size, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
   let after = 0;
   let told = 0;
+  // a sweep for a new rules version picks up where a restart interrupted it (an hour's reading)
+  type Resume = { version: number; after: number; st: St };
+  const version = CONTENT_RULES_VERSION;
+  const saved = opts.resume ? store.getMeta<Resume>('contentSweep:resume') : undefined;
+  if (saved?.version === version && saved.after > 0) {
+    after = saved.after;
+    Object.assign(st, saved.st, { running: true, total: store.size });
+  }
   try {
     for (;;) {
       // a turn of up to ~400 ms, then the crawl results queued meanwhile get theirs
@@ -107,9 +116,11 @@ async function sweep(id: number, opts: { unmark?: boolean }) {
       if (Date.now() - told > 2000) {
         told = Date.now();
         parentPort!.postMessage({ id, ok: true, progress: { ...st } });
+        store.setMeta('contentSweep:resume', { version, after, st } satisfies Resume);
       }
       await new Promise((r) => setTimeout(r, 5));
     }
+    store.setMeta('contentSweep:resume', null);
   } finally {
     store.finishSweep(st);
   }
@@ -118,7 +129,7 @@ async function sweep(id: number, opts: { unmark?: boolean }) {
 
 parentPort!.on('message', (m: { id: number; op: 'add' | 'quality' | 'sweep'; payload: unknown }) => {
   if (m.op === 'sweep') {
-    sweep(m.id, (m.payload ?? {}) as { unmark?: boolean }).catch((err) =>
+    sweep(m.id, (m.payload ?? {}) as { unmark?: boolean; resume?: boolean }).catch((err) =>
       parentPort!.postMessage({ id: m.id, ok: false, error: err instanceof Error ? err.message : String(err), hits: drainHits() }),
     );
     return;
