@@ -33,7 +33,7 @@ import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
 import { parseQuery, rerank } from './rerank';
 import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
-import { likeInPool } from './foryou';
+import { featuresOf, likeInPool } from './foryou';
 import { adultPool, feedPool, handleForYou, homePool, startPool } from './foryouApi';
 import { appStore, lookFor, PLATFORMS, startApps, UI_INTENT, uiWords, type AppEntry } from './apps';
 import { handleMcp } from './mcp';
@@ -401,7 +401,14 @@ export async function indexForQuery(query: string, page: number, mature: boolean
  * fetches those, or ones in the index (see setAnyHostPolicy in proxy.ts).
  */
 const recentImageKeys = new Set<string>();
+/** results handed out lately, whole: live ones aren't in the index yet when someone asks for more like them */
+const recentItems = new Map<string, WebImage>();
 function rememberResultImages(results: WebImage[]) {
+  for (const it of results) {
+    recentItems.delete(it.id);
+    recentItems.set(it.id, it);
+  }
+  while (recentItems.size > 6000) recentItems.delete(recentItems.keys().next().value as string);
   for (const it of results)
     for (const u of [it.thumbUrl, it.fullUrl, it.originalUrl]) {
       const k = imageKey(u);
@@ -534,10 +541,16 @@ async function search(
     if (query.startsWith('like:')) {
       const limit = 60;
       const ids = query.slice(5).split(/\s+/).filter(Boolean).slice(0, 40);
-      const seeds = ids.map((x) => indexStore.get(x) ?? (mature ? adultIndex.get(x) : undefined)).filter((x): x is IndexedImage => !!x);
+      const stored = ids.map((x) => indexStore.get(x)).filter((x): x is IndexedImage => !!x);
+      const seeds: WebImage[] = stored.length ? stored : ids.map((x) => (mature ? adultIndex.get(x) : undefined) ?? recentItems.get(x)).filter((x): x is WebImage => !!x && (mature || !x.mature));
       // the index's answer can take many seconds from a cold disk: it gets four, and the pictures in
       // memory fill in for it. It's kept when it does come, so asking again has the whole page
-      const work = indexStore.similarAsync(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
+      const opts = { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit };
+      // not in the index (yet): its own most telling words are searched instead
+      const telling = stored.length ? '' : [...homePool.vector(new Map(seeds.flatMap((x) => [...featuresOf(x)])))].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => k).join(' ');
+      const work: ReturnType<typeof indexStore.similarAsync> = telling
+        ? indexStore.searchAsync({ ...opts, q: telling, any: true }).then((x) => ({ ...x, items: x.items.filter((i) => !ids.includes(i.id)), terms: telling.split(' ') }))
+        : indexStore.similarAsync(query.slice(5), opts);
       const late = likeLate.get(key);
       if (late) likeLate.delete(key);
       const found = late ?? (await withDeadline(work, 4000, 'similar').catch(() => null));
@@ -551,7 +564,7 @@ async function search(
       // the same serving rules as every other page (blur warnings, 18+, the minors check)
       const kept = motion(serveFilter(gate(r.items, { query: '', hideAi, keepOrder: true }).kept, mature)).map((i) => ({ ...i, indexed: true }));
       // the picture itself heads its page: like:<id> doubles as the picture's own address
-      const self = page === 1 ? indexStore.get(query.slice(5)) : undefined;
+      const self = page === 1 && ids.length === 1 ? (seeds[0] as IndexedImage | undefined) : undefined;
       const origin = self ? serveFilter([self], mature)[0] : undefined;
       const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms, origin, partial: !found || undefined };
       putSearch(key, response, found ? undefined : 3000);
