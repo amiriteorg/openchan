@@ -533,6 +533,63 @@ async function search(
     // colour and photo/graphic come from our own quality check: live pictures can't pass those
     // filters, so waiting for them would only delay the page
     const liveCanPass = !filters.color && !filters.kind;
+    // the index's half starts now, alongside the live sources; the quick half and the full page
+    // ask the same of it, so it's worked out once (and remembered for a minute)
+    const t0 = Date.now();
+    const rawKey = keyFor(page, false);
+    const memo = indexHalfCache.get(rawKey);
+    const indexHalf: Promise<IndexedImage[]> = (() => {
+      if (memo && Date.now() - memo.at < 60_000) return Promise.resolve(memo.rows);
+      const remember = (rows: IndexedImage[]) => {
+        indexHalfCache.set(rawKey, { at: Date.now(), rows });
+        while (indexHalfCache.size > 60) indexHalfCache.delete(indexHalfCache.keys().next().value as string);
+      };
+      // the quick half and the full page asking at once share one computation
+      let work = indexHalfInflight.get(rawKey);
+      if (!work) {
+        work = (async () => {
+          let raw: IndexedImage[];
+          raw = topic
+            ? (await indexStore.searchAsync({
+                tag: topic.id,
+                mature,
+                hideAi,
+                ...indexFilters(filters),
+                minQuality: 55,
+                sort: 'quality',
+                limit: PAGE_FROM_INDEX,
+                offset: (page - 1) * PAGE_FROM_INDEX,
+              })).items
+            : await indexForQuery(words, page, mature, hideAi, filters);
+          // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
+          // their own index words always get half their page that way; others only when tags run short
+          if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
+          if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
+            // a few distinctive words, not every term: an OR over very common words would scan half the index
+            const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
+            const more = (await indexStore.searchAsync({
+              q: words,
+              any: true,
+              mature,
+              hideAi,
+              ...indexFilters(filters),
+              // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
+              sort: 'quality',
+              limit: PAGE_FROM_INDEX - raw.length,
+              offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
+            })).items;
+            const ids = new Set(raw.map((i) => i.id));
+            raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
+          }
+          return raw;
+        })();
+        indexHalfInflight.set(rawKey, work);
+        void work.then(remember, () => {}).finally(() => indexHalfInflight.delete(rawKey));
+      }
+      return work;
+    })();
+    indexHalf.catch(() => {});
+
     const outcomes = fast || !liveCanPass ? [] : await runSources(words, page, {
       mature,
       topic,
@@ -576,65 +633,12 @@ async function search(
     // the local index (a million crawled pictures, probed for quality) is searched alongside
     let local: WebImage[] = [];
     try {
-      // the quick half and the full page ask the same of the index: work it out once
-      const rawKey = keyFor(page, false);
-      const memo = indexHalfCache.get(rawKey);
-      let raw: IndexedImage[];
-      if (memo && Date.now() - memo.at < 60_000) raw = memo.rows;
-      else {
-        const remember = (rows: IndexedImage[]) => {
-          indexHalfCache.set(rawKey, { at: Date.now(), rows });
-          while (indexHalfCache.size > 60) indexHalfCache.delete(indexHalfCache.keys().next().value as string);
-        };
-        // the quick half and the full page asking at once share one computation
-        let work = indexHalfInflight.get(rawKey);
-        if (!work) {
-          work = (async () => {
-            let raw: IndexedImage[];
-          raw = topic
-            ? (await indexStore.searchAsync({
-                tag: topic.id,
-                mature,
-                hideAi,
-                ...indexFilters(filters),
-                minQuality: 55,
-                sort: 'quality',
-                limit: PAGE_FROM_INDEX,
-                offset: (page - 1) * PAGE_FROM_INDEX,
-              })).items
-            : await indexForQuery(words, page, mature, hideAi, filters);
-          // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
-          // their own index words always get half their page that way; others only when tags run short
-          if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
-          if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
-            // a few distinctive words, not every term: an OR over very common words would scan half the index
-            const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
-            const more = (await indexStore.searchAsync({
-              q: words,
-              any: true,
-              mature,
-              hideAi,
-              ...indexFilters(filters),
-              // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
-              sort: 'quality',
-              limit: PAGE_FROM_INDEX - raw.length,
-              offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
-            })).items;
-            const ids = new Set(raw.map((i) => i.id));
-            raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
-          }
-            return raw;
-          })();
-          indexHalfInflight.set(rawKey, work);
-          void work.then(remember, () => {}).finally(() => indexHalfInflight.delete(rawKey));
-        }
-        // a cold index (its pages not in memory yet) can take seconds: the page goes out with the
-        // live half rather than wait, and the index half is ready for the next ask
-        raw = await withDeadline(work, INDEX_DEADLINE_MS, 'index').catch(() => {
-          partial = true;
-          return [] as IndexedImage[];
-        });
-      }
+      // a cold index (its pages not in memory yet) can take seconds: the page goes out with the
+      // live half rather than wait, and the index half is ready for the next ask
+      const raw = await withDeadline(indexHalf, Math.max(300, t0 + INDEX_DEADLINE_MS + (fast ? 0 : 500) - Date.now()), 'index').catch(() => {
+        partial = true;
+        return [] as IndexedImage[];
+      });
       const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
       local = gate(
         raw.filter((i) => unseen(i) && !identityKeys(i).some((k) => liveKeys.has(k)) && (identityKeys(i).forEach((k) => liveKeys.add(k)), true)),
