@@ -26,6 +26,7 @@ const idle = (cb: () => void) => (typeof requestIdleCallback === 'function' ? re
 addEventListener('load', () => setTimeout(() => idle(() => Object.values(pages).forEach((load) => void load().catch(() => {}))), 2500), { once: true });
 import { installViewportVars } from './viewport';
 import { installHistory } from './history';
+import { installPinchGuard } from './peek';
 
 function App() {
   const route = useRoute();
@@ -67,6 +68,7 @@ installViewportVars();
 }
 
 installHistory();
+installPinchGuard();
 
 createRoot(document.getElementById('app')!).render(
   <StrictMode>

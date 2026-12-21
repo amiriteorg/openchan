@@ -246,6 +246,8 @@ export const savedStore = persisted<Pin[]>('oc.saved', []);
 export const matureStore = persisted<boolean>('oc.18', false);
 /** show images with evidence of AI generation (hidden by default) */
 export const showAiStore = persisted<boolean>('oc.ai', false);
+/** Videos: clips stream from their source through openchan (never stored); off until asked for */
+export const videoStore = persisted<boolean>('oc.video', false);
 export const collectionsStore = persisted<Collection[]>('oc.collections', []);
 /** show warned (graphic, CW) pictures without the blur */
 export const unblurStore = persisted<boolean>('oc.unblur', false);

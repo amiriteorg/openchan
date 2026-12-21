@@ -6,6 +6,8 @@ import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
 import { coarsePointer, useDarkChrome, useScrollLock } from './viewport';
 import { isZoomed, usePinchZoom } from './zoom';
+import { fmtDur, LbMedia, MediaBadge, TileMotion } from './media';
+import { peekEndedAt } from './peek';
 import { overlayOpen, useBackClose } from './history';
 import {
   collectionsStore,
@@ -18,6 +20,7 @@ import {
   samePin,
   searchSheetStore,
   showAiStore,
+  videoStore,
   tileMenuStore,
   toggleSaved,
   reveal,
@@ -386,6 +389,7 @@ function AccountMenu() {
   const mature = useStore(matureStore);
   const hand = useStore(handStore);
   const showAi = useStore(showAiStore);
+  const video = useStore(videoStore);
   const unblur = useStore(unblurStore);
   const mobile = useMobile();
   const [open, setOpen] = useState(false);
@@ -472,6 +476,13 @@ function AccountMenu() {
           <span className="dim small">{showAi ? 'Shown, marked' : 'Hidden'}</span>
         </span>
         <span className={`switch${showAi ? ' on' : ''}`} />
+      </button>
+      <button className="menu-item switch-row" onClick={() => videoStore.set(!video)} role="switch" aria-checked={video}>
+        <span>
+          Videos
+          <span className="dim small">{video ? 'Streamed from the source, never stored' : 'Off. GIFs still play'}</span>
+        </span>
+        <span className={`switch${video ? ' on' : ''}`} />
       </button>
       <div className="menu-sep" />
       {user?.admin && (
@@ -693,6 +704,7 @@ function TileView({
       ref={figRef}
       className="tile"
       data-pin={pin.id}
+      data-full={pin.full}
       style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
     >
       <button
@@ -702,6 +714,8 @@ function TileView({
             held.current = false;
             return e.preventDefault();
           }
+          // the lifted fingers of a pinch-to-peek aren't a tap
+          if (performance.now() - peekEndedAt() < 400) return e.preventDefault();
           onOpen(pin);
         }}
         onContextMenu={(e) => coarsePointer() && e.preventDefault()}
@@ -721,6 +735,8 @@ function TileView({
           const x0 = e.clientX;
           const y0 = e.clientY;
           const lp = setTimeout(() => {
+            // two fingers came down: that's a pinch to peek, not a hold
+            if (performance.now() - peekEndedAt() < 600 || document.querySelector('.peek')) return;
             held.current = true;
             tileMenuStore.set({ pin, hide: onGone ? gone : undefined });
           }, 480);
@@ -778,6 +794,8 @@ function TileView({
           <span className="veil-tap">Tap to view</span>
         </button>
       )}
+      {!veiled && <TileMotion pin={pin} tile={figRef} />}
+      <MediaBadge pin={pin} />
       {pin.ai === 'ai' || pin.ai === 'likely' ? (
         <span className="ai-badge" title={pin.ai === 'ai' ? 'Evidence of AI generation' : 'Sized like an AI generator output'}>
           {pin.ai === 'ai' ? 'AI' : 'AI?'}
@@ -938,14 +956,24 @@ const GRID_SIZES = '(max-width: 640px) 50vw, 300px';
  * The viewer shows the grid tile at once (the browser already has it, same
  * srcset and sizes), then fades the full-size image in over it.
  */
-function LbImage({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; onClick: () => void }) {
+function LbImage({ pin, style, zoomed, scale = 1, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; scale?: number; onClick: () => void }) {
   const [ready, setReady] = useState(false);
   const veiled = useVeiled(pin);
+  // zoomed in past the viewer's copy: the original takes over once it's in, for the detail
+  const [sharp, setSharp] = useState<string | null>(null);
+  const wantSharp = scale > 1.4 && !!pin.orig && pin.orig !== pin.full && (!pin.w || pin.w > 1700);
+  useEffect(() => {
+    if (!wantSharp || sharp) return;
+    const hi = new Image();
+    hi.decoding = 'async';
+    hi.onload = () => setSharp(pin.orig!);
+    hi.src = pin.orig!;
+  }, [wantSharp]); // eslint-disable-line react-hooks/exhaustive-deps
   const a = Math.min(4, Math.max(0.25, pinAspect(pin)));
   return (
     <div className={`lb-frame${zoomed ? ' zoomed' : ''}${veiled ? ' veiled' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
       {!ready && pin.srcset && <img className="lb-ph" src={pin.thumb} srcSet={pin.srcset} sizes={GRID_SIZES} alt="" decoding="async" />}
-      <img className={`lb-img${ready ? ' in' : ''}`} src={pin.full} alt={pin.title} decoding="async" onLoad={() => setReady(true)} />
+      <img className={`lb-img${ready ? ' in' : ''}`} src={sharp ?? pin.full} alt={pin.title} decoding="async" onLoad={() => setReady(true)} />
       {veiled && (
         <button
           className="veil"
@@ -1145,7 +1173,10 @@ function Lightbox({
   const lastTap = useRef(0);
   const [burst, setBurst] = useState(false);
   const [drag, setDrag] = useState(0);
+  const veiledNow = useVeiled(pin);
   if (!pin) return null;
+  // a GIF or clip plays (once any warning is lifted); a still is a picture
+  const Frame = pin.media && pin.stream && !veiledNow ? LbMedia : LbImage;
   return (
     <div
       ref={lbRef}
@@ -1156,8 +1187,11 @@ function Lightbox({
       tabIndex={-1}
       onClick={(e) => e.target === e.currentTarget && onClose()}
       onTouchStart={(e) => {
-        // two fingers or a zoomed picture: that's pinch / pan, not a swipe
-        if (e.touches.length > 1 || isZoomed(zoomRef.current)) {
+        // two fingers or a zoomed picture: that's pinch / pan, not a swipe;
+        // nor is a finger on a video's controls (scrubbing along the bottom)
+        const v = (e.target as HTMLElement).closest?.('video');
+        const onControls = !!v && e.touches[0].clientY > v.getBoundingClientRect().bottom - 72;
+        if (e.touches.length > 1 || isZoomed(zoomRef.current) || onControls) {
           touch.current = null;
           setDrag(0);
           return;
@@ -1188,10 +1222,11 @@ function Lightbox({
       }}
       style={drag ? { background: `rgba(0,0,0,${Math.max(0.3, 0.94 - drag / 500)})` } : undefined}
     >
-      <LbImage
+      <Frame
         key={pin.id}
         pin={pin}
         zoomed={zoomed}
+        scale={zoom.s}
         style={
           zoomed
             ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }
@@ -1232,7 +1267,7 @@ function Lightbox({
           </strong>
           {/* each part isolated: a right-to-left name mustn't reorder "1280 × 1707" */}
           <span>
-            {[pin.source, pin.creator && pin.creator !== pin.source ? pin.creator : '', pin.w && pin.h ? `${pin.w} × ${pin.h}` : '']
+            {[pin.source, pin.creator && pin.creator !== pin.source ? pin.creator : '', pin.w && pin.h ? `${pin.w} × ${pin.h}` : '', pin.dur ? fmtDur(pin.dur) : '']
               .filter(Boolean)
               .map((part, i) => (
                 <Fragment key={i}>

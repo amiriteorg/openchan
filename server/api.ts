@@ -27,6 +27,7 @@ import { handleAdminApi, noteSourceOutcomes } from './admin';
 import { handleCanvasApi } from './canvasApi';
 import { itemBlocked, urlBlocked } from './adminSettings';
 import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
+import { handleStream, signStream, streamState } from './stream';
 import { analyze as analyzeQuality } from './quality';
 import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
@@ -293,6 +294,8 @@ export interface Filters {
   shape?: 'portrait' | 'landscape' | 'square';
   hd?: boolean;
   kind?: 'photo' | 'graphic';
+  /** the viewer turned Videos on (GIFs always come) */
+  video?: boolean;
 }
 
 export const FILTER_COLOURS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'monochrome'];
@@ -306,6 +309,7 @@ export function parseFilters(sp: URLSearchParams): Filters {
   if (sp.get('hd') === '1') f.hd = true;
   const kind = sp.get('kind');
   if (kind === 'photo' || kind === 'graphic') f.kind = kind;
+  if (sp.get('video') === '1') f.video = true;
   return f;
 }
 
@@ -421,13 +425,21 @@ function slimResult(it: WebImage) {
     mature: it.mature || undefined,
     warning: it.warning || undefined,
     ai: it.ai,
+    media: it.media,
+    // the stream relay plays only what openchan handed out: the signature proves it
+    streamUrl: it.streamUrl,
+    streamSig: it.streamUrl ? signStream(it.streamUrl) : undefined,
+    streamType: it.streamType,
+    duration: it.duration,
     quality: q ? { score: q.score, tier: q.tier, dominant: q.dominant, width: q.width, height: q.height, dhash: q.dhash } : undefined,
   };
 }
 
 /** Into the index on its writer thread (a page at once on this thread held requests ~0.2 s). */
 function addInSlices(items: WebImage[], query: string, page: number) {
-  return indexStore.addMany(items, query, page).catch(() => 0);
+  // 4chan's files vanish with their thread (days): they'd fill the index with dead links
+  const keep = items.filter((i) => i.source !== 'fourchan');
+  return keep.length ? indexStore.addMany(keep, query, page).catch(() => 0) : Promise.resolve(0);
 }
 
 async function search(
@@ -442,7 +454,10 @@ async function search(
   fast = false,
 ): Promise<SearchResponse> {
   const norm = query.toLowerCase().replace(/\s+/g, ' ');
-  const keyFor = (p: number, idx = indexOnly) => `${norm}::${p}::${mature ? 1 : 0}::${idx ? 1 : 0}${hideAi ? '::noai' : ''}${filterKey(filters)}`;
+  const keyFor = (p: number, idx = indexOnly) =>
+    `${norm}::${p}::${mature ? 1 : 0}::${idx ? 1 : 0}${hideAi ? '::noai' : ''}${filterKey(filters)}${filters.video ? '::video' : ''}`;
+  // clips only for those who turned Videos on; GIFs for everyone
+  const motion = <T extends WebImage>(items: T[]) => (filters.video ? items : items.filter((i) => i.media !== 'video'));
   const key = keyFor(page) + (fast ? '::fast' : '');
   // a finished full page is better than the fast half
   if (fast) {
@@ -460,7 +475,7 @@ async function search(
       const limit = 60;
       const r = await indexStore.similarAsync(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
       // the same serving rules as every other page (blur warnings, 18+, the minors check)
-      const kept = serveFilter(gate(r.items, { query: '', hideAi, keepOrder: true }).kept, mature).map((i) => ({ ...i, indexed: true }));
+      const kept = motion(serveFilter(gate(r.items, { query: '', hideAi, keepOrder: true }).kept, mature)).map((i) => ({ ...i, indexed: true }));
       // the picture itself heads its page: like:<id> doubles as the picture's own address
       const self = page === 1 ? indexStore.get(query.slice(5)) : undefined;
       const origin = self ? serveFilter([self], mature)[0] : undefined;
@@ -482,7 +497,7 @@ async function search(
       const response: SearchResponse = {
         query,
         page,
-        results: local.items,
+        results: motion(local.items),
         sources: [],
         indexedCount: local.items.length,
         mature,
@@ -499,6 +514,7 @@ async function search(
     const outcomes = fast || !liveCanPass ? [] : await runSources(query, page, {
       mature,
       topic,
+      video: !!filters.video,
       // keep search snappy: answer with what arrived; stragglers feed the index
       deadline: deadlineMs,
       onLate: (late) => void addInSlices(late.items, query, page),
@@ -604,7 +620,7 @@ async function search(
     // keep first paint light: a page is at most 240 images
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
     // a last check at serving time: the classifier improves, and older index rows keep their old verdict
-    const safe = serveFilter([...fresh, ...local], mature);
+    const safe = motion(serveFilter([...fresh, ...local], mature));
     const results: WebImage[] = rerank(safe, { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
@@ -903,7 +919,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
   }
 
   if (path === '/api/index/quality') {
-    sendJson(res, 200, { ...indexStore.qualityStats(), dedupe: indexStore.dedupeStats(), worker: qualityState, proxy: getProxyCacheStats() });
+    sendJson(res, 200, { ...indexStore.qualityStats(), dedupe: indexStore.dedupeStats(), worker: qualityState, proxy: getProxyCacheStats(), stream: streamState() });
     return true;
   }
 
@@ -1106,6 +1122,19 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
 
   if (path === '/api/cache/stats') {
     sendJson(res, 200, getProxyCacheStats());
+    return true;
+  }
+
+  if (path === '/api/stream') {
+    const target = url.searchParams.get('url') || '';
+    corsHeaders(res);
+    if (urlBlocked(target)) {
+      res.statusCode = 410;
+      res.setHeader('Cache-Control', 'no-store');
+      res.end('Removed');
+      return true;
+    }
+    await handleStream(req, res, url.searchParams, clientCell(req));
     return true;
   }
 

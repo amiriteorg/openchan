@@ -19,6 +19,7 @@ import {
   uniq,
 } from './util';
 import { ARENA_API, arenaHeaders, arenaImage, type V3Block, type V3Page } from './arena';
+import { coub, e621, fourchan, inaturalist, konachan, mimeOf, peertube, safebooru, yandere } from './moreSources';
 
 export interface RunOpts {
   mature: boolean;
@@ -26,6 +27,8 @@ export interface RunOpts {
   topic?: Topic;
   /** bulk crawls ask for bigger pages; adapters clamp to what the API allows */
   perPage?: number;
+  /** the viewer turned Videos on: video-only sources run and adapters may ask for clips (GIFs come regardless) */
+  video?: boolean;
 }
 
 const per = (opts: RunOpts | undefined, normal: number, max: number) => (opts?.perPage ? Math.min(opts.perPage, max) : normal);
@@ -51,6 +54,8 @@ interface SourceDef {
   matureCapable?: boolean;
   /** too slow for a live search (seconds per request): only the crawler asks it, by name */
   crawlOnly?: boolean;
+  /** returns only clips: asked only when Videos is on (opts.video) */
+  videoOnly?: boolean;
   adapter: Adapter;
 }
 
@@ -127,13 +132,57 @@ const openchanBoards: Adapter = async (query, page) => {
 
 
 interface BskyImage { thumb?: string; fullsize?: string; alt?: string; aspectRatio?: { width?: number; height?: number } }
-interface BskyPost {
+/** an image set, a video (HLS playlist + poster), or a link card (GIF services post .gif links) */
+interface BskyEmbed {
+  $type?: string;
+  images?: BskyImage[];
+  playlist?: string;
+  thumbnail?: string;
+  alt?: string;
+  presentation?: string;
+  aspectRatio?: { width?: number; height?: number };
+  external?: { uri?: string; title?: string; description?: string; thumb?: string };
+}
+export interface BskyPost {
   uri: string;
   author?: { handle?: string; displayName?: string; labels?: { val: string }[] };
   record?: { text?: string; createdAt?: string };
-  embed?: { $type?: string; images?: BskyImage[]; media?: { images?: BskyImage[] } };
+  embed?: BskyEmbed & { media?: BskyEmbed };
   labels?: { val: string }[];
   likeCount?: number;
+}
+
+/** A post's clip (video embed, also inside a quote) or GIF link card, with its still poster. */
+export function bskyMoving(post: BskyPost): { media: 'gif' | 'video'; url: string; type: string; poster: string; alt: string; width?: number; height?: number } | null {
+  const e = post.embed;
+  const video = e?.playlist ? e : e?.media?.playlist ? e.media : undefined;
+  if (video?.playlist && video.thumbnail)
+    return {
+      // Bluesky's own GIF uploads are silent loops posted as video with presentation 'gif'
+      media: video.presentation === 'gif' ? 'gif' : 'video',
+      url: video.playlist,
+      type: 'application/vnd.apple.mpegurl',
+      poster: video.thumbnail,
+      alt: video.alt ?? '',
+      width: video.aspectRatio?.width,
+      height: video.aspectRatio?.height,
+    };
+  const ext = e?.external ?? e?.media?.external;
+  if (ext?.uri && ext.thumb) {
+    let u: URL;
+    try {
+      u = new URL(ext.uri);
+    } catch {
+      return null;
+    }
+    if (!/\.gif$/i.test(u.pathname)) return null;
+    // GIF services put the size in the link (Tenor, Klipy: ?hh=…&ww=…)
+    const ww = parseInt(u.searchParams.get('ww') ?? '', 10) || undefined;
+    const hh = parseInt(u.searchParams.get('hh') ?? '', 10) || undefined;
+    const alt = (ext.description ?? '').replace(/^Alt:\s*/i, '') || ext.title || '';
+    return { media: 'gif', url: ext.uri, type: 'image/gif', poster: ext.thumb, alt, width: ww, height: hh };
+  }
+  return null;
 }
 
 const bluesky: Adapter = async (query, page, opts) => {
@@ -154,7 +203,8 @@ const bluesky: Adapter = async (query, page, opts) => {
   const items: WebImage[] = [];
   for (const post of data.posts ?? []) {
     const images = post.embed?.images ?? post.embed?.media?.images ?? [];
-    if (!images.length) continue;
+    const moving = images.length ? null : bskyMoving(post);
+    if (!images.length && !moving) continue;
     const labels = [...(post.labels ?? []), ...(post.author?.labels ?? [])].map((l) => l.val);
     const warn = fromLabels(labels);
     const adult = !!warn.mature;
@@ -162,6 +212,33 @@ const bluesky: Adapter = async (query, page, opts) => {
     const rkey = post.uri.split('/').pop() ?? '';
     const handle = post.author?.handle ?? 'unknown';
     const text = (post.record?.text ?? '').replace(/\s+/g, ' ').trim();
+    if (moving) {
+      items.push({
+        id: `bluesky:${rkey}:0`,
+        source: 'bluesky',
+        sourceName: 'Bluesky',
+        via: `@${handle}`,
+        nativeId: `${rkey}:0`,
+        title: truncate(moving.alt || text || `Post by @${handle}`, 90),
+        creator: post.author?.displayName || `@${handle}`,
+        date: post.record?.createdAt,
+        license: 'Shared on Bluesky — credit the poster',
+        pageUrl: `https://bsky.app/profile/${handle}/post/${rkey}`,
+        thumbUrl: moving.poster,
+        fullUrl: moving.poster,
+        width: moving.width,
+        height: moving.height,
+        description: truncate(text, 240) || undefined,
+        tags: cleanTags([...keywordsOf(`${moving.alt} ${text}`, 6), 'social'], 8),
+        mature: adult || undefined,
+        warning: warn.warning,
+        media: moving.media,
+        streamUrl: moving.url,
+        streamType: moving.type,
+        sourceQuery: query,
+      });
+      continue;
+    }
     images.slice(0, 4).forEach((img, i) => {
       if (!img.fullsize && !img.thumb) return;
       items.push({
@@ -361,8 +438,8 @@ function hashtagOf(query: string): string {
   return query.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '').slice(0, 60);
 }
 
-interface MastoMedia { type: string; url?: string; preview_url?: string; remote_url?: string | null; description?: string | null; meta?: { original?: { width?: number; height?: number } } }
-interface MastoStatus {
+interface MastoMedia { type: string; url?: string; preview_url?: string; remote_url?: string | null; description?: string | null; meta?: { original?: { width?: number; height?: number; duration?: number } } }
+export interface MastoStatus {
   id: string;
   url?: string | null;
   uri?: string;
@@ -375,15 +452,20 @@ interface MastoStatus {
   tags?: { name: string }[];
 }
 
-function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: MastoStatus[], query: string, mature: boolean): WebImage[] {
+export function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: MastoStatus[], query: string, mature: boolean): WebImage[] {
   const items: WebImage[] = [];
   for (const s of statuses) {
     const warn = fromContentWarning(!!s.sensitive, s.spoiler_text);
     if (warn.mature && !mature) continue;
     const text = stripHtml(s.content ?? '');
     (s.media_attachments ?? []).forEach((m, i) => {
-      if (m.type !== 'image' || !(m.url || m.remote_url)) return;
-      const full = m.url || m.remote_url || '';
+      if (!(m.url || m.remote_url)) return;
+      // gifv: a GIF the instance turned into a silent looping mp4; video: a clip. Both need a still poster.
+      const moving = m.type === 'gifv' ? 'gif' : m.type === 'video' ? 'video' : undefined;
+      if (m.type !== 'image' && !(moving && m.preview_url)) return;
+      // the instance's own copy plays more reliably than the remote original
+      const file = m.url || m.remote_url || '';
+      const full = moving ? m.preview_url! : file;
       const acct = s.account?.acct ?? 'unknown';
       items.push({
         id: `${source}:${s.uri || s.id}:${i}`,
@@ -405,6 +487,10 @@ function mastoItems(source: 'mastodon' | 'pixelfed', label: string, statuses: Ma
         tags: cleanTags([...(s.tags ?? []).map((x) => x.name), 'fediverse'], 8),
         mature: warn.mature || undefined,
         warning: warn.warning,
+        media: moving,
+        streamUrl: moving ? file : undefined,
+        streamType: moving ? mimeOf(file) ?? 'video/mp4' : undefined,
+        duration: moving === 'video' ? m.meta?.original?.duration || undefined : undefined,
         sourceQuery: query,
       });
     });
@@ -481,8 +567,13 @@ const lemmy: Adapter = async (query, page, opts) => {
   const items: WebImage[] = [];
   for (const v of data.posts ?? []) {
     const p = v.post;
-    const isImage = (p.url_content_type ?? '').startsWith('image/') || (p.url && IMAGE_URL.test(p.url));
-    if (!p.url || !isImage) continue;
+    const type = (p.url_content_type ?? '').toLowerCase();
+    const isImage = type.startsWith('image/') || (p.url && IMAGE_URL.test(p.url));
+    const fileType = p.url ? (type.startsWith('video/') || type === 'image/gif' ? type : mimeOf(p.url)) : undefined;
+    // a direct clip or GIF needs Lemmy's still thumbnail as its poster
+    // (a GIF without one stays a plain picture, as before)
+    const moving = fileType === 'image/gif' && p.thumbnail_url ? 'gif' : fileType?.startsWith('video/') ? 'video' : undefined;
+    if (!p.url || (!isImage && !moving) || (moving && !p.thumbnail_url)) continue;
     if (p.nsfw && !opts.mature) continue;
     items.push({
       id: `lemmy:${p.ap_id || p.id}`,
@@ -496,10 +587,14 @@ const lemmy: Adapter = async (query, page, opts) => {
       license: 'Posted on Lemmy — credit the poster',
       pageUrl: p.ap_id || `https://lemmy.ml/post/${p.id}`,
       thumbUrl: p.thumbnail_url || p.url,
-      fullUrl: p.url,
+      fullUrl: moving ? p.thumbnail_url! : p.url,
+      originalUrl: moving ? p.url : undefined,
       description: truncate(stripHtml(p.body ?? ''), 240) || undefined,
       tags: cleanTags([v.community?.name ?? '', 'forum', 'fediverse'], 6),
       mature: p.nsfw || undefined,
+      media: moving,
+      streamUrl: moving ? p.url : undefined,
+      streamType: moving ? fileType : undefined,
       sourceQuery: query,
     });
   }
@@ -532,7 +627,11 @@ const misskey: Adapter = async (query, page, opts) => {
   for (const n of notes) {
     const handle = n.user?.username ? `@${n.user.username}${n.user.host ? `@${n.user.host}` : ''}` : '@unknown';
     (n.files ?? []).forEach((f, i) => {
-      if (!f.type.startsWith('image/')) return;
+      const moving = f.type === 'image/gif' ? 'gif' : f.type.startsWith('video/') ? 'video' : undefined;
+      if (!f.type.startsWith('image/') && !moving) return;
+      // clips need the still thumbnail Misskey renders for them
+      if (moving === 'video' && !f.thumbnailUrl) return;
+      const still = moving ? f.thumbnailUrl || f.url : f.url;
       const warn = fromContentWarning(!!f.isSensitive || !!n.cw, n.cw);
       const adult = !!warn.mature;
       if (adult && !opts.mature) return;
@@ -548,13 +647,17 @@ const misskey: Adapter = async (query, page, opts) => {
         license: 'Shared on the fediverse — credit the poster',
         pageUrl: n.uri || `https://misskey.io/notes/${n.id}`,
         thumbUrl: f.thumbnailUrl || f.url,
-        fullUrl: f.url,
+        fullUrl: still,
+        originalUrl: moving ? f.url : undefined,
         width: f.properties?.width,
         height: f.properties?.height,
         description: truncate(n.text ?? '', 240) || undefined,
         tags: cleanTags([tag, 'fediverse'], 6),
         mature: adult || undefined,
         warning: warn.warning,
+        media: moving,
+        streamUrl: moving ? f.url : undefined,
+        streamType: moving ? f.type : undefined,
         sourceQuery: query,
       });
     });
@@ -689,9 +792,35 @@ interface WikiResponse {
           responsiveUrls?: Record<string, string>;
           extmetadata?: Record<string, { value?: string }>;
         }[];
+        /** prop=videoinfo: the same, plus length and the browser-ready transcodes */
+        videoinfo?: {
+          url?: string;
+          thumburl?: string;
+          width?: number;
+          height?: number;
+          mime?: string;
+          duration?: number;
+          extmetadata?: Record<string, { value?: string }>;
+          derivatives?: WikiDerivative[];
+        }[];
       }
     >;
   };
+}
+
+interface WikiDerivative { src?: string; type?: string; width?: number; height?: number; transcodekey?: string }
+
+/**
+ * Commons transcodes every clip: an H.264 one plays everywhere (iPhones included),
+ * VP9 WebM nearly everywhere. Up to 720p; the original file only as a last resort.
+ */
+export function wikiVideoStream(derivatives: WikiDerivative[] | undefined, original: string | undefined, mime: string | undefined): { url: string; type: string } | null {
+  const ok = (derivatives ?? []).filter((d) => d.src && d.type && (d.height ?? 0) <= 720);
+  const best = (re: RegExp) => ok.filter((d) => re.test(d.type!)).sort((a, b) => (b.height ?? 0) - (a.height ?? 0))[0];
+  const d = best(/mp4|quicktime/i) ?? best(/webm/i);
+  if (d?.src) return { url: d.src, type: /quicktime/i.test(d.type!) ? 'video/mp4' : d.type!.split(';')[0].trim() };
+  if (!original) return null;
+  return { url: original, type: mime === 'application/ogg' ? 'video/ogg' : mime || mimeOf(original) || 'video/webm' };
 }
 
 const WIKI_NOISE =
@@ -767,16 +896,32 @@ const wikimedia: Adapter = async (query, page, opts) => {
     origin: '*',
   });
   if (page > 1) params.set('gsroffset', String((page - 1) * limit));
-  const data = await wikimediaRequest(params);
-  const pages = Object.values(data.query?.pages ?? {}).sort(
-    (a, b) => (a.index ?? 0) - (b.index ?? 0),
-  );
+  // Videos on: Commons clips too (webm/ogv, with browser-ready transcodes), in the same call's time
+  const videoParams = new URLSearchParams(params);
+  videoParams.set('gsrsearch', `filetype:video ${query}`);
+  videoParams.set('gsrlimit', String(Math.min(limit, 12)));
+  if (page > 1) videoParams.set('gsroffset', String((page - 1) * Math.min(limit, 12)));
+  videoParams.set('prop', 'videoinfo');
+  videoParams.delete('iiprop');
+  videoParams.delete('iiurlwidth');
+  videoParams.set('viprop', 'url|size|mime|extmetadata|derivatives');
+  videoParams.set('viurlwidth', '640');
+  const [data, vdata] = await Promise.all([
+    wikimediaRequest(params),
+    opts.video ? wikimediaRequest(videoParams).catch(() => ({}) as WikiResponse) : Promise.resolve({} as WikiResponse),
+  ]);
+  const byIndex = (a: { index?: number }, b: { index?: number }) => (a.index ?? 0) - (b.index ?? 0);
+  const pages = [...Object.values(data.query?.pages ?? {}).sort(byIndex), ...Object.values(vdata.query?.pages ?? {}).sort(byIndex)];
   const items: WebImage[] = [];
   for (const p of pages) {
-    const ii = p.imageinfo?.[0];
+    const vi = p.videoinfo?.[0];
+    const ii = p.imageinfo?.[0] ?? vi;
     if (!ii || !ii.thumburl) continue;
     const mime = ii.mime ?? '';
-    if (!/^image\/(jpeg|png|webp|gif)$/.test(mime)) continue;
+    const clip = vi ? wikiVideoStream(vi.derivatives, vi.url, vi.mime) : null;
+    if (vi ? !clip : !/^image\/(jpeg|png|webp|gif)$/.test(mime)) continue;
+    // Commons GIFs are nearly all animations: the file plays, the thumbnail is the still
+    const gif = mime === 'image/gif' && !!ii.url;
     const meta = ii.extmetadata ?? {};
     const val = (key: string) => stripHtml(meta[key]?.value ?? '');
     const rawTitle = p.title.replace(/^File:/, '');
@@ -802,7 +947,7 @@ const wikimedia: Adapter = async (query, page, opts) => {
       licenseUrl: meta.LicenseUrl?.value || undefined,
       pageUrl: `https://commons.wikimedia.org/?curid=${p.pageid}`,
       thumbUrl: ii.thumburl,
-      fullUrl: ii.responsiveUrls?.['2'] || ii.thumburl,
+      fullUrl: (!vi && p.imageinfo?.[0]?.responsiveUrls?.['2']) || ii.thumburl,
       originalUrl: ii.url,
       width: ii.width,
       height: ii.height,
@@ -811,6 +956,10 @@ const wikimedia: Adapter = async (query, page, opts) => {
       sourceQuery: query,
       mature: verdict.mature || undefined,
       warning: verdict.warning,
+      media: clip ? 'video' : gif ? 'gif' : undefined,
+      streamUrl: clip ? clip.url : gif ? ii.url : undefined,
+      streamType: clip ? clip.type : gif ? 'image/gif' : undefined,
+      duration: vi?.duration ? Math.round(vi.duration) : undefined,
     });
   }
   return { items };
@@ -1163,7 +1312,58 @@ const openi: Adapter = async (query, page) => {
   return { items };
 };
 
+/** A NASA clip's files are listed in its collection.json: the web-sized mp4 first. */
+export function nasaClip(files: string[]): string | null {
+  const mp4 = files.filter((f) => /\.mp4$/i.test(f));
+  const pick = ['~medium.mp4', '~mobile.mp4', '~small.mp4', '~orig.mp4'].map((s) => mp4.find((f) => f.endsWith(s))).find(Boolean) ?? mp4[0];
+  return pick ? pick.replace(/^http:/, 'https:') : null;
+}
+
+async function nasaVideos(query: string, page: number): Promise<WebImage[]> {
+  const params = new URLSearchParams({ q: query, media_type: 'video', page: String(page), page_size: '8' });
+  const data = await fetchJson<{
+    collection?: { items?: { href?: string; data?: { nasa_id?: string; title?: string; description?: string; keywords?: string[]; center?: string; date_created?: string }[]; links?: NasaLink[] }[] };
+  }>(`https://images-api.nasa.gov/search?${params.toString()}`);
+  const out = await Promise.all(
+    (data.collection?.items ?? []).map(async (it): Promise<WebImage | null> => {
+      const d = it.data?.[0];
+      if (!d?.nasa_id || !it.href) return null;
+      const stills = (it.links ?? []).filter((l) => l.href && l.render === 'image').sort((a, b) => (b.width ?? 0) - (a.width ?? 0));
+      const poster = stills[0];
+      if (!poster?.href) return null;
+      const files = await fetchJson<string[]>(it.href.replace(/^http:/, 'https:').replace(/ /g, '%20'), { timeout: 3500 }).catch(() => [] as string[]);
+      const clip = nasaClip(Array.isArray(files) ? files : []);
+      if (!clip) return null;
+      const description = stripHtml(d.description ?? '');
+      return {
+        id: `nasa:${d.nasa_id}`,
+        source: 'nasa',
+        sourceName: 'NASA',
+        nativeId: d.nasa_id,
+        title: stripHtml(d.title) || 'Untitled',
+        creator: truncate(stripHtml(d.center || 'NASA'), 70) || undefined,
+        date: d.date_created ? d.date_created.slice(0, 10) : undefined,
+        license: 'Public domain (NASA)',
+        licenseUrl: 'https://www.nasa.gov/nasa-brand-center/images-and-media/',
+        pageUrl: `https://images.nasa.gov/details/${encodeURIComponent(d.nasa_id)}`,
+        thumbUrl: poster.href,
+        fullUrl: poster.href,
+        width: poster.width,
+        height: poster.height,
+        description: description ? truncate(description, 280) : undefined,
+        tags: cleanTags([...(d.keywords ?? []), 'space', 'video'], 8),
+        media: 'video',
+        streamUrl: clip,
+        streamType: 'video/mp4',
+        sourceQuery: query,
+      };
+    }),
+  );
+  return out.filter((x): x is WebImage => !!x);
+}
+
 const nasa: Adapter = async (query, page, opts) => {
+  const clips = opts.video ? nasaVideos(query, page).catch(() => [] as WebImage[]) : Promise.resolve([] as WebImage[]);
   const params = new URLSearchParams({
     q: query,
     media_type: 'image',
@@ -1227,7 +1427,7 @@ const nasa: Adapter = async (query, page, opts) => {
       sourceQuery: query,
     });
   }
-  return { items, total: data.collection?.metadata?.total_hits };
+  return { items: [...items, ...(await clips)], total: data.collection?.metadata?.total_hits };
 };
 
 /* ------------------------------------------------------------------ */
@@ -1752,7 +1952,91 @@ interface ArchiveMeta {
     width?: string | number;
     height?: string | number;
     size?: string | number;
+    format?: string;
+    source?: string;
+    length?: string | number;
   }[];
+}
+
+/** "1860.56" or "31:00" or "1:02:03" → seconds */
+function archiveLength(v: string | number | undefined): number | undefined {
+  if (v == null) return undefined;
+  const parts = String(v).split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return undefined;
+  const s = parts.reduce((acc, n) => acc * 60 + n, 0);
+  return s > 0 ? Math.round(s) : undefined;
+}
+
+/** A movie item's browser-ready file: the H.264 derivative, else any mp4, else Ogg / WebM. */
+export function archiveClip(files: ArchiveMeta['files']): { name: string; type: string; seconds?: number; width?: number; height?: number } | null {
+  const list = (files ?? []).filter((f) => !!f.name);
+  const f =
+    list.find((x) => /^h\.264$/i.test(x.format ?? '') && /\.mp4$/i.test(x.name!)) ??
+    list.find((x) => /\.mp4$/i.test(x.name!) && !/\.thumbs\//.test(x.name!)) ??
+    list.find((x) => /\.(ogv|webm)$/i.test(x.name!));
+  if (!f?.name) return null;
+  return {
+    name: f.name,
+    type: mimeOf(f.name) ?? 'video/mp4',
+    seconds: archiveLength(f.length),
+    width: parseInt(String(f.width ?? ''), 10) || undefined,
+    height: parseInt(String(f.height ?? ''), 10) || undefined,
+  };
+}
+
+/** Videos on: films, newsreels and home movies (TV news captures are lending-only, so left out). */
+async function archiveMovies(query: string, page: number): Promise<WebImage[]> {
+  const params = new URLSearchParams({
+    q: `title:(${query}) AND mediatype:movies AND -collection:tvnews AND -collection:tvarchive`,
+    rows: '6',
+    page: String(page),
+    output: 'json',
+  });
+  params.append('sort[]', 'downloads desc');
+  for (const f of ['identifier', 'title', 'creator', 'date', 'description', 'subject']) params.append('fl[]', f);
+  const data = await fetchJson<{ response?: { docs?: ArchiveDoc[] } }>(`https://archive.org/advancedsearch.php?${params.toString()}`);
+  const out = await Promise.all(
+    (data.response?.docs ?? []).map(async (doc): Promise<WebImage | null> => {
+      const id = doc.identifier;
+      if (!id) return null;
+      const meta = await fetchJson<ArchiveMeta>(`https://archive.org/metadata/${encodeURIComponent(id)}`, { timeout: 4500 }).catch(() => null);
+      const clip = archiveClip(meta?.files);
+      if (!clip) return null;
+      const m = meta?.metadata ?? {};
+      const title = stripHtml(firstString(m.title) || doc.title || '') || 'Untitled';
+      const subjectRaw = m.subject ?? doc.subject;
+      const subjects = Array.isArray(subjectRaw) ? subjectRaw : typeof subjectRaw === 'string' ? subjectRaw.split(/[;,]/) : [];
+      const description = truncate(stripHtml(firstString(m.description) || firstString(doc.description)), 220);
+      const verdict = judge({ title, description, tags: subjects });
+      const poster = `https://archive.org/services/img/${encodeURIComponent(id)}`;
+      return {
+        id: `archive:${id}`,
+        source: 'archive',
+        sourceName: 'Internet Archive',
+        nativeId: id,
+        title,
+        creator: truncate(stripHtml(firstString(m.creator) || firstString(doc.creator)), 70) || undefined,
+        date: (m.date || doc.date || '').slice(0, 24) || undefined,
+        license: m.licenseurl ? 'Open licence at source' : 'Internet Archive — check item terms',
+        licenseUrl: m.licenseurl || `https://archive.org/details/${id}`,
+        pageUrl: `https://archive.org/details/${id}`,
+        thumbUrl: poster,
+        fullUrl: poster,
+        width: clip.width ?? 640,
+        height: clip.height ?? 480,
+        description: description || undefined,
+        tags: cleanTags([...subjects.slice(0, 5), ...keywordsOf(title, 3), 'film', 'archive'], 8),
+        mature: verdict.mature || undefined,
+        warning: verdict.warning,
+        media: 'video',
+        streamUrl: `https://archive.org/download/${encodeURIComponent(id)}/${clip.name.split('/').map(encodeURIComponent).join('/')}`,
+        streamType: clip.type,
+        duration: clip.seconds,
+        sourceQuery: query,
+      };
+    }),
+  );
+  return out.filter((x): x is WebImage => !!x);
 }
 
 function firstString(value: string | string[] | undefined): string {
@@ -1761,6 +2045,7 @@ function firstString(value: string | string[] | undefined): string {
 }
 
 const archive: Adapter = async (query, page, opts) => {
+  const clips = opts.video ? archiveMovies(query, page).catch(() => [] as WebImage[]) : Promise.resolve([] as WebImage[]);
   const limit = per(opts, 12, 50);
   const params = new URLSearchParams({
     q: `${query} AND mediatype:image`,
@@ -1851,7 +2136,7 @@ const archive: Adapter = async (query, page, opts) => {
     }),
   );
   return {
-    items: results.filter((x): x is WebImage => !!x),
+    items: [...results.filter((x): x is WebImage => !!x), ...(await clips)],
     total: data.response?.numFound,
   };
 };
@@ -1875,6 +2160,26 @@ interface DanbooruPost {
   tag_string_copyright?: string;
   source?: string;
   created_at?: string;
+  file_ext?: string;
+  media_asset?: { duration?: number | null; variants?: { type?: string; url?: string; width?: number; height?: number; file_ext?: string }[] };
+}
+
+/** A Danbooru post's still poster and, for GIFs, clips and ugoira, the file that moves. */
+export function danbooruMedia(p: DanbooruPost): { still?: string; media?: 'gif' | 'video'; url?: string; type?: string } {
+  const ext = (p.file_ext ?? '').toLowerCase();
+  const variants = p.media_asset?.variants ?? [];
+  const still = (variants.find((v) => v.type === '720x720') ?? variants.find((v) => v.type === '360x360'))?.url ?? p.preview_file_url;
+  if (ext === 'gif' && p.file_url) return { still, media: 'gif', url: p.file_url, type: 'image/gif' };
+  // ugoira (frame zips) come with a webm sample; they are silent
+  if (ext === 'zip') {
+    const webm = variants.find((v) => v.type === 'sample' && v.file_ext === 'webm')?.url;
+    return webm ? { still, media: 'gif', url: webm, type: 'video/webm' } : {};
+  }
+  if ((ext === 'mp4' || ext === 'webm') && p.file_url) {
+    const sound = /(^|\s)(sound|audible_music|voice_acting)(\s|$)/.test(p.tag_string_meta ?? '');
+    return { still, media: sound ? 'video' : 'gif', url: p.file_url, type: ext === 'mp4' ? 'video/mp4' : 'video/webm' };
+  }
+  return {};
 }
 
 const danbooru: Adapter = async (query, page, opts) => {
@@ -1895,9 +2200,12 @@ const danbooru: Adapter = async (query, page, opts) => {
     // every tag, not just the few kept: nothing sexual near minors, ever (src/lib/minors.ts)
     const allTags = [p.tag_string_general, p.tag_string_character, p.tag_string_copyright, p.tag_string_meta].join(' ').replace(/_/g, ' ');
     if (p.rating && p.rating !== 'g' && minorRisk(allTags)) continue;
-    const preview = p.large_file_url || p.file_url || p.preview_file_url;
+    const moving = danbooruMedia(p);
+    // a clip's or GIF's "large file" is the moving file itself: the grid gets the still poster
+    if (['mp4', 'webm', 'zip', 'gif'].includes((p.file_ext ?? '').toLowerCase()) && !(moving.media && moving.still)) continue;
+    const preview = moving.media ? moving.still! : p.large_file_url || p.file_url || p.preview_file_url;
     if (!preview) continue;
-    const full = p.file_url || preview;
+    const full = moving.media ? moving.still! : p.file_url || preview;
     const artist = (p.tag_string_artist ?? '').replace(/_/g, ' ').trim();
     const tags = cleanTags(
       [
@@ -1924,11 +2232,15 @@ const danbooru: Adapter = async (query, page, opts) => {
       pageUrl: `https://danbooru.donmai.us/posts/${p.id}`,
       thumbUrl: preview,
       fullUrl: full,
-      originalUrl: full,
+      originalUrl: moving.url ?? full,
       width: p.image_width,
       height: p.image_height,
       tags,
       mature: isMature ? true : undefined,
+      media: moving.media,
+      streamUrl: moving.url,
+      streamType: moving.type,
+      duration: moving.media && p.media_asset?.duration ? Math.round(p.media_asset.duration * 10) / 10 : undefined,
       sourceQuery: query,
     });
   }
@@ -1986,9 +2298,59 @@ const itunes: Adapter = async (query, page) => {
 /* Optional keyed sources                                              */
 /* ------------------------------------------------------------------ */
 
-const pexels: Adapter = async (query, page) => {
+interface PexelsVideo {
+  id: number;
+  url?: string;
+  image?: string;
+  duration?: number;
+  width?: number;
+  height?: number;
+  user?: { name?: string };
+  video_files?: { link?: string; quality?: string; file_type?: string; width?: number; height?: number }[];
+}
+
+export function pexelsVideoItems(videos: PexelsVideo[], query: string): WebImage[] {
+  const items: WebImage[] = [];
+  for (const v of videos) {
+    const files = (v.video_files ?? []).filter((f) => f.link && f.file_type === 'video/mp4');
+    files.sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
+    const f = files.find((x) => Math.min(x.width ?? 0, x.height ?? 0) <= 720) ?? files[files.length - 1];
+    if (!f?.link || !v.image) continue;
+    items.push({
+      id: `pexels:video:${v.id}`,
+      source: 'pexels',
+      sourceName: 'Pexels',
+      nativeId: `video:${v.id}`,
+      title: `${titleCase(query)} video`,
+      creator: v.user?.name || undefined,
+      license: 'Pexels License',
+      licenseUrl: 'https://www.pexels.com/license/',
+      pageUrl: v.url || `https://www.pexels.com/video/${v.id}/`,
+      thumbUrl: v.image,
+      fullUrl: v.image,
+      width: v.width,
+      height: v.height,
+      tags: cleanTags([...keywordsOf(query, 3), 'stock video'], 6),
+      media: 'video',
+      streamUrl: f.link,
+      streamType: 'video/mp4',
+      duration: v.duration || undefined,
+      sourceQuery: query,
+    });
+  }
+  return items;
+}
+
+const pexels: Adapter = async (query, page, opts) => {
   const key = process.env.PEXELS_API_KEY;
   if (!key) return { items: [] };
+  const clips = opts.video
+    ? fetchJson<{ videos?: PexelsVideo[] }>(`https://api.pexels.com/videos/search?${new URLSearchParams({ query, per_page: '8', page: String(page) })}`, {
+        headers: { Authorization: key },
+      })
+        .then((d) => pexelsVideoItems(d.videos ?? [], query))
+        .catch(() => [] as WebImage[])
+    : Promise.resolve([] as WebImage[]);
   const params = new URLSearchParams({ query, per_page: '20', page: String(page) });
   const data = await fetchJson<{
     total_results?: number;
@@ -2027,7 +2389,7 @@ const pexels: Adapter = async (query, page) => {
       sourceQuery: query,
     });
   }
-  return { items, total: data.total_results };
+  return { items: [...items, ...(await clips)], total: data.total_results };
 };
 
 const unsplash: Adapter = async (query, page) => {
@@ -2080,9 +2442,57 @@ const unsplash: Adapter = async (query, page) => {
   return { items, total: data.total };
 };
 
+interface PixabayVideo {
+  id: number;
+  pageURL?: string;
+  tags?: string;
+  duration?: number;
+  user?: string;
+  videos?: Record<'large' | 'medium' | 'small' | 'tiny', { url?: string; width?: number; height?: number; thumbnail?: string } | undefined>;
+}
+
+export function pixabayVideoItems(hits: PixabayVideo[], query: string): WebImage[] {
+  const items: WebImage[] = [];
+  for (const h of hits) {
+    const v = h.videos;
+    const file = [v?.medium, v?.small, v?.large, v?.tiny].find((x) => x?.url);
+    const poster = v?.medium?.thumbnail || v?.large?.thumbnail || v?.small?.thumbnail;
+    if (!file?.url || !poster) continue;
+    items.push({
+      id: `pixabay:video:${h.id}`,
+      source: 'pixabay',
+      sourceName: 'Pixabay',
+      nativeId: `video:${h.id}`,
+      title: truncate(titleCase((h.tags ?? '').split(',')[0] || query), 60),
+      creator: h.user || undefined,
+      license: 'Pixabay Content License',
+      licenseUrl: 'https://pixabay.com/service/license-summary/',
+      pageUrl: h.pageURL || `https://pixabay.com/videos/id-${h.id}/`,
+      thumbUrl: poster,
+      fullUrl: poster,
+      width: file.width,
+      height: file.height,
+      tags: cleanTags([...(h.tags ?? '').split(','), 'stock video'], 8),
+      media: 'video',
+      streamUrl: file.url,
+      streamType: 'video/mp4',
+      duration: h.duration || undefined,
+      sourceQuery: query,
+    });
+  }
+  return items;
+}
+
 const pixabay: Adapter = async (query, page, opts) => {
   const key = process.env.PIXABAY_API_KEY;
   if (!key) return { items: [] };
+  const clips = opts.video
+    ? fetchJson<{ hits?: PixabayVideo[] }>(
+        `https://pixabay.com/api/videos/?${new URLSearchParams({ key, q: query, per_page: '8', page: String(page), safesearch: String(!opts.mature) })}`,
+      )
+        .then((d) => pixabayVideoItems(d.hits ?? [], query))
+        .catch(() => [] as WebImage[])
+    : Promise.resolve([] as WebImage[]);
   const params = new URLSearchParams({
     key,
     q: query,
@@ -2128,7 +2538,7 @@ const pixabay: Adapter = async (query, page, opts) => {
       sourceQuery: query,
     });
   }
-  return { items, total: data.totalHits };
+  return { items: [...items, ...(await clips)], total: data.totalHits };
 };
 
 const giphy: Adapter = async (query, page, opts) => {
@@ -2150,13 +2560,16 @@ const giphy: Adapter = async (query, page, opts) => {
       url?: string;
       username?: string;
       rating?: string;
-      images?: Record<string, { url?: string; width?: string; height?: string }>;
+      images?: Record<string, { url?: string; width?: string; height?: string; mp4?: string }>;
     }[];
   }>(`https://api.giphy.com/v1/gifs/search?${params.toString()}`);
   const items: WebImage[] = [];
   for (const g of data.data ?? []) {
-    const img = g.images?.fixed_width || g.images?.downsized_medium || g.images?.original;
-    const full = g.images?.downsized_large || g.images?.original || img;
+    // stills for the grid; the mp4 rendition plays (a tenth of the GIF's weight)
+    const still = g.images?.original_still || g.images?.fixed_width_still || g.images?.downsized_still;
+    const loop = g.images?.original?.mp4 || g.images?.fixed_width?.mp4 || g.images?.downsized_small?.mp4;
+    const img = still?.url ? still : g.images?.fixed_width || g.images?.downsized_medium || g.images?.original;
+    const full = still?.url ? still : g.images?.downsized_large || g.images?.original || img;
     if (!img?.url) continue;
     items.push({
       id: `giphy:${g.id}`,
@@ -2175,6 +2588,9 @@ const giphy: Adapter = async (query, page, opts) => {
       height: parseInt(img.height ?? '0', 10) || undefined,
       tags: cleanTags([...keywordsOf(query, 3), 'gif', 'motion'], 6),
       mature: g.rating === 'r' ? true : undefined,
+      media: still?.url ? 'gif' : undefined,
+      streamUrl: still?.url ? loop || g.images?.original?.url : undefined,
+      streamType: still?.url ? (loop ? 'video/mp4' : 'image/gif') : undefined,
       sourceQuery: query,
     });
   }
@@ -2481,6 +2897,69 @@ const SOURCE_DEFS: SourceDef[] = [
     matureCapable: true,
     adapter: tmdb,
   },
+  {
+    id: 'fourchan',
+    label: '4chan',
+    blurb: 'Anonymous imageboard threads: pictures, GIFs and webms, raw. 18+ boards only with 18+ on.',
+    homepage: 'https://www.4chan.org',
+    matureCapable: true,
+    adapter: fourchan,
+  },
+  {
+    id: 'peertube',
+    label: 'PeerTube',
+    blurb: 'Federated, open video from thousands of independent PeerTube instances (via SepiaSearch).',
+    homepage: 'https://sepiasearch.org',
+    matureCapable: true,
+    videoOnly: true,
+    adapter: peertube,
+  },
+  {
+    id: 'inaturalist',
+    label: 'iNaturalist',
+    blurb: 'Research-grade wildlife and plant observations with openly licensed photos.',
+    homepage: 'https://www.inaturalist.org',
+    adapter: inaturalist,
+  },
+  {
+    id: 'yandere',
+    label: 'yande.re',
+    blurb: 'High-resolution illustration and magazine scans. 18+ only (an adult host).',
+    homepage: 'https://yande.re',
+    matureCapable: true,
+    adapter: yandere,
+  },
+  {
+    id: 'konachan',
+    label: 'Konachan',
+    blurb: 'Anime wallpapers and illustration — safe-rated by default, 18+ optional.',
+    homepage: 'https://konachan.net',
+    matureCapable: true,
+    adapter: konachan,
+  },
+  {
+    id: 'safebooru',
+    label: 'Safebooru',
+    blurb: 'A large safe-for-work tagged illustration booru, GIFs included.',
+    homepage: 'https://safebooru.org',
+    adapter: safebooru,
+  },
+  {
+    id: 'e621',
+    label: 'e621',
+    blurb: 'Tagged furry and creature art, GIFs and clips. 18+ only (an adult host).',
+    homepage: 'https://e621.net',
+    matureCapable: true,
+    adapter: e621,
+  },
+  {
+    id: 'coub',
+    label: 'Coub',
+    blurb: 'Short looping clips, played silent like GIFs.',
+    homepage: 'https://coub.com',
+    matureCapable: true,
+    adapter: coub,
+  },
 ];
 
 export function isSourceEnabled(def: SourceDef): boolean {
@@ -2524,12 +3003,14 @@ export async function runSources(
     sourceIds?: WebSourceId[];
     topic?: Topic;
     perPage?: number;
+    /** Videos is on: clips are wanted, and video-only sources run */
+    video?: boolean;
     /** answer after this many ms with whatever arrived; late sources go to onLate */
     deadline?: number;
     onLate?: (outcome: SourceOutcome) => void;
   } = {},
 ): Promise<SourceOutcome[]> {
-  const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic, perPage: opts.perPage };
+  const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic, perPage: opts.perPage, video: !!opts.video };
   const wanted = opts.sourceIds ? new Set(opts.sourceIds) : opts.topic ? new Set(opts.topic.sources) : null;
   const media = hasMediaIntent(query);
   const defs = SOURCE_DEFS.filter(
@@ -2537,6 +3018,7 @@ export async function runSources(
       isSourceEnabled(d) &&
       (!wanted || wanted.has(d.id)) &&
       (!d.crawlOnly || !!opts.sourceIds?.includes(d.id)) &&
+      (!d.videoOnly || !!opts.video) &&
       // music / podcast / TV / book catalogues only answer media questions
       (!MEDIA_SOURCES.has(d.id) || media || (opts.topic?.sources.includes(d.id) ?? false)),
   );

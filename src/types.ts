@@ -30,7 +30,15 @@ export type WebSourceId =
   | 'unsplash'
   | 'pixabay'
   | 'giphy'
-  | 'tmdb';
+  | 'tmdb'
+  | 'fourchan'
+  | 'peertube'
+  | 'inaturalist'
+  | 'yandere'
+  | 'konachan'
+  | 'safebooru'
+  | 'e621'
+  | 'coub';
 
 export type SourceId = WebSourceId | 'upload' | 'web';
 
@@ -71,6 +79,18 @@ export interface WebImage {
   referer?: string;
   /** AI-generation verdict attached at search time ('ai' = strong evidence) */
   ai?: 'ai' | 'likely' | 'camera' | 'unknown';
+  /**
+   * Moving pictures. 'gif' = an animated picture or short silent loop (plays muted, looped,
+   * shown to everyone); 'video' = a clip, shown only when the viewer turned Videos on.
+   * thumbUrl / fullUrl stay a still poster frame for the grid.
+   */
+  media?: 'gif' | 'video';
+  /** the playable file at the source (mp4, webm, ogv, mov, .gif, an HLS .m3u8 playlist…); streamed through /api/stream, never stored */
+  streamUrl?: string;
+  /** its MIME type when known: 'video/mp4', 'video/webm', 'image/gif', 'application/vnd.apple.mpegurl'… */
+  streamType?: string;
+  /** length in seconds, when the source says */
+  duration?: number;
 }
 
 export type ColorFamily =

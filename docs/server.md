@@ -38,6 +38,13 @@ OpenChan is **SFW by default**. The 18+ switch asks the sources that officially 
 
 Everything else (Wikimedia, Europeana, museums, NASA, Open Library, TVMaze, Deezer, Podcasts, Pexels, Unsplash, Pixabay, Flickr feed) stays as the source serves it. The channel crawler never bypasses source filters or licence terms, and the web crawler respects `robots.txt` by default and never logs in or bypasses paywalls. Mature items are flagged and badged; the index never returns mature entries unless 18+ mode is on; turning the switch off restores SFW-only immediately. “Raw” here means straight from the open archive — unshaped by a recommendation feed, always credited and linked — plus whatever you deliberately crawl.
 
+### GIFs and videos — streamed, never stored
+- **GIFs** (animated GIFs and silent loops) show for everyone: a still frame in the grid that starts moving while the tile is on screen (a few at a time; never with Save-Data or reduced motion), and the loop itself in the viewer.
+- **Videos** show only when the viewer turns on *Videos* in the menu (`video=1` on `/api/search`); with it off, video-only sources aren't asked at all.
+- **`/api/stream`** (`server/stream.ts`) relays the source's bytes as they arrive: nothing is written to disk, the edge Worker doesn't cache it, and the source never sees the visitor. Range requests pass through (seeking, partial loads). HLS playlists are rewritten so every variant, segment and key comes through the relay too (Safari plays HLS natively; other browsers load `hls.js` on demand).
+- **Only what openchan found plays:** each stream address in a search result carries an HMAC (`streamSig`, key in `data/stream.key`), so the relay isn't an open proxy.
+- **Formats browsers can't play** (MKV, AVI, FLV, WMV, MPEG…) are converted to fragmented MP4 while they stream (`remux=1`), when ffmpeg is installed (`OPENCHAN_FFMPEG`, `/work/opt/ffmpeg/ffmpeg`, or `ffmpeg` on the path). That costs about a core each; Admin → Rules → *Videos converted at once* caps it (and *Videos playing at once* caps streams, 6 per network).
+
 ### Private by design
 - Remote images are relayed through the same-origin `/api/img` proxy: a host allowlist for normal search sources, and `any=1` + `ref` (Referer) for hosts found by the web crawler, so upstream hosts never see the user’s IP or cookies and the browser can draw them to canvas.
 
@@ -102,6 +109,7 @@ server/
   webCrawler.ts  Site crawler: robots.txt, image/link extraction, adult auto-tagging
   quality.ts     Picture quality checks (size, sharpness, dHash duplicates, dominant colour)
   contentSweep.ts Background re-check of both indexes when content rules change
+  stream.ts      Video/GIF relay: signed addresses, Range pass-through, HLS rewrite, ffmpeg conversion
   proxy.ts       Image relay (allowlist + any-host mode with Referer), memory + disk cache, resizing
   rules.ts / adminSettings.ts / admin.ts  Admin → Rules, settings, takedowns
   canvasApi.ts / canvasStore.ts  Canvases

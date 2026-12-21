@@ -19,7 +19,7 @@ import {
   type ChanPost,
   type Pin,
 } from './api';
-import { feedCache, href, matureStore, showAiStore, timeAgo, userStore, useStore } from './state';
+import { feedCache, href, matureStore, showAiStore, timeAgo, userStore, useStore, videoStore } from './state';
 import { PostModMenu, PostReportMenu } from './moderation';
 import { cameBack, useBackClose } from './history';
 import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, useDialogFocus, useLightbox } from './ui';
@@ -71,12 +71,17 @@ let handover: { pins: Pin[]; at: number } = { pins: [], at: 0 };
 export function Feed({ q }: { q?: string }) {
   const mature = useStore(matureStore);
   const showAi = useStore(showAiStore);
-  const [filters, setFiltersState] = useState<Filters>(lastFilters);
+  const [picked, setFiltersState] = useState<Filters>(lastFilters);
   const setFilters = (f: Filters) => {
     lastFilters = f;
     setFiltersState(f);
   };
-  const fk = filtersKey(filters);
+  const video = useStore(videoStore);
+  /** what the server is asked: the picked filters, plus clips when Videos is on */
+  const filters = useMemo(() => (video ? { ...picked, video: true } : picked), [picked, video]);
+  const fk = filtersKey(picked);
+  /** everything that changes the results */
+  const sk = `${fk}${video ? '|video' : ''}`;
   /** phones: the filter row folds away until asked for (or while a filter is on) */
   const [filtersOpen, setFiltersOpen] = useState(() => !!filtersKey(lastFilters));
   const similar = q?.startsWith('like:');
@@ -96,7 +101,7 @@ export function Feed({ q }: { q?: string }) {
   const query = q || HOME_TOPIC;
   const gen = useRef(0);
   const [retryKey, setRetryKey] = useState(0);
-  const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${fk}`;
+  const cacheKey = `oc.feed:${q ? query.toLowerCase() : 'home'}:${mature ? 1 : 0}:${showAi ? 1 : 0}:${sk}`;
 
   // one tile per picture: thread, id and canonical image keys all count
   const keysFor = (p: Pin) => [p.id, ...(p.thread ? [`t:${p.thread.board}:${p.thread.id}`] : []), ...(p.keys ?? [])];
@@ -133,7 +138,7 @@ export function Feed({ q }: { q?: string }) {
     // back / forward: the feed as you left it, no refetch
     const snap = cameBack() && retryKey === 0 ? snaps.get(cacheKey) : undefined;
     // what the server is asked, minus size and shape (the grid can filter those itself at once)
-    const base = `${query}|${mature}|${showAi}|${filters.color ?? ''}|${filters.kind ?? ''}`;
+    const base = `${query}|${mature}|${showAi}|${video}|${filters.color ?? ''}|${filters.kind ?? ''}`;
     const sameBase = base === prevBase.current;
     prevBase.current = base;
     replaceNext.current = false;
@@ -169,7 +174,7 @@ export function Feed({ q }: { q?: string }) {
     const chanSoon = Promise.race([chan, new Promise<null>((r) => setTimeout(() => r(null), 400))]);
     let chanShown = false;
     const withChan = async (s: Pin[]) => {
-      const c = await chanSoon;
+      const c = (await chanSoon)?.filter((p) => video || p.media !== 'video');
       if (c) chanShown = true;
       return [...(c ?? []), ...s];
     };
@@ -209,7 +214,7 @@ export function Feed({ q }: { q?: string }) {
       // arrived after the first page was painted: append, don't shove the grid down
       setTimeout(() => g === gen.current && !chanShown && c.length && addPins(c), 0);
     });
-  }, [query, q, mature, showAi, fk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [query, q, mature, showAi, sk, retryKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // opening the filters: what's picked is in sight, not scrolled off the end of its row
   useLayoutEffect(() => {
@@ -257,7 +262,7 @@ export function Feed({ q }: { q?: string }) {
       })
       .catch(() => g === gen.current && setMoreFailed(true))
       .finally(() => g === gen.current && setBusy(false));
-  }, [busy, done, settled, page, query, mature, showAi, fk]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [busy, done, settled, page, query, mature, showAi, sk]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const hd = !!filters.hd;
   const shape: Shape = filters.shape ?? 'any';
@@ -279,7 +284,7 @@ export function Feed({ q }: { q?: string }) {
     return () => removeEventListener('oc-removed', on);
   }, []);
   // one visual-duplicate registry per feed (new query = fresh registry)
-  const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, fk]);
+  const dedupe = useMemo(() => makeVisualDedupe(), [query, mature, showAi, sk]);
   const end = done || page >= MAX_PAGES;
   /** old tiles standing in while the new query loads */
   const dim = stale && pins.length > 0;
@@ -338,7 +343,7 @@ export function Feed({ q }: { q?: string }) {
         {titled && filtersToggle}
         <ScrollRow className="filter-row scroll" label="Filters">
           <div className="seg-mini" role="group" aria-label="Size">
-            <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...filters, hd: !hd || undefined })} title="Long edge 1600 px or more">
+            <button className={hd ? 'on' : ''} aria-pressed={hd} onClick={() => setFilters({ ...picked, hd: !hd || undefined })} title="Long edge 1600 px or more">
               HD
             </button>
           </div>
@@ -349,7 +354,7 @@ export function Feed({ q }: { q?: string }) {
                 className={shape === s ? 'on' : ''}
                 aria-pressed={shape === s}
                 data-default={s === 'any' || undefined}
-                onClick={() => setFilters({ ...filters, shape: s === 'any' ? undefined : s })}
+                onClick={() => setFilters({ ...picked, shape: s === 'any' ? undefined : s })}
               >
                 {s === 'any' ? 'All shapes' : s[0].toUpperCase() + s.slice(1)}
               </button>
@@ -361,7 +366,7 @@ export function Feed({ q }: { q?: string }) {
                 key={k}
                 className={filters.kind === k ? 'on' : ''}
                 aria-pressed={filters.kind === k}
-                onClick={() => setFilters({ ...filters, kind: filters.kind === k ? undefined : k })}
+                onClick={() => setFilters({ ...picked, kind: filters.kind === k ? undefined : k })}
               >
                 {k === 'photo' ? 'Photo' : 'Graphic'}
               </button>
@@ -378,7 +383,7 @@ export function Feed({ q }: { q?: string }) {
                 title={c.id}
                 aria-label={c.id}
                 aria-pressed={filters.color === c.id}
-                onClick={() => setFilters({ ...filters, color: filters.color === c.id ? undefined : c.id })}
+                onClick={() => setFilters({ ...picked, color: filters.color === c.id ? undefined : c.id })}
               />
             ))}
           </div>

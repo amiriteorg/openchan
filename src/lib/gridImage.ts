@@ -5,7 +5,11 @@
  */
 
 /** Sources whose images live on arbitrary hosts (fediverse instances, crawled sites). */
-export const ANY_HOST_SOURCES = new Set(['web', 'mastodon', 'pixelfed', 'lemmy', 'misskey']);
+// sources whose pictures come from many hosts (instances) or hosts outside proxy.ts's list
+export const ANY_HOST_SOURCES = new Set([
+  'web', 'mastodon', 'pixelfed', 'lemmy', 'misskey',
+  'fourchan', 'peertube', 'inaturalist', 'yandere', 'konachan', 'safebooru', 'e621', 'coub',
+]);
 
 /** Grid tiles: 360 for 1x screens, 720 for phones and retina screens (most visits). */
 export const GRID_WIDTHS = [360, 720] as const;

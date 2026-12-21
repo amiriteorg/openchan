@@ -33,6 +33,14 @@ export interface Pin {
   creator?: string;
   /** the server's 64-bit difference hash (hex), when the picture was probed */
   dh?: string;
+  /** moving pictures: 'gif' loops silently for everyone, 'video' only shows with Videos on */
+  media?: 'gif' | 'video';
+  /** where it plays from: /api/stream (relayed from the source, never stored) or a board's own file */
+  stream?: string;
+  /** the file's MIME type, when known */
+  streamType?: string;
+  /** seconds */
+  dur?: number;
 }
 
 export interface Collection {
@@ -101,6 +109,11 @@ interface WebImage {
   ai?: 'ai' | 'likely' | 'camera' | 'unknown';
   tags?: string[];
   creator?: string;
+  media?: 'gif' | 'video';
+  streamUrl?: string;
+  streamSig?: string;
+  streamType?: string;
+  duration?: number;
 }
 
 /** Sources whose images live on arbitrary hosts (fediverse instances, crawls). */
@@ -159,6 +172,22 @@ function webPin(it: WebImage): Pin {
     keys: keysOf(it),
     ai: it.ai,
     dh: it.quality?.dhash,
+    ...streamOf(it),
+  };
+}
+
+/** The relay address the server signed for this picture's moving version. */
+function streamOf(it: WebImage): Partial<Pin> {
+  if (!it.media || !it.streamUrl) return {};
+  const local = it.streamUrl.startsWith('/');
+  if (!local && !it.streamSig) return {};
+  const p = new URLSearchParams({ url: it.streamUrl, sig: it.streamSig ?? '' });
+  if (it.pageUrl && /^https?:/.test(it.pageUrl)) p.set('ref', it.pageUrl);
+  return {
+    media: it.media,
+    stream: local ? it.streamUrl : `/api/stream?${p}`,
+    streamType: it.streamType,
+    dur: it.duration || undefined,
   };
 }
 
@@ -166,12 +195,17 @@ export const fileThumb = (f: ChanFile) =>
   f.spoiler ? '/file/spoiler.png' : f.hasThumb && f.thumbextension ? `/file/thumb/${f.hash}${f.thumbextension}` : `/file/${f.filename}`;
 
 export const isImage = (f: ChanFile) => !f.mimetype || f.mimetype.startsWith('image/');
+const isVideo = (f: ChanFile) => !!f.mimetype?.startsWith('video/');
 
 export function postPins(post: ChanPost): Pin[] {
   return post.files.map((f, i) => ({
     id: `${post.board}:${post.postId}:${i}`,
     thumb: fileThumb(f),
-    full: isImage(f) ? `/file/${f.filename}` : fileThumb(f),
+    full: isImage(f) && f.mimetype !== 'image/gif' ? `/file/${f.filename}` : fileThumb(f),
+    // the boards' own uploads: they play from the board, no relay needed
+    ...(isVideo(f) || f.mimetype === 'image/gif'
+      ? { media: isVideo(f) ? ('video' as const) : ('gif' as const), stream: `/file/${f.filename}`, streamType: f.mimetype }
+      : {}),
     w: f.geometry?.width,
     h: f.geometry?.height,
     title: post.subject || post.nomarkup?.split('\n')[0]?.slice(0, 90) || `/${post.board}/ No. ${post.postId}`,
@@ -186,6 +220,8 @@ export interface Filters {
   shape?: 'portrait' | 'landscape' | 'square';
   hd?: boolean;
   kind?: 'photo' | 'graphic';
+  /** Videos is on: clips join the feed (not a filter the row shows; it's a setting) */
+  video?: boolean;
 }
 
 export const COLOURS: { id: string; hex: string }[] = [
@@ -231,6 +267,7 @@ export function searchPage(q: string, page: number, mature: boolean, showAi = fa
   if (f.shape) p.set('shape', f.shape);
   if (f.hd) p.set('hd', '1');
   if (f.kind) p.set('kind', f.kind);
+  if (f.video) p.set('video', '1');
   const url = `/api/search?${p}`;
   const hit = pageCache.get(url);
   if (hit && Date.now() - hit.at < 60_000) return hit.p;

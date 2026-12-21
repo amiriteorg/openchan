@@ -41,6 +41,7 @@ const ALLOWED_HOSTS = new Set([
   'upload.wikimedia.org',
   'openi.nlm.nih.gov',
   'cdn.bsky.app',
+  'video.bsky.app',
   'd2w9rnfcy7mm78.cloudfront.net',
   'images.are.na',
   'iiif.wellcomecollection.org',

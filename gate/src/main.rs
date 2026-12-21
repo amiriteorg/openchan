@@ -434,7 +434,7 @@ fn is_upload(method: &Method, headers: &HeaderMap) -> bool {
 fn public_api_read(path: &str) -> bool {
     matches!(
         path,
-        "/api/search" | "/api/suggest" | "/api/img" | "/api/sources" | "/api/health"
+        "/api/search" | "/api/suggest" | "/api/img" | "/api/stream" | "/api/sources" | "/api/health"
     ) || path.starts_with("/api/public/")
         || path == "/api/canvas"
         || path.starts_with("/api/canvas/")
@@ -1019,6 +1019,7 @@ mod tests {
             "/api/search",
             "/api/suggest",
             "/api/img",
+            "/api/stream",
             "/api/sources",
             "/api/health",
             "/api/public/boards",
