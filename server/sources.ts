@@ -1,4 +1,4 @@
-import type { SourceInfo, WebImage, WebSourceId } from '../src/types';
+import type { SourceInfo, StreamAlt, WebImage, WebSourceId } from '../src/types';
 import { judge, tagContent } from '../src/lib/contentTags';
 import { fromContentWarning, fromLabels } from '../src/lib/warnings';
 import { minorRisk } from '../src/lib/minors';
@@ -811,16 +811,45 @@ interface WikiResponse {
 interface WikiDerivative { src?: string; type?: string; width?: number; height?: number; transcodekey?: string }
 
 /**
- * Commons transcodes every clip: an H.264 one plays everywhere (iPhones included),
- * VP9 WebM nearly everywhere. Up to 720p; the original file only as a last resort.
+ * Commons transcodes every clip: VP9 WebM at several sizes (Chrome, Firefox, Edge, newer
+ * Safari) and a 360p MPEG-4 Part 2 .mov (older iPhones; Chrome can't decode it). All of
+ * them go along, best first (WebM up to 720p, smaller ones, the .mov, then the upload
+ * itself), each with its codecs: the browser picks the first it can play.
  */
-export function wikiVideoStream(derivatives: WikiDerivative[] | undefined, original: string | undefined, mime: string | undefined): { url: string; type: string } | null {
-  const ok = (derivatives ?? []).filter((d) => d.src && d.type && (d.height ?? 0) <= 720);
-  const best = (re: RegExp) => ok.filter((d) => re.test(d.type!)).sort((a, b) => (b.height ?? 0) - (a.height ?? 0))[0];
-  const d = best(/mp4|quicktime/i) ?? best(/webm/i);
-  if (d?.src) return { url: d.src, type: /quicktime/i.test(d.type!) ? 'video/mp4' : d.type!.split(';')[0].trim() };
-  if (!original) return null;
-  return { url: original, type: mime === 'application/ogg' ? 'video/ogg' : mime || mimeOf(original) || 'video/webm' };
+export function wikiVideoStream(
+  derivatives: WikiDerivative[] | undefined,
+  original: string | undefined,
+  mime: string | undefined,
+): (StreamAlt & { alts: StreamAlt[] }) | null {
+  const ok = (derivatives ?? []).filter((d) => d.src && d.type && (d.height ?? 0) > 0);
+  const h = (d: WikiDerivative) => d.height ?? 0;
+  const webm = ok.filter((d) => /webm/i.test(d.type!));
+  const list: StreamAlt[] = [
+    ...webm.filter((d) => h(d) <= 720).sort((x, y) => h(y) - h(x)),
+    ...ok.filter((d) => /mp4|quicktime/i.test(d.type!)).sort((x, y) => h(y) - h(x)),
+    ...webm.filter((d) => h(d) > 720 && h(d) <= 1080),
+  ].map((d) => ({ url: d.src!, type: d.type!, height: h(d) }));
+  if (original) list.push({ url: original, type: mime === 'application/ogg' ? 'video/ogg' : mime || mimeOf(original) || 'video/webm' });
+  const [first, ...alts] = list;
+  return first ? { ...first, alts: alts.slice(0, 6) } : null;
+}
+
+/**
+ * Clips indexed before alternatives were kept point at the 360p MPEG-4 .mov (Chrome and
+ * Firefox can't decode it). Its VP9 siblings sit beside it on Commons under known names;
+ * the .mov keeps its real codec so browsers that can't play it pass it by.
+ */
+export function wikiLegacyStreams(url: string): { type: string; alts: StreamAlt[] } | null {
+  const m = url.match(/^(https:\/\/upload\.wikimedia\.org\/wikipedia\/commons\/transcoded\/.+)\.360p\.mpeg4\.mov$/);
+  if (!m) return null;
+  const vp9 = 'video/webm; codecs="vp9, opus"';
+  return {
+    type: 'video/quicktime; codecs="mp4v.20.8"',
+    alts: [
+      { url: `${m[1]}.480p.vp9.webm`, type: vp9, height: 480 },
+      { url: `${m[1]}.240p.vp9.webm`, type: vp9, height: 240 },
+    ],
+  };
 }
 
 const WIKI_NOISE =
@@ -959,6 +988,8 @@ const wikimedia: Adapter = async (query, page, opts) => {
       media: clip ? 'video' : gif ? 'gif' : undefined,
       streamUrl: clip ? clip.url : gif ? ii.url : undefined,
       streamType: clip ? clip.type : gif ? 'image/gif' : undefined,
+      streamHeight: clip?.height,
+      streamAlts: clip?.alts.length ? clip.alts : undefined,
       duration: vi?.duration ? Math.round(vi.duration) : undefined,
     });
   }
@@ -1313,11 +1344,17 @@ const openi: Adapter = async (query, page) => {
 };
 
 /** A NASA clip's files are listed in its collection.json: the web-sized mp4 first. */
-export function nasaClip(files: string[]): string | null {
+/** Every mp4 NASA keeps for a video, the medium one first, the original last; over https. */
+export function nasaClips(files: string[]): string[] {
   const mp4 = files.filter((f) => /\.mp4$/i.test(f));
-  const pick = ['~medium.mp4', '~mobile.mp4', '~small.mp4', '~orig.mp4'].map((s) => mp4.find((f) => f.endsWith(s))).find(Boolean) ?? mp4[0];
-  return pick ? pick.replace(/^http:/, 'https:') : null;
+  const order = ['~medium.mp4', '~mobile.mp4', '~large.mp4', '~small.mp4', '~preview.mp4', '~orig.mp4'];
+  const rank = (f: string) => {
+    const i = order.findIndex((s) => f.endsWith(s));
+    return i < 0 ? order.length - 1 : i;
+  };
+  return [...mp4].sort((a, b) => rank(a) - rank(b)).map((f) => f.replace(/^http:/, 'https:'));
 }
+export const nasaClip = (files: string[]): string | null => nasaClips(files)[0] ?? null;
 
 async function nasaVideos(query: string, page: number): Promise<WebImage[]> {
   const params = new URLSearchParams({ q: query, media_type: 'video', page: String(page), page_size: '8' });
@@ -1332,7 +1369,7 @@ async function nasaVideos(query: string, page: number): Promise<WebImage[]> {
       const poster = stills[0];
       if (!poster?.href) return null;
       const files = await fetchJson<string[]>(it.href.replace(/^http:/, 'https:').replace(/ /g, '%20'), { timeout: 3500 }).catch(() => [] as string[]);
-      const clip = nasaClip(Array.isArray(files) ? files : []);
+      const [clip, ...others] = nasaClips(Array.isArray(files) ? files : []);
       if (!clip) return null;
       const description = stripHtml(d.description ?? '');
       return {
@@ -1354,6 +1391,7 @@ async function nasaVideos(query: string, page: number): Promise<WebImage[]> {
         tags: cleanTags([...(d.keywords ?? []), 'space', 'video'], 8),
         media: 'video',
         streamUrl: clip,
+        streamAlts: others.length ? others.slice(0, 4).map((url) => ({ url, type: 'video/mp4' })) : undefined,
         streamType: 'video/mp4',
         sourceQuery: query,
       };
@@ -1968,21 +2006,28 @@ function archiveLength(v: string | number | undefined): number | undefined {
 }
 
 /** A movie item's browser-ready file: the H.264 derivative, else any mp4, else Ogg / WebM. */
-export function archiveClip(files: ArchiveMeta['files']): { name: string; type: string; seconds?: number; width?: number; height?: number } | null {
+export function archiveClip(
+  files: ArchiveMeta['files'],
+): { name: string; type: string; others: { name: string; type: string; height?: number }[]; seconds?: number; width?: number; height?: number } | null {
   const list = (files ?? []).filter((f) => !!f.name);
   const f =
     list.find((x) => /^h\.264$/i.test(x.format ?? '') && /\.mp4$/i.test(x.name!)) ??
     list.find((x) => /\.mp4$/i.test(x.name!) && !/\.thumbs\//.test(x.name!)) ??
     list.find((x) => /\.(ogv|webm)$/i.test(x.name!));
   if (!f?.name) return null;
+  // the other playable copies, in case this one is gone or won't decode here
+  const others = list.filter((x) => x !== f && /\.(mp4|ogv|webm)$/i.test(x.name!) && !/\.thumbs\//.test(x.name!)).slice(0, 3);
   return {
     name: f.name,
+    others: others.map((x) => ({ name: x.name!, type: mimeOf(x.name!) ?? 'video/mp4', height: parseInt(String(x.height ?? ''), 10) || undefined })),
     type: mimeOf(f.name) ?? 'video/mp4',
     seconds: archiveLength(f.length),
     width: parseInt(String(f.width ?? ''), 10) || undefined,
     height: parseInt(String(f.height ?? ''), 10) || undefined,
   };
 }
+
+const archiveFile = (id: string, name: string) => `https://archive.org/download/${encodeURIComponent(id)}/${name.split('/').map(encodeURIComponent).join('/')}`;
 
 /** Videos on: films, newsreels and home movies (TV news captures are lending-only, so left out). */
 async function archiveMovies(query: string, page: number): Promise<WebImage[]> {
@@ -2029,8 +2074,10 @@ async function archiveMovies(query: string, page: number): Promise<WebImage[]> {
         mature: verdict.mature || undefined,
         warning: verdict.warning,
         media: 'video',
-        streamUrl: `https://archive.org/download/${encodeURIComponent(id)}/${clip.name.split('/').map(encodeURIComponent).join('/')}`,
+        streamUrl: archiveFile(id, clip.name),
         streamType: clip.type,
+        streamHeight: clip.height,
+        streamAlts: clip.others.length ? clip.others.map((o) => ({ url: archiveFile(id, o.name), type: o.type, height: o.height })) : undefined,
         duration: clip.seconds,
         sourceQuery: query,
       };

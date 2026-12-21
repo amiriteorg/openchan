@@ -1188,9 +1188,8 @@ function Lightbox({
       onClick={(e) => e.target === e.currentTarget && onClose()}
       onTouchStart={(e) => {
         // two fingers or a zoomed picture: that's pinch / pan, not a swipe;
-        // nor is a finger on a video's controls (scrubbing along the bottom)
-        const v = (e.target as HTMLElement).closest?.('video');
-        const onControls = !!v && e.touches[0].clientY > v.getBoundingClientRect().bottom - 72;
+        // nor is a finger on a video's controls (scrubbing, the volume, a menu)
+        const onControls = !!(e.target as HTMLElement).closest?.('[data-no-swipe]');
         if (e.touches.length > 1 || isZoomed(zoomRef.current) || onControls) {
           touch.current = null;
           setDrag(0);

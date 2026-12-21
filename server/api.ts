@@ -26,7 +26,7 @@ import { hit, ruleOn } from './rules';
 import { handleAdminApi, noteSourceOutcomes } from './admin';
 import { handleCanvasApi } from './canvasApi';
 import { itemBlocked, urlBlocked } from './adminSettings';
-import { enabledSourceIds, getSourceInfos, interleave, runSources } from './sources';
+import { enabledSourceIds, getSourceInfos, interleave, runSources, wikiLegacyStreams } from './sources';
 import { handleStream, signStream, streamState } from './stream';
 import { analyze as analyzeQuality } from './quality';
 import { topicFor } from '../src/lib/categories';
@@ -409,6 +409,8 @@ function warmResultImages(results: WebImage[], page?: object) {
 /** What the web app reads of a search result (web/src/api.ts webPin), and nothing else. */
 function slimResult(it: WebImage) {
   const q = (it as IndexedImage).quality;
+  const legacy = it.media === 'video' && !it.streamAlts && it.streamUrl ? wikiLegacyStreams(it.streamUrl) : null;
+  if (legacy) it = { ...it, streamType: legacy.type, streamHeight: 360, streamAlts: legacy.alts };
   return {
     id: it.id,
     source: it.source,
@@ -430,6 +432,11 @@ function slimResult(it: WebImage) {
     streamUrl: it.streamUrl,
     streamSig: it.streamUrl ? signStream(it.streamUrl) : undefined,
     streamType: it.streamType,
+    streamH: it.streamHeight,
+    // other copies (sizes, formats) the player can fall back or switch to, each signed
+    streamAlts: it.streamUrl && it.streamAlts?.length
+      ? it.streamAlts.slice(0, 6).map((a) => ({ url: a.url, sig: signStream(a.url), type: a.type, h: a.height }))
+      : undefined,
     duration: it.duration,
     quality: q ? { score: q.score, tier: q.tier, dominant: q.dominant, width: q.width, height: q.height, dhash: q.dhash } : undefined,
   };

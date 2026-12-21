@@ -2,8 +2,8 @@ import dns from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
 import { Agent, fetch as undiciFetch } from 'undici';
-export const USER_AGENT =
-  'OpenChan/1.0 (open visual research studio; local moodboard app)';
+// who we are, with where to reach us: Wikimedia (and others) give unnamed clients the lowest limits
+export const USER_AGENT = 'OpenChan/1.0 (+https://openchan.app; open image and video search)';
 
 export async function fetchJson<T>(
   url: string,

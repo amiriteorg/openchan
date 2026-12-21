@@ -10,6 +10,7 @@ import {
   moebooruItems,
   peertubeItem,
   peertubeStream,
+  peertubeStreams,
   safebooruItems,
   type ChanBoardInfo,
 } from '../server/moreSources';
@@ -22,6 +23,7 @@ import {
   pexelsVideoItems,
   pixabayVideoItems,
   wikiVideoStream,
+  wikiLegacyStreams,
 } from '../server/sources';
 
 // shapes copied from real API responses (December 2026), trimmed
@@ -82,14 +84,27 @@ describe('PeerTube', () => {
     account: { host: 'diode.zone', displayName: 'babbageboole' },
     channel: { displayName: 'Main channel' },
   };
-  it('prefers a direct mp4 up to 720p, then the HLS playlist', () => {
+  it('HLS first (it adapts, and keeps split sound), then MP4s from 720p down, then larger', () => {
     const files = [1080, 720, 480].map((r) => ({ resolution: { id: r }, fileUrl: `https://x/${r}.mp4`, hasAudio: true }));
-    expect(peertubeStream({ streamingPlaylists: [{ playlistUrl: 'https://x/master.m3u8', files }] })).toEqual({ url: 'https://x/720.mp4', type: 'video/mp4' });
-    expect(peertubeStream({ streamingPlaylists: [{ playlistUrl: 'https://x/master.m3u8', files: [] }] })).toEqual({ url: 'https://x/master.m3u8', type: 'application/vnd.apple.mpegurl' });
+    const silent = { resolution: { id: 360 }, fileUrl: 'https://x/360-video-only.mp4', hasAudio: false };
+    expect(peertubeStreams({ streamingPlaylists: [{ playlistUrl: 'https://x/master.m3u8', files: [...files, silent] }] })).toEqual([
+      { url: 'https://x/master.m3u8', type: 'application/vnd.apple.mpegurl' },
+      { url: 'https://x/720.mp4', type: 'video/mp4', height: 720 },
+      { url: 'https://x/480.mp4', type: 'video/mp4', height: 480 },
+      { url: 'https://x/1080.mp4', type: 'video/mp4', height: 1080 },
+    ]);
+    expect(peertubeStream({ files })).toEqual({ url: 'https://x/720.mp4', type: 'video/mp4' });
     expect(peertubeStream({})).toBeNull();
   });
+  it('repairs the object-storage path some instances list without its slash', () => {
+    expect(peertubeStream({ streamingPlaylists: [{ playlistUrl: 'https://s3.x/streaming-playlistshls/a/b-master.m3u8' }] })?.url).toBe(
+      'https://s3.x/streaming-playlists/hls/a/b-master.m3u8',
+    );
+  });
   it('posters come from the video’s own instance', () => {
-    const it = peertubeItem(v, { url: 'https://x/720.mp4', type: 'video/mp4' }, 'cat')!;
+    const it = peertubeItem(v, { url: 'https://x/720.mp4', type: 'video/mp4', height: 720 }, 'cat', [{ url: 'https://x/480.mp4', type: 'video/mp4', height: 480 }])!;
+    expect(it.streamHeight).toBe(720);
+    expect(it.streamAlts).toHaveLength(1);
     expect(it.thumbUrl).toBe('https://diode.zone/lazy-static/thumbnails/79ed.jpg');
     expect(it.media).toBe('video');
     expect(it.duration).toBe(53);
@@ -256,15 +271,26 @@ describe('Mastodon', () => {
 });
 
 describe('archives', () => {
-  it('Commons: H.264 up to 720p, then VP9, then the original', () => {
+  it('Commons: VP9 up to 720p, smaller VP9, the MPEG-4 .mov, then the original — codecs kept', () => {
+    const vp9 = 'video/webm; codecs="vp9, opus"';
     const d = [
-      { src: 'https://u/x.1080p.vp9.webm', type: 'video/webm; codecs="vp9, opus"', height: 1080 },
-      { src: 'https://u/x.720p.vp9.webm', type: 'video/webm; codecs="vp9, opus"', height: 720 },
-      { src: 'https://u/x.360p.mpeg4.mov', type: 'video/quicktime; codecs="avc1"', height: 360 },
+      { src: 'https://u/x.1080p.vp9.webm', type: vp9, height: 1080 },
+      { src: 'https://u/x.720p.vp9.webm', type: vp9, height: 720 },
+      { src: 'https://u/x.480p.vp9.webm', type: vp9, height: 480 },
+      { src: 'https://u/x.360p.mpeg4.mov', type: 'video/quicktime; codecs="mp4v"', height: 360 },
     ];
-    expect(wikiVideoStream(d, 'https://u/x.ogv', 'application/ogg')).toEqual({ url: 'https://u/x.360p.mpeg4.mov', type: 'video/mp4' });
-    expect(wikiVideoStream(d.slice(0, 2), 'https://u/x.ogv', 'application/ogg')).toEqual({ url: 'https://u/x.720p.vp9.webm', type: 'video/webm' });
-    expect(wikiVideoStream([], 'https://u/x.ogv', 'application/ogg')).toEqual({ url: 'https://u/x.ogv', type: 'video/ogg' });
+    const c = wikiVideoStream(d, 'https://u/x.ogv', 'application/ogg')!;
+    expect(c).toMatchObject({ url: 'https://u/x.720p.vp9.webm', type: vp9, height: 720 });
+    expect(c.alts.map((a) => a.url)).toEqual(['https://u/x.480p.vp9.webm', 'https://u/x.360p.mpeg4.mov', 'https://u/x.1080p.vp9.webm', 'https://u/x.ogv']);
+    expect(wikiVideoStream([], 'https://u/x.ogv', 'application/ogg')).toEqual({ url: 'https://u/x.ogv', type: 'video/ogg', alts: [] });
+    expect(wikiVideoStream([], undefined, undefined)).toBeNull();
+  });
+  it('Commons clips indexed before alternatives gain their VP9 copies; the .mov says its codec', () => {
+    const base = 'https://upload.wikimedia.org/wikipedia/commons/transcoded/0/01/X.webm/X.webm';
+    const l = wikiLegacyStreams(`${base}.360p.mpeg4.mov`)!;
+    expect(l.type).toMatch(/mp4v/);
+    expect(l.alts.map((a) => a.url)).toEqual([`${base}.480p.vp9.webm`, `${base}.240p.vp9.webm`]);
+    expect(wikiLegacyStreams('https://example.org/x.mov')).toBeNull();
   });
   it('NASA: the medium mp4, over https', () => {
     expect(nasaClip(['http://a/x~orig.mp4', 'http://a/x.vtt', 'http://a/x~medium.mp4', 'http://a/x~thumb.jpg'])).toBe('https://a/x~medium.mp4');
@@ -276,8 +302,9 @@ describe('archives', () => {
         { name: 'film.mpg', format: 'MPEG1', length: '1860.1' },
         { name: 'film.mp4', format: 'h.264', length: '1860.56', width: '640', height: '480' },
         { name: 'film.thumbs/f_000001.jpg', format: 'Thumbnail' },
+        { name: 'film.ogv', format: 'Ogg Video' },
       ]),
-    ).toEqual({ name: 'film.mp4', type: 'video/mp4', seconds: 1861, width: 640, height: 480 });
+    ).toEqual({ name: 'film.mp4', type: 'video/mp4', seconds: 1861, width: 640, height: 480, others: [{ name: 'film.ogv', type: 'video/ogg', height: undefined }] });
     expect(archiveClip([{ name: 'a.ogv', length: '1:02' }])).toMatchObject({ type: 'video/ogg', seconds: 62 });
     expect(archiveClip([{ name: 'a.jpg' }])).toBeNull();
   });

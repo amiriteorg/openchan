@@ -89,6 +89,14 @@ export interface WebImage {
   streamUrl?: string;
   /** its MIME type when known: 'video/mp4', 'video/webm', 'image/gif', 'application/vnd.apple.mpegurl'… */
   streamType?: string;
+  /** height of that file in pixels, when known (labels it in the player's quality menu) */
+  streamHeight?: number;
+  /**
+   * Other copies of the same clip, best first: other sizes, other formats (VP9 WebM, an
+   * HLS playlist, the original upload). The player tries the ones the browser can open
+   * and moves to the next if one fails; its quality menu switches between them.
+   */
+  streamAlts?: StreamAlt[];
   /** length in seconds, when the source says */
   duration?: number;
 }
@@ -503,4 +511,11 @@ export interface PublicBoardSummary extends PublicBoard {
   threadCount: number;
   postCount: number;
   lastActivityAt: number;
+}
+
+export interface StreamAlt {
+  url: string;
+  /** MIME type, codecs included when known ('video/webm; codecs="vp9, opus"') */
+  type: string;
+  height?: number;
 }

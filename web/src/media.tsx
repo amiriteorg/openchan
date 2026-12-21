@@ -3,24 +3,15 @@
  * in the viewer. Everything plays from /api/stream, which relays the source's
  * bytes (seeking included) and stores nothing, or from a board's own file.
  */
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Play } from 'lucide-react';
 import type { Pin } from './api';
+import { fmtDur, isHlsUrl, loadHls } from './mediaUtil';
 
-const HLS = /mpegurl/i;
-const isHls = (p: Pin) => HLS.test(p.streamType ?? '') || /\.m3u8(\?|&|$)|%2Em3u8/i.test(p.stream ?? '');
+const isHls = (p: Pin) => isHlsUrl(p.stream ?? '', p.streamType);
 /** a .gif file plays in an <img>; everything else in a <video> */
 export const isGifFile = (p: Pin) => p.streamType === 'image/gif' || (!p.streamType && /\.gif(\?|&|$)|\.gif%3F|\.gif&/i.test(p.stream ?? ''));
-/** containers browsers can't open: the relay converts them while they stream */
-const NEEDS_CONVERT = /x-matroska|x-msvideo|x-flv|x-ms-wmv|x-ms-asf|video\/mpeg|3gpp|x-m4v-unknown/i;
-
-export const fmtDur = (s: number) => {
-  const t = Math.round(s);
-  const h = Math.floor(t / 3600);
-  const m = Math.floor((t % 3600) / 60);
-  const ss = String(t % 60).padStart(2, '0');
-  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
-};
+export { fmtDur };
 
 /** The corner mark on a moving tile: GIF, or ▶ and its length. */
 export function MediaBadge({ pin }: { pin: Pin }) {
@@ -106,123 +97,51 @@ export function TileMotion({ pin, tile }: { pin: Pin; tile: React.RefObject<HTML
 
 /* ---------- the viewer ---------- */
 
-type HlsCtor = (typeof import('hls.js/light'))['default'];
-let hlsLib: Promise<HlsCtor> | null = null;
-const loadHls = () => (hlsLib ??= import('hls.js/light').then((m) => m.default));
+const VideoPlayer = lazy(() => import('./player').then((m) => ({ default: m.VideoPlayer })));
 
 /**
- * A converted stream (fragmented MP4 of unknown length) can't be seeked by bytes, and
- * Safari won't play a file it can't fetch in ranges. So it is fed to the element through
- * Media Source (ManagedMediaSource on iPhone) as it arrives; elsewhere, plain src.
- */
-type MSCtor = typeof MediaSource;
-function playConverted(v: HTMLVideoElement, url: string, onFail: () => void): () => void {
-  const MS = ((window as unknown as { ManagedMediaSource?: MSCtor }).ManagedMediaSource ?? window.MediaSource) as MSCtor | undefined;
-  const ctl = new AbortController();
-  if (!MS) {
-    v.src = url;
-    return () => ctl.abort();
-  }
-  const ms = new MS();
-  // ManagedMediaSource needs remote playback (AirPlay) off, or it won't attach
-  (v as HTMLVideoElement & { disableRemotePlayback: boolean }).disableRemotePlayback = true;
-  const objUrl = URL.createObjectURL(ms);
-  v.src = objUrl;
-  ms.addEventListener(
-    'sourceopen',
-    async () => {
-      try {
-        const res = await fetch(url, { signal: ctl.signal });
-        if (!res.ok || !res.body) throw new Error(String(res.status));
-        const reader = res.body.getReader();
-        let sb: SourceBuffer | null = null;
-        let head = new Uint8Array(0);
-        const append = (chunk: Uint8Array) =>
-          new Promise<void>((ok, bad) => {
-            const go = () => {
-              try {
-                sb!.addEventListener('updateend', () => ok(), { once: true });
-                sb!.appendBuffer(chunk as BufferSource);
-              } catch (e) {
-                // full: drop what's already been watched, then try again
-                if ((e as DOMException).name === 'QuotaExceededError' && v.currentTime > 12) {
-                  sb!.addEventListener('updateend', go, { once: true });
-                  sb!.remove(0, v.currentTime - 10);
-                } else bad(e);
-              }
-            };
-            go();
-          });
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!sb) {
-            // the codecs come from the first bytes (the init segment): audio only if there is any
-            const merged = new Uint8Array(head.length + value.length);
-            merged.set(head);
-            merged.set(value, head.length);
-            head = merged;
-            if (head.length < 4096) continue;
-            const audio = new TextDecoder('latin1').decode(head.subarray(0, 65536)).includes('mp4a');
-            sb = ms.addSourceBuffer(`video/mp4; codecs="avc1.640028${audio ? ', mp4a.40.2' : ''}"`);
-            await append(head);
-            continue;
-          }
-          await append(value);
-        }
-        if (!sb && head.length) {
-          sb = ms.addSourceBuffer('video/mp4; codecs="avc1.640028, mp4a.40.2"');
-          await append(head);
-        }
-        if (ms.readyState === 'open') ms.endOfStream();
-      } catch {
-        if (!ctl.signal.aborted) onFail();
-      }
-    },
-    { once: true },
-  );
-  return () => {
-    ctl.abort();
-    URL.revokeObjectURL(objUrl);
-  };
-}
-
-/**
- * The viewer's player. GIFs loop silently; videos start playing (with sound when the
- * browser allows it, else muted) with the source's own controls. The still poster shows
- * until the first frame arrives.
+ * The viewer's moving picture. A GIF (or a silent looping clip) loops by itself; a video
+ * gets the player. The still poster shows until the first frame arrives.
  */
 export function LbMedia({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; scale?: number; onClick: () => void }) {
+  if (pin.media === 'video') {
+    const a = Math.min(4, Math.max(0.25, pin.w && pin.h ? pin.w / pin.h : 16 / 9));
+    return (
+      // the player loads with the first video opened; until then, its poster
+      <Suspense
+        fallback={
+          <div className="lb-frame lb-media vp" style={{ ...style, ['--a' as string]: String(a) }}>
+            <img className="lb-img in" src={pin.full} alt={pin.title} decoding="async" />
+          </div>
+        }
+      >
+        <VideoPlayer pin={pin} style={style} zoomed={zoomed} />
+      </Suspense>
+    );
+  }
+  return <LbLoop pin={pin} style={style} zoomed={zoomed} onClick={onClick} />;
+}
+
+function LbLoop({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; onClick: () => void }) {
   const a = Math.min(4, Math.max(0.25, pin.w && pin.h ? pin.w / pin.h : 16 / 9));
   const vref = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [converting, setConverting] = useState(false);
-  const stopConvert = useRef<(() => void) | null>(null);
-  const gif = pin.media === 'gif';
+  const [altTried, setAltTried] = useState(false);
   const stream = pin.stream!;
-  const local = !stream.startsWith('/api/stream');
 
   useEffect(() => {
     const v = vref.current;
     if (!v || isGifFile(pin)) return;
     let hls: { destroy(): void } | null = null;
     let gone = false;
-    stopConvert.current = null;
-    const start = () => {
-      if (gif) v.muted = true;
-      v.play().catch(() => {
-        // sound needs a tap first on most phones: start muted, the controls unmute
-        v.muted = true;
-        v.play().catch(() => {});
-      });
-    };
+    v.muted = true;
+    const start = () => void v.play().catch(() => {});
     if (isHls(pin) && !v.canPlayType('application/vnd.apple.mpegurl')) {
       void loadHls().then((Hls) => {
         if (gone) return;
         if (!Hls.isSupported()) return setFailed(true);
-        // no worker: the page's policy allows scripts from openchan only, not blob: workers
-        const h = new Hls({ enableWorker: false, capLevelToPlayerSize: true, maxBufferLength: 30 });
+        const h = new Hls({ enableWorker: false, capLevelToPlayerSize: true, maxBufferLength: 20 });
         hls = h;
         h.on(Hls.Events.ERROR, (_e, d) => d.fatal && setFailed(true));
         h.loadSource(stream);
@@ -230,39 +149,32 @@ export function LbMedia({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSS
         start();
       });
     } else {
-      const convert = !local && !!pin.streamType && NEEDS_CONVERT.test(pin.streamType) && !v.canPlayType(pin.streamType);
-      setConverting(convert);
-      if (convert) stopConvert.current = playConverted(v, `${stream}&remux=1`, () => setFailed(true));
-      else v.src = stream;
+      v.src = stream;
       start();
     }
     return () => {
       gone = true;
       hls?.destroy();
-      stopConvert.current?.();
       v.removeAttribute('src');
       v.load();
     };
   }, [stream]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // a loop that won't open: its other copy, if it came with one
+  const alt = pin.alts?.find((x) => x.stream !== stream);
   const onError = () => {
     const v = vref.current;
-    if (!v) return;
-    // the browser couldn't open it as is: one more try, converted on the way
-    if (!local && !isHls(pin) && !converting) {
-      setConverting(true);
-      stopConvert.current = playConverted(v, `${stream}&remux=1`, () => setFailed(true));
-      v.play().catch(() => {
-        v.muted = true;
-        v.play().catch(() => {});
-      });
+    if (v && alt && !altTried) {
+      setAltTried(true);
+      v.src = alt.stream;
+      void v.play().catch(() => {});
       return;
     }
     setFailed(true);
   };
 
   return (
-    <div className={`lb-frame lb-media${zoomed ? ' zoomed' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={gif ? onClick : undefined}>
+    <div className={`lb-frame lb-media${zoomed ? ' zoomed' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
       {!playing && <img className="lb-img in" src={pin.full} alt={pin.title} decoding="async" />}
       {isGifFile(pin) ? (
         <img className={`lb-img${playing ? ' in' : ''}`} src={stream} alt={pin.title} decoding="async" onLoad={() => setPlaying(true)} onError={() => setFailed(true)} />
@@ -272,14 +184,12 @@ export function LbMedia({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSS
           className={`lb-video${playing ? ' in' : ''}`}
           poster={pin.full}
           playsInline
-          loop={gif}
-          muted={gif}
-          controls={!gif}
+          loop
+          muted
           preload="auto"
-          disablePictureInPicture={gif}
+          disablePictureInPicture
           onPlaying={() => setPlaying(true)}
           onError={onError}
-          onClick={(e) => e.stopPropagation()}
         />
       )}
       {failed && (
@@ -287,7 +197,6 @@ export function LbMedia({ pin, style, zoomed, onClick }: { pin: Pin; style?: CSS
           This one won’t play here. Open it where it came from
         </a>
       )}
-      {converting && !playing && !failed && <span className="lb-media-note">Converting while it streams…</span>}
     </div>
   );
 }

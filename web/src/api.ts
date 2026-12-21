@@ -39,6 +39,10 @@ export interface Pin {
   stream?: string;
   /** the file's MIME type, when known */
   streamType?: string;
+  /** its height in pixels, when known (the quality menu's label) */
+  streamH?: number;
+  /** other copies of the clip (sizes, formats), best first: the player falls back or switches to them */
+  alts?: { stream: string; type: string; h?: number }[];
   /** seconds */
   dur?: number;
 }
@@ -113,6 +117,8 @@ interface WebImage {
   streamUrl?: string;
   streamSig?: string;
   streamType?: string;
+  streamH?: number;
+  streamAlts?: { url: string; sig: string; type: string; h?: number }[];
   duration?: number;
 }
 
@@ -181,12 +187,19 @@ function streamOf(it: WebImage): Partial<Pin> {
   if (!it.media || !it.streamUrl) return {};
   const local = it.streamUrl.startsWith('/');
   if (!local && !it.streamSig) return {};
-  const p = new URLSearchParams({ url: it.streamUrl, sig: it.streamSig ?? '' });
-  if (it.pageUrl && /^https?:/.test(it.pageUrl)) p.set('ref', it.pageUrl);
+  const ref = it.pageUrl && /^https?:/.test(it.pageUrl) ? it.pageUrl : '';
+  const relay = (url: string, sig: string) => {
+    const p = new URLSearchParams({ url, sig });
+    if (ref) p.set('ref', ref);
+    return `/api/stream?${p}`;
+  };
+  const alts = local ? [] : (it.streamAlts ?? []).filter((a) => a.url && a.sig).map((a) => ({ stream: relay(a.url, a.sig), type: a.type, h: a.h }));
   return {
     media: it.media,
-    stream: local ? it.streamUrl : `/api/stream?${p}`,
+    stream: local ? it.streamUrl : relay(it.streamUrl, it.streamSig ?? ''),
     streamType: it.streamType,
+    streamH: it.streamH,
+    alts: alts.length ? alts : undefined,
     dur: it.duration || undefined,
   };
 }

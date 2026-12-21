@@ -86,12 +86,13 @@ export function ffmpeg(): string | null {
 /* Limits and stats                                                    */
 /* ------------------------------------------------------------------ */
 
-const PER_NETWORK = 6;
+// one household or office: a desktop grid loops six GIFs while its viewer plays a clip (several range requests at once)
+const PER_NETWORK = 16;
 const live = new Map<string, number>();
 let active = 0;
 let converting = 0;
 export const streamStats = { started: 0, refused: 0, converted: 0, bytes: 0, playlists: 0, errors: 0 };
-export const streamState = () => ({ active, converting, ffmpeg: !!ffmpeg(), ...streamStats });
+export const streamState = () => ({ active, converting, ffmpeg: !!ffmpeg(), ...streamStats, pace: { ...paceStats, hosts: [...buckets.keys()] } });
 
 function take(cell: string): boolean {
   const n = live.get(cell) ?? 0;
@@ -117,8 +118,9 @@ function give(cell: string) {
 /* ------------------------------------------------------------------ */
 
 const PLAYLIST_TYPES = /mpegurl/i;
-const MEDIA_TYPES = /^(video\/|audio\/|image\/gif|image\/webp|image\/apng|application\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl|mp4|ogg|octet-stream)|binary\/octet-stream)/i;
-const MEDIA_EXT = /\.(mp4|m4v|webm|ogv|ogg|mov|mkv|avi|flv|wmv|mpe?g|3gp|ts|m4s|m3u8|gif|webp|apng|aac|m4a|mp3|opus)(\?|$)/i;
+// subtitles (WebVTT) ride along inside HLS playlists
+const MEDIA_TYPES = /^(video\/|audio\/|image\/gif|image\/webp|image\/apng|text\/vtt|application\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl|mp4|ogg|octet-stream)|binary\/octet-stream)/i;
+const MEDIA_EXT = /\.(mp4|m4v|webm|ogv|ogg|mov|mkv|avi|flv|wmv|mpe?g|3gp|ts|m4s|m3u8|gif|webp|apng|aac|m4a|mp3|opus|vtt|webvtt)(\?|$)/i;
 // a browser's user agent: several video CDNs refuse anything else
 const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
 
@@ -135,7 +137,65 @@ function cleanRef(raw: string | null, target: string): string {
 /** archives that ask clients to name themselves (and throttle look-alike browsers) */
 const NAMED_UA = /(^|\.)(wikimedia\.org|wikipedia\.org|archive\.org|nasa\.gov)$/i;
 
+/* ---------- pacing: hosts that limit how fast one address may ask ---------- */
+
+interface Bucket {
+  tokens: number;
+  at: number;
+  burst: number;
+  perSec: number;
+  until: number;
+}
+/** Commons' file servers allow about ten quick requests, then about one a second (measured) */
+const KNOWN_PACE: Record<string, { burst: number; perSec: number }> = { 'upload.wikimedia.org': { burst: 8, perSec: 0.9 } };
+const buckets = new Map<string, Bucket>();
+export const paceStats = { waited: 0, waitedMs: 0, learned: 0 };
+
+function bucketFor(host: string): Bucket | null {
+  const b = buckets.get(host);
+  if (b && b.until > Date.now()) return b;
+  const known = KNOWN_PACE[host];
+  if (!known) {
+    if (b) buckets.delete(host);
+    return null;
+  }
+  const nb = { tokens: known.burst, at: Date.now(), burst: known.burst, perSec: known.perSec, until: Infinity };
+  buckets.set(host, nb);
+  return nb;
+}
+/** A host that said "slow down": ask it gently for the next ten minutes. */
+function learnPace(host: string) {
+  if (KNOWN_PACE[host] || buckets.get(host)?.until === Infinity) return;
+  if (!buckets.has(host)) paceStats.learned++;
+  buckets.set(host, { tokens: 0, at: Date.now(), burst: 4, perSec: 1, until: Date.now() + 10 * 60_000 });
+}
+/** Wait (up to 8 s) for this host's next turn; past that, ask anyway. */
+async function pace(host: string, signal: AbortSignal) {
+  const b = bucketFor(host);
+  if (!b) return;
+  const refill = () => {
+    const now = Date.now();
+    b.tokens = Math.min(b.burst, b.tokens + ((now - b.at) / 1000) * b.perSec);
+    b.at = now;
+  };
+  refill();
+  if (b.tokens >= 1) {
+    b.tokens--;
+    return;
+  }
+  // take a turn now (tokens may go negative: requests queue in order)
+  b.tokens--;
+  const ms = Math.min(8000, (-b.tokens / b.perSec) * 1000);
+  paceStats.waited++;
+  paceStats.waitedMs += ms;
+  await new Promise<void>((ok) => {
+    const t = setTimeout(ok, ms);
+    signal.addEventListener('abort', () => (clearTimeout(t), ok()), { once: true });
+  });
+}
+
 async function open(target: string, ref: string, range: string | undefined, signal: AbortSignal) {
+  await pace(new URL(target).hostname, signal);
   const ua = NAMED_UA.test(new URL(target).hostname) ? USER_AGENT : BROWSER_UA;
   const headers: Record<string, string> = { 'User-Agent': ua, Accept: '*/*', Referer: ref };
   if (range) headers.Range = range;
@@ -144,6 +204,56 @@ async function open(target: string, ref: string, range: string | undefined, sign
   const timer = setTimeout(() => slow.abort(), 15_000);
   try {
     return await safeFetch(target, { headers, signal: AbortSignal.any([signal, slow.signal]) });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Steady the source before anything was sent: one more try on a dropped connection or a
+ * 502/503/504; up to three on a short "slow down" (a 429 asking for at most a few seconds —
+ * archives limit bursts, and a seek is a burst of range requests).
+ */
+async function openSteady(target: string, ref: string, range: string | undefined, signal: AbortSignal) {
+  let hiccups = 0;
+  let slowDowns = 0;
+  for (;;) {
+    let wait = 400;
+    try {
+      const up = await open(target, ref, range, signal);
+      const raw = up.headers.get('retry-after');
+      const after = raw ? Number(raw) : 1;
+      const brief = up.status === 429 && after >= 0 && after <= 3 && slowDowns < 3;
+      const hiccup = (up.status === 502 || up.status === 503 || up.status === 504) && hiccups < 1;
+      if (!brief && !hiccup) return up;
+      await up.body?.cancel().catch(() => {});
+      if (up.status === 429) learnPace(new URL(target).hostname);
+      if (brief) {
+        slowDowns++;
+        wait = Math.max(700, after * 1000) + Math.random() * 300;
+      } else hiccups++;
+    } catch (e) {
+      if (signal.aborted || (e instanceof Error && e.message.startsWith('blocked:')) || hiccups >= 1) throw e;
+      hiccups++;
+    }
+    await new Promise((r) => setTimeout(r, wait));
+    if (signal.aborted) throw new Error('aborted');
+  }
+}
+
+/**
+ * Does the source hand this file out? (Two bytes, asked the way the relay asks.) Used at
+ * search time for hosts known to list files they no longer serve, so a dead clip never shows.
+ */
+export async function probeStream(target: string, ref: string, ms = 2500): Promise<boolean> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const up = await open(target, cleanRef(ref, target), 'bytes=0-1', ctl.signal);
+    await up.body?.cancel().catch(() => {});
+    return up.status === 200 || up.status === 206;
+  } catch {
+    return false;
   } finally {
     clearTimeout(timer);
   }
@@ -209,8 +319,15 @@ export async function handleStream(req: IncomingMessage, res: ServerResponse, sp
   const ref = cleanRef(sp.get('ref'), target);
   try {
     if (remux) return await convert(target, ref, res, ctl);
-    const range = typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range) ? req.headers.range : undefined;
-    const up = await open(target, ref, range, ctl.signal);
+    // a playlist is always read whole (Safari asks for two bytes first; a playlist cut to
+    // two bytes isn't one): only media files get the visitor's byte range
+    const asked = typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range) ? req.headers.range : undefined;
+    const range = /\.m3u8$/i.test(u.pathname) ? undefined : asked;
+    let up = await openSteady(target, ref, range, ctl.signal);
+    if (range && PLAYLIST_TYPES.test(up.headers.get('content-type') || '')) {
+      await up.body?.cancel().catch(() => {});
+      up = await openSteady(target, ref, undefined, ctl.signal);
+    }
     if (up.status !== 200 && up.status !== 206) {
       await up.body?.cancel().catch(() => {});
       if (up.status === 429 || up.status === 503) res.setHeader('Retry-After', up.headers.get('retry-after') || '30');
@@ -289,6 +406,8 @@ export function guessType(p: string): string {
       webp: 'image/webp',
       apng: 'image/apng',
       m3u8: 'application/vnd.apple.mpegurl',
+      vtt: 'text/vtt',
+      webvtt: 'text/vtt',
     }[ext] || 'application/octet-stream'
   );
 }

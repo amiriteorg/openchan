@@ -52,6 +52,7 @@ describe('stream relay', () => {
     expect(guessType('/a/b.webm')).toBe('video/webm');
     expect(guessType('/clip.MKV')).toBe('video/x-matroska');
     expect(guessType('/x.gif')).toBe('image/gif');
+    expect(guessType('/subs/en.vtt')).toBe('text/vtt');
     expect(guessType('/noext')).toBe('application/octet-stream');
   });
 });

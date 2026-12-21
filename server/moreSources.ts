@@ -7,10 +7,11 @@
  * Moving pictures follow WebImage's media fields: thumbUrl / fullUrl stay a still
  * poster, the playable file goes in streamUrl (relayed by /api/stream, never stored).
  */
-import type { WebImage } from '../src/types';
+import type { StreamAlt, WebImage } from '../src/types';
 import type { RunOpts, SourceResult } from './sources';
 import { judge } from '../src/lib/contentTags';
 import { minorRisk } from '../src/lib/minors';
+import { probeStream } from './stream';
 import { USER_AGENT, cleanTags, fetchJson, keywordsOf, safeFetch, stripHtml, truncate } from './util';
 
 type Adapter = (query: string, page: number, opts: RunOpts) => Promise<SourceResult>;
@@ -338,25 +339,56 @@ export interface SepiaVideo {
   channel?: { displayName?: string };
 }
 
+export interface PeerTubeFile { resolution?: { id?: number }; fileUrl?: string; hasAudio?: boolean }
 export interface PeerTubeDetail {
-  files?: { resolution?: { id?: number }; fileUrl?: string; hasAudio?: boolean }[];
-  streamingPlaylists?: { playlistUrl?: string; files?: { resolution?: { id?: number }; fileUrl?: string; hasAudio?: boolean }[] }[];
+  state?: { id?: number };
+  files?: PeerTubeFile[];
+  streamingPlaylists?: { playlistUrl?: string; files?: PeerTubeFile[] }[];
 }
 
-/** A file the browser plays straight away: an mp4 up to 720p, else the HLS playlist. */
-export function peertubeStream(d: PeerTubeDetail): { url: string; type: string } | null {
-  const pick = (files: PeerTubeDetail['files']) => {
-    const ok = (files ?? []).filter((f) => f.fileUrl && f.hasAudio !== false && (f.resolution?.id ?? 0) > 0);
-    ok.sort((a, b) => (b.resolution?.id ?? 0) - (a.resolution?.id ?? 0));
-    return ok.find((f) => (f.resolution?.id ?? 0) <= 720) ?? ok[ok.length - 1];
+const HLS_TYPE = 'application/vnd.apple.mpegurl';
+/** some instances list object-storage paths missing a slash ("streaming-playlistshls") */
+const repairPeerTubeUrl = (u: string) => u.replace('/streaming-playlistshls/', '/streaming-playlists/hls/');
+
+/**
+ * Every way a PeerTube video can be played, best first: the HLS playlist (it adapts to
+ * the connection, and newer instances keep the sound in a track of its own there), then
+ * the whole-file MP4s from 720p down, then the larger ones. Files without sound are left out.
+ */
+export function peertubeStreams(d: PeerTubeDetail): StreamAlt[] {
+  const out: StreamAlt[] = [];
+  const seen = new Set<string>();
+  const add = (url: string | undefined, type: string, height?: number) => {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    const u = repairPeerTubeUrl(url);
+    if (seen.has(u)) return;
+    seen.add(u);
+    out.push(height ? { url: u, type, height } : { url: u, type });
   };
-  const direct = pick(d.files) ?? pick(d.streamingPlaylists?.[0]?.files);
-  if (direct?.fileUrl) return { url: direct.fileUrl, type: 'video/mp4' };
-  const hls = d.streamingPlaylists?.find((p) => p.playlistUrl)?.playlistUrl;
-  return hls ? { url: hls, type: 'application/vnd.apple.mpegurl' } : null;
+  for (const p of d.streamingPlaylists ?? []) add(p.playlistUrl, HLS_TYPE);
+  const files = [...(d.files ?? []), ...(d.streamingPlaylists ?? []).flatMap((p) => p.files ?? [])].filter(
+    (f) => f.fileUrl && f.hasAudio !== false && (f.resolution?.id ?? 0) > 0,
+  );
+  const res = (f: PeerTubeFile) => f.resolution?.id ?? 0;
+  const near = files.filter((f) => res(f) <= 720).sort((a, b) => res(b) - res(a));
+  const big = files.filter((f) => res(f) > 720 && res(f) <= 2160).sort((a, b) => res(a) - res(b));
+  // one file per size: the whole-file MP4 (listed first) over the HLS fragment of the same height
+  const heights = new Set<number>();
+  for (const f of [...near, ...big]) {
+    if (heights.has(res(f))) continue;
+    heights.add(res(f));
+    add(f.fileUrl, 'video/mp4', res(f));
+  }
+  return out;
 }
 
-export function peertubeItem(v: SepiaVideo, stream: { url: string; type: string }, query: string): WebImage | null {
+/** The first way to play it (kept for callers that want one). */
+export function peertubeStream(d: PeerTubeDetail): { url: string; type: string } | null {
+  const [first] = peertubeStreams(d);
+  return first ? { url: first.url, type: first.type } : null;
+}
+
+export function peertubeItem(v: SepiaVideo, stream: StreamAlt, query: string, alts: StreamAlt[] = []): WebImage | null {
   if (!v.url) return null;
   let origin: string;
   try {
@@ -393,6 +425,8 @@ export function peertubeItem(v: SepiaVideo, stream: { url: string; type: string 
     media: 'video',
     streamUrl: stream.url,
     streamType: stream.type,
+    streamHeight: stream.height,
+    streamAlts: alts.length ? alts.slice(0, 6) : undefined,
     duration: v.duration || undefined,
     sourceQuery: query,
   };
@@ -425,8 +459,14 @@ export const peertube: Adapter = async (query, page, opts) => {
           return null;
         }
         const d = (await res.json()) as PeerTubeDetail;
-        const s = peertubeStream(d);
-        return s ? peertubeItem(v, s, query) : null;
+        if (d.state?.id && d.state.id !== 1) return null; // still transcoding, or waiting to go live
+        const streams = peertubeStreams(d);
+        // instances list files they no longer serve (moved storage, embed-only hosts): ask for
+        // two bytes of the first choice, then of the next, the way the relay will
+        for (let i = 0; i < Math.min(2, streams.length); i++) {
+          if (await probeStream(streams[i].url, v.url)) return peertubeItem(v, streams[i], query, streams.slice(i + 1));
+        }
+        return null;
       } catch {
         return null;
       }
