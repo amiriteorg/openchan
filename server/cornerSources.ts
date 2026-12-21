@@ -668,7 +668,8 @@ async function redgifsAuth(fresh = false): Promise<string> {
 
 export const redgifs: Adapter = async (query, page, opts) => {
   if (!opts.mature) return { items: [] };
-  const params = new URLSearchParams({ search_text: query, order: 'top', count: String(per(opts, 30, 80)), page: String(page) });
+  // `query` searches; `search_text` is accepted but ignored (every search got the same top list)
+  const params = new URLSearchParams({ query, order: 'top', count: String(per(opts, 30, 80)), page: String(page) });
   const url = `https://api.redgifs.com/v2/gifs/search?${params.toString()}`;
   const ask = async (fresh: boolean) => fetchJson<{ total?: number; gifs?: RedGif[] }>(url, { timeout: 7000, headers: { Authorization: `Bearer ${await redgifsAuth(fresh)}` } });
   const data = await ask(false).catch((e) => {
