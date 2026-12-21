@@ -20,8 +20,9 @@ export function startSweep(reason: string): boolean {
     let why = reason;
     for (;;) {
       const t0 = Date.now();
-      const main = await indexStore.sweep();
+      // the 18+ index first: it's where a new minors word matters, and it's the smaller one
       const adult = await adultIndex.sweep({ unmark: false });
+      const main = await indexStore.sweep();
       console.log(
         `[content] re-checked ${main.checked + adult.checked} pictures (${why}) in ${Math.round((Date.now() - t0) / 1000)}s: ` +
           `${main.removed + adult.removed} removed, ${main.mature + adult.mature} newly 18+, ${main.unmarked} 18+ taken back, ${main.warned + adult.warned} warned, ${main.unwarned + adult.unwarned} warnings taken back`,

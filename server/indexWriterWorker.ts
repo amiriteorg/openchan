@@ -86,10 +86,22 @@ async function sweep(id: number, opts: { unmark?: boolean }) {
   let told = 0;
   try {
     for (;;) {
-      const next = await (chain = chain.then(() => store.sweepBatch(after, st, opts)).catch((err) => {
-        console.error('[index writer] sweep batch failed:', err instanceof Error ? err.message : err);
-        return after + 200;
-      }));
+      // a turn of up to ~400 ms, then the crawl results queued meanwhile get theirs
+      const next = await (chain = chain
+        .then(() => {
+          const t0 = performance.now();
+          let at: number | null = after;
+          while (at !== null && performance.now() - t0 < 400) {
+            const n: number | null = store.sweepBatch(at, st, opts);
+            if (n === null) return at === after ? null : at;
+            at = n;
+          }
+          return at;
+        })
+        .catch((err) => {
+          console.error('[index writer] sweep batch failed:', err instanceof Error ? err.message : err);
+          return after + 200;
+        }));
       if (next === null) break;
       after = next as number;
       if (Date.now() - told > 2000) {
