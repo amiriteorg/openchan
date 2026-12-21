@@ -33,6 +33,7 @@ import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
 import { parseQuery, rerank } from './rerank';
 import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
+import { likeInPool } from './foryou';
 import { adultPool, feedPool, handleForYou, homePool, startPool } from './foryouApi';
 import { appStore, lookFor, PLATFORMS, startApps, UI_INTENT, uiWords, type AppEntry } from './apps';
 import { handleMcp } from './mcp';
@@ -498,6 +499,9 @@ function addInSlices(items: WebImage[], query: string, page: number) {
   return keep.length ? indexStore.addMany(keep, query, page).catch(() => 0) : Promise.resolve(0);
 }
 
+/** "more like this" answers that came too late for their page */
+const likeLate = new Map<string, Awaited<ReturnType<typeof indexStore.similarAsync>>>();
+
 async function search(
   query: string,
   page: number,
@@ -529,14 +533,28 @@ async function search(
     // "More like this": like:<item id>
     if (query.startsWith('like:')) {
       const limit = 60;
-      const r = await indexStore.similarAsync(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
+      const ids = query.slice(5).split(/\s+/).filter(Boolean).slice(0, 40);
+      const seeds = ids.map((x) => indexStore.get(x) ?? (mature ? adultIndex.get(x) : undefined)).filter((x): x is IndexedImage => !!x);
+      // the index's answer can take many seconds from a cold disk: it gets four, and the pictures in
+      // memory fill in for it. It's kept when it does come, so asking again has the whole page
+      const work = indexStore.similarAsync(query.slice(5), { mature, hideAi, ...indexFilters(filters), limit, offset: (page - 1) * limit });
+      const late = likeLate.get(key);
+      if (late) likeLate.delete(key);
+      const found = late ?? (await withDeadline(work, 4000, 'similar').catch(() => null));
+      if (!found) void work.then((x) => x.items.length && (likeLate.set(key, x), likeLate.size > 50 && likeLate.delete(likeLate.keys().next().value!)), () => {});
+      const r = found ?? { items: [] as IndexedImage[], total: 0, terms: [] as string[] };
+      if (page === 1 && r.items.length < limit && seeds.length) {
+        const have = new Set(r.items.map((i) => i.id));
+        const fk = !!filterKey(filters);
+        r.items = [...r.items, ...likeInPool(mature ? [homePool, adultPool] : [homePool], seeds, (i) => !have.has(i.id) && (mature || !i.mature) && (!fk || passesFilters(i, filters)), limit - r.items.length)];
+      }
       // the same serving rules as every other page (blur warnings, 18+, the minors check)
       const kept = motion(serveFilter(gate(r.items, { query: '', hideAi, keepOrder: true }).kept, mature)).map((i) => ({ ...i, indexed: true }));
       // the picture itself heads its page: like:<id> doubles as the picture's own address
       const self = page === 1 ? indexStore.get(query.slice(5)) : undefined;
       const origin = self ? serveFilter([self], mature)[0] : undefined;
-      const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms, origin };
-      putSearch(key, response);
+      const response: SearchResponse = { query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: r.terms, origin, partial: !found || undefined };
+      putSearch(key, response, found ? undefined : 3000);
       return response;
     }
 

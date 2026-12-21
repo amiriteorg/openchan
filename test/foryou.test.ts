@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CLUSTER_CAP, featuresOf, forYou, Pool, seenHash, type ForYouRequest, type Seed } from '../server/foryou';
+import { CLUSTER_CAP, featuresOf, forYou, likeInPool, Pool, seenHash, type ForYouRequest, type Seed } from '../server/foryou';
 import { IndexStore } from '../server/indexStore';
 import type { IndexedImage, WebImage } from '../src/types';
 
@@ -95,6 +95,13 @@ describe('for you', () => {
     const by: Record<string, number> = {};
     for (const x of forYou(pool, ask({ seeds: [seed('fungi')] })).items) by[`${x.it.source}|${x.it.creator}`] = (by[`${x.it.source}|${x.it.creator}`] ?? 0) + 1;
     expect(Math.max(...Object.values(by))).toBeLessThanOrEqual(2);
+  });
+
+  it('finds pictures like one from memory', () => {
+    const pool = filled(40);
+    const got = likeInPool([pool], [seed('ceramics')], () => true, 20);
+    expect(got).toHaveLength(20);
+    expect(got.every((x) => about(x) === 'ceramics')).toBe(true);
   });
 
   it('the pool stays within its size and no source crowds it out', () => {

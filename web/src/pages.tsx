@@ -462,9 +462,7 @@ export function Feed({ q }: { q?: string }) {
           </div>
         ) : q && !TOPICS.includes(q) ? (
           <h1 className="title">{q}</h1>
-        ) : (
-          <span />
-        )}
+        ) : null}
         {titled && filtersToggle}
         {!match && (<>
         <ScrollRow className="filter-row scroll" label="Filters">

@@ -351,6 +351,15 @@ export function interestsOf(pools: Pool[], seeds: Seed[], mute: Set<string>): Cl
   return top;
 }
 
+/** Pictures in memory like these ones, closest first: "more like this" without waiting for the disk. */
+export function likeInPool(pools: Pool[], seeds: (Taggable & { id: string })[], ok: (it: IndexedImage) => boolean, n = 60): IndexedImage[] {
+  const ids = new Set(seeds.map((x) => x.id));
+  const best = new Map<Entry, number>();
+  for (const c of interestsOf(pools, seeds.map((x) => ({ ...x, w: 1 })), new Set()))
+    for (const p of pools) for (const [e, sim] of p.match(c.v)) if (sim >= 0.26 && !ids.has(e.it.id) && ok(e.it)) best.set(e, Math.max(best.get(e) ?? 0, sim * (0.8 + e.score / 500)));
+  return [...best].sort((a, b) => b[1] - a[1]).slice(0, n).map(([e]) => e.it);
+}
+
 /** The interest's name: its strongest word that isn't as broad as "art". */
 function nameOf(c: Cluster): { key: string; label: string } {
   const list = [...c.v].filter(([k]) => !TOPIC_IDS.has(k));
@@ -387,7 +396,7 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
     for (const p of pools)
       for (const [e, sim] of p.match(c.v)) {
         if (sim > 0.12) familiar.add(e);
-        if (sim < 0.09 || !allowed(e)) continue;
+        if (sim < 0.12 || !allowed(e)) continue;
         const s = (0.55 + (0.45 * e.score) / 100) * (0.7 + 0.6 * rand()) * push(e);
         if (sim >= 0.24) close.push({ e, s: sim * s });
         // shares something, isn't the same thing: the next street over
