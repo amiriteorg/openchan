@@ -335,6 +335,37 @@ export class IndexStore {
   private checkpointer: Worker | null = null;
 
   /**
+   * Start the write-ahead log over when it has grown past `limit` bytes. Called on the
+   * writer thread, between its jobs: the checkpoint thread's PASSIVE copies everything
+   * back but can't reset the log while a writer is always busy (it grew to 4 GB with the
+   * crawls running, and every read and write slowed down). The writer itself holding the
+   * lock, the reset only has to wait for the searches running at that moment.
+   */
+  truncateWalIfBig(limit = 256 * 1024 * 1024): { before: number; after: number; ms: number } | null {
+    if (!this.file || this.file === ':memory:') return null;
+    let before = 0;
+    try {
+      before = fs.statSync(`${this.file}-wal`).size;
+    } catch {
+      return null;
+    }
+    if (before < limit) return null;
+    const t0 = performance.now();
+    try {
+      this.ensureLoaded().exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      /* busy: next time */
+    }
+    let after = before;
+    try {
+      after = fs.statSync(`${this.file}-wal`).size;
+    } catch {
+      after = 0;
+    }
+    return { before, after, ms: Math.round(performance.now() - t0) };
+  }
+
+  /**
    * Copies the write-ahead log back into the database on a thread of its own. SQLite
    * otherwise does it inside whichever COMMIT crosses 1000 pages, on the main thread:
    * random writes into a 17 GB file, while searches wait behind it.

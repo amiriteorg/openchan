@@ -75,6 +75,15 @@ async function applyQuality(batch: [string, Quality][]): Promise<number> {
 
 let chain: Promise<unknown> = Promise.resolve();
 
+// keep the write-ahead log from growing without end (see IndexStore.truncateWalIfBig)
+setInterval(() => {
+  chain = chain.then(() => {
+    const r = store.truncateWalIfBig();
+    if (r && r.after >= r.before) console.error(`[index writer] log not reset (${Math.round(r.before / 1048576)} MB, ${r.ms} ms)`);
+    else if (r && r.ms > 1000) console.error(`[index writer] log reset from ${Math.round(r.before / 1048576)} MB in ${r.ms} ms`);
+  });
+}, 30_000).unref();
+
 /**
  * The content sweep: a batch of 200 at a time, each queued behind the jobs already
  * waiting, so crawl results and quality checks keep flowing while millions of rows
