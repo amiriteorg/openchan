@@ -94,6 +94,8 @@ function tokenize(q: string): string[] {
  * for long words a prefix ("brutalist" finds "brutalism") — but never a bare
  * prefix on short words, so "red" doesn't find "Redlands".
  */
+const COVER_INDEX = 'CREATE INDEX IF NOT EXISTS items_cover ON items(rid, mature, dupe, ai, qscore, tier, w, h, indexed_at, source)';
+
 /** A reader thread gave up on a query (it was replaced): running it again inline would stall the API. */
 const slowReader = (err: unknown) => err instanceof Error && err.message === 'reader timed out';
 
@@ -313,6 +315,16 @@ export class IndexStore {
       CREATE INDEX IF NOT EXISTS crawl_queue_next ON crawl_queue (src, state, depth, weight DESC);
       CREATE VIRTUAL TABLE IF NOT EXISTS fts_v USING fts5vocab(fts, 'row');
     `);
+    // everything a search filters and orders by, without the 4 KB record: the record's columns
+    // after `data` sit on its overflow pages, so a filter on mature or dupe read the whole picture
+    // record for every candidate (thousands of random reads a search). Built here while the index
+    // is small; a big existing one is given it out of band (the build reads every record and holds
+    // writes meanwhile: docs/server.md)
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_cover'").get()) {
+      const n = (db.prepare('SELECT count(*) AS n FROM (SELECT 1 FROM items LIMIT 200001)').get() as { n: number }).n;
+      if (n <= 200_000) db.exec(COVER_INDEX);
+      else console.error('[index] no items_cover index on a big index: searches read whole records until it is built');
+    }
     if (file !== ':memory:') this.importLegacyJson();
     if (file !== ':memory:' && process.env.OPENCHAN_CHECKPOINTER !== '0') this.startCheckpointer(file);
     if (file !== ':memory:' && this.readerCount > 0 && process.env.OPENCHAN_READERS !== '0') {
@@ -1208,7 +1220,18 @@ export class IndexStore {
     let rows: Row[];
     let total: number;
     try {
-      rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as Row[];
+      // text searches pick their page from the slim index first, then read just that page's records
+      const cover = tokens.length && this.hasCover() ? from.replace(' JOIN items i ON ', ' JOIN items i INDEXED BY items_cover ON ') : null;
+      if (cover) {
+        from = cover;
+        const ids = (this.st(`SELECT i.rid FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as { rid: number }[]).map((r) => r.rid);
+        const byRid = new Map(
+          ids.length
+            ? (this.db!.prepare(`SELECT rid, data FROM items WHERE rid IN (${ids.map(() => '?').join(',')})`).all(...ids) as Row[]).map((r) => [r.rid, r])
+            : [],
+        );
+        rows = ids.map((rid) => byRid.get(rid)).filter((r): r is Row => !!r);
+      } else rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as Row[];
       if (!tokens.length && tag && rows.length === limit) {
         // a full page of a topic: counting walked the whole topic (seconds, with a colour filter)
         // and nothing pages a topic by its total: say "more than this page"
@@ -1271,6 +1294,21 @@ export class IndexStore {
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit)
       .map(([q, n]) => ({ q, n }));
+  }
+
+  /** Whether this database has the slim search index yet (built once on an existing database). */
+  private coverAt = 0;
+  private cover = false;
+  private hasCover(): boolean {
+    if (Date.now() - this.coverAt > 600_000) {
+      this.coverAt = Date.now();
+      try {
+        this.cover = !!this.st("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_cover'").get();
+      } catch {
+        this.cover = false;
+      }
+    }
+    return this.cover;
   }
 
   /** Words in so many pictures that ranking all their matches is slow (see search()). */
@@ -1459,9 +1497,13 @@ export class IndexStore {
   prioritize(ids: string[]) {
     if (!ids.length) return;
     this.ensureLoaded();
-    this.transaction(() => {
-      for (const id of ids) this.st('UPDATE items SET prio = prio + 2 WHERE id = ? AND probe < 2 AND failed_at IS NULL').run(id);
-    });
+    // a hint for the quality probe, written on the API's thread after every search: skipped at
+    // once when the writer holds the database rather than holding the search up to 3 s
+    this.lenient(() =>
+      this.transaction(() => {
+        for (const id of ids) this.st('UPDATE items SET prio = prio + 2 WHERE id = ? AND probe < 2 AND failed_at IS NULL').run(id);
+      }),
+    true);
   }
 
   /** Items that still need (or should retry) a quality probe: wanted first, then newest. */
