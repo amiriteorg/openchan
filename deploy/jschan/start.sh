@@ -45,10 +45,7 @@ fi
 
 # The Node search/image API (/api/*) on :4174 behind the gate. Default: the
 # standalone server (server/main.ts, process name `openchan-api`), always started.
-# OPENCHAN_STUDIO=1 instead runs the legacy studio (vite preview: /feed/ + /api)
-# on the same port; it needs a built $STUDIO_DIR/dist. Only one of the two can run.
-STUDIO_DIR="${STUDIO_DIR:-/work/openchan}"
-API_DIR="${API_DIR:-$STUDIO_DIR}"
+API_DIR="${API_DIR:-${STUDIO_DIR:-/work/openchan}}"
 API_PORT="${OPENCHAN_API_PORT:-4174}"
 # optional API keys for image sources (ARENA_TOKEN, OPENVERSE_CLIENT_ID, …), exported to the API only
 load_sources() {
@@ -59,14 +56,7 @@ load_sources() {
     set +a
   fi
 }
-if [ "${OPENCHAN_STUDIO:-0}" = 1 ]; then
-  if [ -d "$STUDIO_DIR/dist" ] && ! up "[v]ite.js preview --host 127.0.0.1 --port $API_PORT"; then
-    (load_sources
-     cd "$STUDIO_DIR" && OPENCHAN_BASE=/feed/ JSCHAN_URL=http://127.0.0.1:4180 \
-      nohup setsid node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port "$API_PORT" --strictPort \
-      >> "$DATA/logs/studio.log" 2>&1 < /dev/null &)
-  fi
-elif ! upx openchan-api; then
+if ! upx openchan-api; then
   (load_sources
    # image resizing (sharp) and file work run on libuv's pool, 4 threads by default: one per core instead
    cores=$(nproc 2>/dev/null || echo 4)
@@ -81,8 +71,6 @@ if ! upx openchan-gate; then
   # shellcheck disable=SC1091
   . "$DATA/gate.env"
   set +a
-  # the legacy studio's /feed/ pages are only served when it runs (else /feed/ → /)
-  if [ "${OPENCHAN_STUDIO:-0}" = 1 ]; then export STUDIO_FEED=1; fi
   nohup setsid "$GATE_BIN" >> "$DATA/logs/gate.log" 2>&1 < /dev/null &
 fi
 

@@ -88,9 +88,9 @@ The live suite asks each topic for results and checks what a person would notice
 |---|---|
 | `web/` | the app: feed, boards, library, accounts |
 | `gate/` | the Rust front door |
-| `server/` | search across sources, image proxy, quality checks, index |
+| `server/` | search across sources, image proxy, quality checks, index ([docs](docs/server.md)) |
 | `deploy/` | install and start scripts, jschan theme, edge worker, Anubis policy |
-| `src/` | shared code, plus the original [studio](docs/studio.md) still served at `/feed/` |
+| `src/` | code shared by `server/` and `web/` |
 
 ## License
 

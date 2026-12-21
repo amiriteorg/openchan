@@ -8,8 +8,10 @@
 // block-bypass captcha. All other CF client headers are dropped.
 //
 // Speed: immutable uploads/thumbnails and week-cached CSS/JS are served from the
-// colo cache (Cache API), as are the feed's resized images (/api/img);
-// HTML/JSON always revalidate with the origin.
+// colo cache (Cache API), as are the feed's resized images (/api/img).
+// Searches and suggestions are the same for everyone who asks, so a colo keeps
+// each answer briefly (EDGE_API): fresh for a minute, then served once more
+// while a fresh copy is fetched behind it. Other HTML/JSON always revalidates.
 
 async function keyedHash(secret, label, value) {
   const key = await crypto.subtle.importKey(
@@ -39,6 +41,9 @@ function cellOf(ip) {
   return ip;
 }
 
+// path → [seconds fresh, seconds it may be served stale while refreshing]
+const EDGE_API = { "/api/search": [60, 300], "/api/suggest": [300, 1800] };
+
 const STATIC_RE = /\.(png|jpe?g|webp|gif|apng|bmp|jfif|pjpeg|ico|svg|mp4|webm|mov|mkv|mp3|m4a|ogg|oga|opus|flac|wav|ttf|woff2|css|js|webmanifest)$/i;
 
 export default {
@@ -58,18 +63,23 @@ export default {
       return Response.redirect(incoming.toString(), 301);
     }
 
-    const cacheable =
-      (request.method === "GET" || request.method === "HEAD") &&
-      (STATIC_RE.test(incoming.pathname) || incoming.pathname === "/api/img");
+    const read = request.method === "GET" || request.method === "HEAD";
+    const api = read ? EDGE_API[incoming.pathname] : undefined;
+    const cacheable = read && (STATIC_RE.test(incoming.pathname) || incoming.pathname === "/api/img" || !!api);
     const cache = caches.default;
     // bump to drop everything this Worker has cached so far
     const CACHE_VERSION = "2";
     const keyUrl = new URL(incoming.toString());
     keyUrl.searchParams.set("__cv", CACHE_VERSION);
     const cacheKey = new Request(keyUrl.toString(), { method: "GET" });
+    let stale = null;
     if (cacheable) {
       const hit = await cache.match(cacheKey);
-      if (hit) {
+      if (hit && api) {
+        const age = (Date.now() - Number(hit.headers.get("x-edge-stored") || 0)) / 1000;
+        if (age < api[0]) return fromEdge(hit, request, "hit", age);
+        if (age < api[1]) stale = hit;
+      } else if (hit) {
         const r = new Response(request.method === "HEAD" ? null : hit.body, hit);
         r.headers.set("x-edge-cache", "hit");
         return r;
@@ -109,6 +119,17 @@ export default {
       init.body = request.body;
     }
 
+    // a stale answer goes out at once; the fresh one is fetched and kept behind it
+    if (stale) {
+      ctx.waitUntil(
+        env.ORIGIN.fetch(target.toString(), init)
+          .then((r) => keepApi(cache, cacheKey, r, api))
+          .catch(() => {}),
+      );
+      const age = (Date.now() - Number(stale.headers.get("x-edge-stored") || 0)) / 1000;
+      return fromEdge(stale, request, "stale", age);
+    }
+
     let upstream;
     try {
       upstream = await env.ORIGIN.fetch(target.toString(), init);
@@ -123,8 +144,31 @@ export default {
     out.headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
     out.headers.set("x-edge-cache", cacheable ? "miss" : "bypass");
     if (cacheable && request.method === "GET" && upstream.status === 200 && /public/.test(upstream.headers.get("cache-control") || "")) {
-      ctx.waitUntil(cache.put(cacheKey, out.clone()));
+      ctx.waitUntil(api ? keepApi(cache, cacheKey, out.clone(), api) : cache.put(cacheKey, out.clone()));
     }
     return out;
   },
 };
+
+// Keep an API answer for its stale window. The origin's own cache-control (what
+// browsers get) rides along and is restored when the copy is served.
+async function keepApi(cache, key, res, [, staleFor]) {
+  const cc = res.headers.get("cache-control") || "";
+  if (res.status !== 200 || !/public/.test(cc) || !/json/.test(res.headers.get("content-type") || "")) return;
+  const headers = new Headers(res.headers);
+  headers.set("x-edge-origin-cc", cc);
+  headers.set("x-edge-stored", String(Date.now()));
+  headers.set("cache-control", `public, max-age=${staleFor}`);
+  headers.delete("set-cookie");
+  await cache.put(key, new Response(res.body, { status: 200, headers }));
+}
+
+function fromEdge(hit, request, state, age) {
+  const r = new Response(request.method === "HEAD" ? null : hit.body, hit);
+  r.headers.set("cache-control", hit.headers.get("x-edge-origin-cc") || "no-store");
+  r.headers.delete("x-edge-origin-cc");
+  r.headers.delete("x-edge-stored");
+  r.headers.set("age", String(Math.max(0, Math.round(age))));
+  r.headers.set("x-edge-cache", state);
+  return r;
+}

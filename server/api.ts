@@ -879,6 +879,9 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       // details were 40% of every page (`full=1` keeps them, for older clients and tools)
       const full = url.searchParams.get('full') === '1';
       const origin = found.origin && !itemBlocked(found.origin) ? (full ? found.origin : slimResult(found.origin)) : undefined;
+      // the same for everyone who asks: browsers keep it briefly, the edge Worker for a minute
+      // (an empty page may be a source hiccup, so that one is asked again)
+      if (results.length) res.setHeader('Cache-Control', 'public, max-age=30');
       sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult) });
       warmResultImages(results, found);
       // the quick half went out: the full page starts now, so the app's follow-up request
@@ -1481,24 +1484,4 @@ export function apiMiddleware(req: IncomingMessage, res: ServerResponse, next: N
         res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Server error' }));
       }
     });
-}
-
-export function openchanApiPlugin() {
-  return {
-    name: 'openchan-api',
-    configResolved() {
-      // Warm the index from disk as soon as the dev/preview server starts.
-      try {
-        void indexStore.size;
-      } catch {
-        // ignore
-      }
-    },
-    configureServer(server: { middlewares: { use: (fn: typeof apiMiddleware) => void } }) {
-      server.middlewares.use(apiMiddleware);
-    },
-    configurePreviewServer(server: { middlewares: { use: (fn: typeof apiMiddleware) => void } }) {
-      server.middlewares.use(apiMiddleware);
-    },
-  };
 }

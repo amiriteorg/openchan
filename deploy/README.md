@@ -14,7 +14,6 @@ browser ──► Cloudflare Worker `openchan-edge`  (custom domains, HTTPS, edg
               │  /            → web app (web/dist, served from disk)      ← the product: Feed · Boards · Saved
               │  /_/…         → web app assets (hashed, immutable)
               │  /api/…       → openchan-api: search + image proxy (Node, :4174, server/main.ts)
-              │  /feed/…      → legacy studio, only if it runs on :4174 instead (OPENCHAN_STUDIO=1)
               │  everything else → jschan: static html/json/files from disk, dynamic via :7000
               │  uploads: SHA-256 + dHash blocklist → 403 before jschan · pseudonymous IPv6 · no access log
               ▼
@@ -118,8 +117,7 @@ block bypass forced for anonymizers only, anonymous board creation disabled for 
 - **Web app:** `npm ci && npm run build:app` (→ `web/dist`), copy `web/dist` to `/work/openchan-next/web/dist`. No restart.
 - **API (server/):** in `/work/openchan`: `git pull --ff-only && npm ci`, then
   `pkill -x openchan-api; /work/openchan-next/deploy/jschan/start.sh` (SIGTERM drains in-flight requests ≤ 10 s).
-  Needs Node ≥ 22.15 (type stripping + `module.registerHooks`). Switching from the old vite-preview studio:
-  `pkill -f '[v]ite.js preview --host 127.0.0.1 --port 4174'` first, or the API can't bind :4174.
+  Needs Node ≥ 22.15 (type stripping + `module.registerHooks`).
 - **jschan look:** edit `deploy/jschan/overlay/…`, then `deploy/jschan/apply-overlay.sh` on the box (bump `?v=oc3` in `overlay/views/includes/head.pug` when the theme changes).
 
 - **Gate:** copy `gate/` to `/work/openchan-next/gate`, `cargo build --release` (source `/work/opt/env.sh`),
