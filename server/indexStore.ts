@@ -1169,12 +1169,14 @@ export class IndexStore {
       // Ranked by relevance: the text index picks its best few thousand first, and only those
       // rows are read. Joining every match (80,000 for a few common words) read that many
       // 3 KB records off disk: seconds per page.
-      pool = sort === 'relevance' && !params.exhaustive ? Math.min(6000, Math.max(1500, (offset + limit) * 4)) : 0;
+      pool = (sort === 'relevance' || sort === 'newest' || sort === 'largest') && !params.exhaustive ? Math.min(6000, Math.max(1500, (offset + limit) * 4)) : 0;
       // a very common word ("portrait": 1.5 million pictures) makes the text index score every
       // match before it can pick the best (seconds, and more as the index grows): take the newest
       // few thousand that say it in their title instead, best pictures first
       const common = !!pool && !params.any && !params.prefix && this.isCommon(tokens);
-      if (common) from = `(SELECT rowid AS r, 0 AS b FROM fts WHERE fts MATCH ? ORDER BY rowid DESC LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
+      // newest first: the text index hands its matches out newest row first by itself
+      const newest = !!pool && sort === 'newest';
+      if (common || newest) from = `(SELECT rowid AS r, 0 AS b FROM fts WHERE fts MATCH ? ORDER BY rowid DESC LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
       else if (pool) from = `(SELECT rowid AS r, bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) AS b FROM fts WHERE fts MATCH ? ORDER BY b LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
       else {
         from = 'fts JOIN items i ON i.rid = fts.rowid';
@@ -1196,7 +1198,7 @@ export class IndexStore {
       order =
         sort === 'quality' ? `i.qscore DESC NULLS LAST, ${rel} DESC`
         : sort === 'largest' ? 'i.w * i.h DESC, i.indexed_at DESC'
-        : sort === 'newest' ? 'i.indexed_at DESC'
+        : sort === 'newest' ? (pool ? 'i.rid DESC' : 'i.indexed_at DESC')
         : `${rel} DESC, i.indexed_at DESC`;
     } else if (tag) {
       // walk the topic's tag list in quality order: stops as soon as the page is full. Filter tags
@@ -1413,6 +1415,84 @@ export class IndexStore {
     const res = this.search({ ...params, q: terms.join(' '), any: true, boostTag: dominant, sort: 'relevance', limit: Math.min(120, (params.limit ?? 48) + skip.size) });
     const items = res.items.filter((x) => !skip.has(x.id) && !(x.dupeOf && skip.has(x.dupeOf))).slice(0, params.limit ?? 48);
     return { items, total: Math.max(0, res.total - seeds.length), terms };
+  }
+
+  /**
+   * A handful of good pictures from a random spot (one source's, when named), for the home
+   * feed's pool (server/foryou.ts). Walks a bounded stretch of the slim index, then reads
+   * only the records it returns: a few dozen small reads, wherever it lands.
+   */
+  sample(opts: { n: number; source?: string; mature?: boolean; minQuality?: number; at?: number }): IndexedImage[] {
+    this.ensureLoaded();
+    const n = Math.min(Math.max(opts.n, 1), 60);
+    const max = (this.st('SELECT max(rid) AS m FROM items').get() as { m: number | null }).m ?? 0;
+    const start = Math.floor((opts.at ?? Math.random()) * Math.max(1, max - 5000));
+    const q = opts.minQuality ?? 60;
+    const adult = opts.mature ? 1 : 0;
+    const cover = this.hasCover() ? 'INDEXED BY items_cover' : '';
+    const walk = (from: number) =>
+      this.st(
+        `SELECT rid FROM (SELECT rid, mature, dupe, ai, qscore, source FROM items ${cover} WHERE rid > ? ORDER BY rid LIMIT 15000)
+         WHERE dupe = 0 AND ai = 0 AND mature = ? AND qscore >= ?${opts.source ? ' AND source = ?' : ''} LIMIT ?`,
+      ).all(...([from, adult, q, ...(opts.source ? [opts.source] : []), n * 4] as (string | number)[])) as { rid: number }[];
+    let rids = walk(start).map((r) => r.rid);
+    if (opts.source && rids.length < 4) {
+      // a small source, scattered thin: the newest of it before a random moment
+      const span = this.st('SELECT min(indexed_at) AS a, max(indexed_at) AS b FROM items WHERE source = ?').get(opts.source) as { a: number | null; b: number | null };
+      if (span.a !== null && span.b !== null) {
+        const before = span.a + (span.b - span.a) * (0.05 + 0.95 * (opts.at ?? Math.random()));
+        rids = (this.st(
+          `SELECT rid FROM (SELECT rid, mature, dupe, ai, qscore FROM items WHERE source = ? AND indexed_at <= ? ORDER BY indexed_at DESC LIMIT 200)
+           WHERE dupe = 0 AND ai = 0 AND mature = ? AND qscore >= ? LIMIT ?`,
+        ).all(opts.source, before, adult, q, n * 2) as { rid: number }[]).map((r) => r.rid);
+      }
+    }
+    // neighbours in the index are often one album: take every so-many-th
+    const step = Math.max(1, Math.floor(rids.length / n));
+    const pick = rids.filter((_, i) => i % step === 0).slice(0, n);
+    if (!pick.length) return [];
+    const rows = this.db!.prepare(`SELECT rid, data FROM items WHERE rid IN (${pick.map(() => '?').join(',')})`).all(...pick) as Row[];
+    return rows.map((r) => JSON.parse(r.data) as IndexedImage);
+  }
+
+  async sampleAsync(opts: Parameters<IndexStore['sample']>[0]): Promise<IndexedImage[]> {
+    this.ensureLoaded();
+    if (!this.readers) return this.sample(opts);
+    // background work: a slow or failed read just means fewer new pictures this time
+    return this.readers.run<IndexedImage[]>('sample', [opts], 30_000).catch(() => []);
+  }
+
+  /**
+   * Reverse image search: the pictures whose 64-bit difference hash is within `distance`
+   * bits of this one, closest first. Copies up to 4 bits apart always share one of the five
+   * bands; further ones are found when they happen to.
+   */
+  byHash(hex: string, opts: { mature?: boolean; distance?: number; limit?: number } = {}): { item: IndexedImage; d: number }[] {
+    this.ensureLoaded();
+    const bs = bands(hex);
+    const found = new Map<number, number>();
+    for (let b = 0; b < bs.length; b++) {
+      const rows = this.st(
+        `SELECT d.rid AS rid, json_extract(i.data, '$.quality.dhash') AS h FROM dh d JOIN items i ON i.rid = d.rid WHERE d.band = ? AND d.val = ? LIMIT 1500`,
+      ).all(b, bs[b]) as { rid: number; h: string | null }[];
+      for (const r of rows) {
+        if (!r.h || found.has(r.rid)) continue;
+        const d = hamming(hex, r.h);
+        if (d <= (opts.distance ?? 9)) found.set(r.rid, d);
+      }
+    }
+    const out: { item: IndexedImage; d: number }[] = [];
+    for (const [rid, d] of [...found].sort((a, b) => a[1] - b[1]).slice(0, opts.limit ?? 60)) {
+      const it = this.load(rid);
+      if (it && (opts.mature || !it.mature)) out.push({ item: it, d });
+    }
+    return out;
+  }
+
+  async byHashAsync(hex: string, opts: Parameters<IndexStore['byHash']>[1] = {}): Promise<{ item: IndexedImage; d: number }[]> {
+    this.ensureLoaded();
+    if (!this.readers) return this.byHash(hex, opts);
+    return this.readers.run<{ item: IndexedImage; d: number }[]>('byHash', [hex, opts], 20_000);
   }
 
   /**

@@ -33,6 +33,7 @@ import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
 import { parseQuery, rerank } from './rerank';
 import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
+import { adultPool, feedPool, handleForYou, homePool, startPool } from './foryouApi';
 import { readableTag, relatedTerms, safeSuggestion } from './suggest';
 
 const webHost = (it: WebImage) => (it.source === 'web' ? (it.sourceName || '').toLowerCase().replace(/^www\./, '') : undefined);
@@ -302,6 +303,8 @@ export interface Filters {
   video?: boolean;
   /** one group of sources only (src/lib/sourceGroups.ts) */
   from?: SourceGroupId;
+  /** best match first (the default), newest added first, or biggest first */
+  sort?: 'new' | 'large';
 }
 
 export const FILTER_COLOURS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'monochrome'];
@@ -318,11 +321,13 @@ export function parseFilters(sp: URLSearchParams): Filters {
   if (sp.get('video') === '1') f.video = true;
   const from = sourceGroup(sp.get('from'));
   if (from) f.from = from.id;
+  const sort = sp.get('sort');
+  if (sort === 'new' || sort === 'large') f.sort = sort;
   return f;
 }
 
 const filterKey = (f: Filters) => {
-  const parts = [f.color, f.shape, f.hd ? 'hd' : '', f.kind, f.from ? `from:${f.from}` : ''].filter(Boolean);
+  const parts = [f.color, f.shape, f.hd ? 'hd' : '', f.kind, f.from ? `from:${f.from}` : '', f.sort ? `sort:${f.sort}` : ''].filter(Boolean);
   return parts.length ? `::f=${parts.join('|')}` : '';
 };
 
@@ -365,11 +370,13 @@ const PAGE_FROM_INDEX = 120;
  * half excludes the first in the query itself, so page 3 never repeats page 1.
  */
 export async function indexForQuery(query: string, page: number, mature: boolean, hideAi: boolean, filters: Filters, store = indexStore): Promise<IndexedImage[]> {
-  const base = { q: query, mature, hideAi, ...indexFilters(filters), limit: PAGE_FROM_INDEX };
+  const sort = filters.sort === 'new' ? ('newest' as const) : filters.sort === 'large' ? ('largest' as const) : undefined;
+  const base = { q: query, mature, hideAi, ...indexFilters(filters), limit: PAGE_FROM_INDEX, ...(sort ? { sort } : {}) };
   const start = (page - 1) * PAGE_FROM_INDEX;
   const exact = await store.searchAsync({ ...base, offset: start });
   const words = query.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 1).length;
-  if (words < 2 || exact.items.length >= PAGE_FROM_INDEX) return exact.items as IndexedImage[];
+  // sorted by date or size, pictures that only half match don't belong among those that do
+  if (words < 2 || sort || exact.items.length >= PAGE_FROM_INDEX) return exact.items as IndexedImage[];
   const loose = await store.searchAsync({ ...base, any: true, notAll: true, offset: Math.max(0, start - exact.total), limit: PAGE_FROM_INDEX - exact.items.length });
   const ids = new Set(exact.items.map((i) => i.id));
   return [...exact.items, ...loose.items.filter((i) => !ids.has(i.id))] as IndexedImage[];
@@ -501,6 +508,18 @@ async function search(
       return response;
     }
 
+    // reverse image search: match:<the picture's 64-bit hash>, worked out in the browser
+    if (query.startsWith('match:')) {
+      const hex = /^match:([0-9a-f]{16})$/i.exec(query)?.[1]?.toLowerCase();
+      const found = hex && page === 1
+        ? (await Promise.all([indexStore.byHashAsync(hex, { mature }), mature ? adultIndex.byHashAsync(hex, { mature }).catch(() => []) : []])).flat().sort((a, b) => a.d - b.d)
+        : [];
+      const results = serveFilter(found.map((x) => x.item), mature).slice(0, 60).map((i) => ({ ...i, indexed: true }));
+      const response: SearchResponse = { query, page, results, sources: [], indexedCount: results.length, mature };
+      putSearch(key, response, 5 * 60_000);
+      return response;
+    }
+
     // the search box's own syntax: -word rules a word out, "a phrase" in quotes (server/rerank.ts)
     const pq = parseQuery(query);
     const words = pq.text || query;
@@ -531,8 +550,8 @@ async function search(
     let partial = false;
     const topic = topicFor(words);
     // colour and photo/graphic come from our own quality check: live pictures can't pass those
-    // filters, so waiting for them would only delay the page
-    const liveCanPass = !filters.color && !filters.kind;
+    // filters, so waiting for them would only delay the page; nor do they say when a picture was added
+    const liveCanPass = !filters.color && !filters.kind && filters.sort !== 'new';
     // the index's half starts now, alongside the live sources; the quick half and the full page
     // ask the same of it, so it's worked out once (and remembered for a minute)
     const t0 = Date.now();
@@ -549,7 +568,10 @@ async function search(
       if (!work) {
         work = (async () => {
           let raw: IndexedImage[];
-          raw = topic
+          // sorted by date or size, a topic is searched by its words (its own list is in quality order)
+          raw = topic && filters.sort
+            ? await indexForQuery(topic.query ?? topic.id, page, mature, hideAi, filters)
+            : topic
             ? (await indexStore.searchAsync({
                 tag: topic.id,
                 mature,
@@ -563,6 +585,7 @@ async function search(
             : await indexForQuery(words, page, mature, hideAi, filters);
           // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
           // their own index words always get half their page that way; others only when tags run short
+          if (topic && filters.sort) return raw;
           if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
           if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
             // a few distinctive words, not every term: an OR over very common words would scan half the index
@@ -600,6 +623,8 @@ async function search(
         : undefined,
       // keep search snappy: answer with what arrived; stragglers feed the index
       deadline: deadlineMs,
+      // most sources in and a full page to show: go (a background refresh waits for everyone)
+      enough: deadlineMs <= SEARCH_DEADLINE_MS ? { share: 0.6, items: 100, after: 1100 } : undefined,
       onLate: (late) => void addInSlices(late.items, words, page),
     });
     partial = outcomes.some((o) => o.error === 'still loading');
@@ -677,7 +702,17 @@ async function search(
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
     // a last check at serving time: the classifier improves, and older index rows keep their old verdict
     const safe = motion(serveFilter([...fresh, ...local], mature));
-    const results: WebImage[] = rerank(safe, { query: topic ? '' : words, topic, hostOf: webHost }).slice(0, 240);
+    const edge = (it: WebImage) => {
+      const q = (it as IndexedImage).quality;
+      return (q?.width || Number(it.width) || 0) * (q?.height || Number(it.height) || 0);
+    };
+    const results: WebImage[] = (
+      filters.sort === 'new' ? safe
+      : filters.sort === 'large' ? [...safe].sort((a, b) => edge(b) - edge(a))
+      : rerank(safe, { query: topic ? '' : words, topic, hostOf: webHost })
+    ).slice(0, 240);
+    // the home feed's pool learns about what was just found (after the answer has gone out)
+    if (!filters.sort) setImmediate(() => feedPool(results.slice(0, 120)));
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
     const response: SearchResponse = {
@@ -883,6 +918,7 @@ function indexStatus(): IndexStatusResponse {
 export async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   startQualityWorker();
   startPrewarm();
+  startPool(loopLag, () => getSourceInfos().filter((x) => x.enabled !== false && x.id !== 'fourchan' && x.id !== 'openchan').map((x) => x.id));
   const rawUrl = req.url || '/';
   if (!rawUrl.startsWith('/api/')) return false;
 
@@ -919,6 +955,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       indexSize: indexStore.size,
       publicBoards: publicStore.listBoards().length,
       loopLagMs: lagP95,
+      homePool: homePool.size + adultPool.size,
     });
     return true;
   }
@@ -962,6 +999,22 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : 'Search failed' });
     }
+    return true;
+  }
+
+  if (path === '/api/foryou') {
+    await handleForYou(req, res, url, {
+      sendJson,
+      readJsonBody,
+      allow: allowWrite,
+      serve: serveFilter,
+      slim: slimResult,
+      passes: (it, sp) => {
+        const f = parseFilters(sp);
+        return !filterKey(f) || passesFilters(it, f);
+      },
+      warm: warmResultImages,
+    });
     return true;
   }
 

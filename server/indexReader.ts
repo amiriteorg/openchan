@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads';
  * which the API answered nothing else — every visitor's images and pages waited.
  * Each reader thread holds its own read-only connection to the same database file.
  */
+export type ReaderMethod = 'search' | 'similar' | 'nextToProbe' | 'sample' | 'byHash';
 type Job = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; worker: Slot };
 type Slot = { w: Worker; busy: number; dead: boolean };
 
@@ -60,10 +61,10 @@ export class ReaderPool {
     while (this.slots.length < this.size) this.slots.push(this.spawn());
   }
 
-  run<T>(method: 'search' | 'similar' | 'nextToProbe', args: unknown[], timeoutMs = 20_000): Promise<T> {
+  run<T>(method: ReaderMethod, args: unknown[], timeoutMs = 20_000): Promise<T> {
     this.warm();
     let slot: Slot;
-    if (method === 'nextToProbe') {
+    if (method === 'nextToProbe' || method === 'sample') {
       if (!this.bg || this.bg.dead) this.bg = this.spawn();
       slot = this.bg;
     } else slot = this.slots.reduce((a, b) => (b.busy < a.busy ? b : a));

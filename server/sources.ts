@@ -3165,6 +3165,8 @@ export async function runSources(
     /** answer after this many ms with whatever arrived; late sources go to onLate */
     deadline?: number;
     onLate?: (outcome: SourceOutcome) => void;
+    /** answer sooner: once this share of the sources gave this many pictures, `after` ms at the earliest */
+    enough?: { share: number; items: number; after: number };
   } = {},
 ): Promise<SourceOutcome[]> {
   const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic, perPage: opts.perPage, video: !!opts.video };
@@ -3227,26 +3229,43 @@ export async function runSources(
       }
     })();
   if (!opts.deadline) return Promise.all(defs.map(run));
-  const deadline = opts.deadline;
-  return Promise.all(
+  // One cut-off for the page: the deadline, or sooner once most sources have answered with
+  // plenty to show. The few slow ones used to cost every page the full wait.
+  let cut!: () => void;
+  const over = new Promise<void>((resolve) => (cut = resolve));
+  const timer = setTimeout(cut, opts.deadline);
+  const t0 = Date.now();
+  let answered = 0;
+  let found = 0;
+  let early: NodeJS.Timeout | undefined;
+  const enough = () => {
+    const e = opts.enough;
+    if (!e || early || answered < defs.length * e.share || found < e.items) return;
+    early = setTimeout(cut, Math.max(0, t0 + e.after - Date.now()));
+  };
+  const outcomes = await Promise.all(
     defs.map((def) => {
       const start = Date.now();
       const job = run(def);
-      let timedOut = false;
+      let done = false;
+      void job.then((o) => {
+        done = true;
+        answered++;
+        found += o.items.length;
+        enough();
+      });
       return Promise.race([
         job,
-        new Promise<SourceOutcome>((resolve) =>
-          setTimeout(() => {
-            timedOut = true;
-            resolve({ id: def.id, label: def.label, items: [], ms: Date.now() - start, error: 'still loading' });
-          }, deadline),
-        ),
-      ]).then((first) => {
-        if (timedOut) void job.then((late) => opts.onLate?.(late));
-        return first;
-      });
+        over.then((): SourceOutcome => {
+          if (!done) void job.then((late) => opts.onLate?.(late));
+          return { id: def.id, label: def.label, items: [], ms: Date.now() - start, error: 'still loading' };
+        }),
+      ]);
     }),
   );
+  clearTimeout(timer);
+  clearTimeout(early);
+  return outcomes;
 }
 
 /** Round-robin interleave so every source gets airtime on page one. */
