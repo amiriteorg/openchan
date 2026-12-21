@@ -291,6 +291,8 @@ export interface SearchPage {
   origin?: Pin;
   /** searches about interfaces, or for an app by name: its screens */
   apps?: AppCard[];
+  /** came out short while the server was still looking: ask again in a moment */
+  short?: boolean;
 }
 
 /**
@@ -320,13 +322,15 @@ export function searchPage(q: string, page: number, mature: boolean, showAi = fa
   const url = `/api/search?${p}`;
   const hit = pageCache.get(url);
   if (hit && Date.now() - hit.at < 60_000) return hit.p;
-  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; origin?: WebImage; apps?: AppCard[] }>(url).then((d) => ({
+  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; partial?: boolean; origin?: WebImage; apps?: AppCard[] }>(url).then((d) => ({
     pins: d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin),
     related: d.related ?? [],
     complete: d.complete !== false,
     origin: d.origin ? webPin(d.origin) : undefined,
     apps: d.apps,
+    short: !!d.partial && d.results.length < 12,
   }));
+  void req.then((r) => r.short && pageCache.get(url)?.p === req && pageCache.delete(url), () => {});
   req.catch(() => pageCache.get(url)?.p === req && pageCache.delete(url));
   pageCache.set(url, { at: Date.now(), p: req });
   while (pageCache.size > 24) pageCache.delete(pageCache.keys().next().value as string);

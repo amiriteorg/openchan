@@ -282,6 +282,8 @@ export interface SearchResponse {
   origin?: WebImage;
   /** false for the quick index half of a page (`fast=1`): the full page is still coming */
   complete?: boolean;
+  /** parts of it were still on their way when it was sent */
+  partial?: boolean;
 }
 
 export interface SourceInfo {

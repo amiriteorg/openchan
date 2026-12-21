@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { gridOrigin } from '../src/lib/gridImage';
 import type { IndexedImage, WebImage } from '../src/types';
-import { forYou, Pool, poolFile, type ForYouRequest, type Seed } from './foryou';
+import { forYou, Pool, poolFile, seenHash, type ForYouRequest, type Seed } from './foryou';
 import { adultIndex, indexStore } from './indexStore';
 import { liveImageWork, readyTile } from './proxy';
 import { gate } from './relevance';
@@ -45,6 +45,12 @@ async function lane() {
 }
 const clean = (items: IndexedImage[]) => gate(items, { query: '', hideAi: false, keepOrder: true }).kept;
 
+/** Kept across restarts, unless there's hardly anything to keep. */
+export async function savePools() {
+  if (homePool.size > 300) await homePool.save(poolFile());
+  if (adultPool.size > 100) await adultPool.save(poolFile(true));
+}
+
 let started = false;
 /** `lag`: how busy the main thread is; the pool waits while visitors do. */
 export function startPool(lag: () => number, sources: () => string[]) {
@@ -57,8 +63,8 @@ export function startPool(lag: () => number, sources: () => string[]) {
     const a = await adultPool.load(poolFile(true));
     if (n || a) console.log(`[foryou] pool restored: ${n} + ${a} pictures in ${Date.now() - t0} ms`);
     let i = 0;
-    // the first save comes a few minutes in, then every 20
-    let saved = Date.now() - 16 * 60_000;
+    // the first save comes a minute and a half in, then every 20 (and on shutdown)
+    let saved = Date.now() - 18.5 * 60_000;
     for (;;) {
       try {
         if (lag() < 80) {
@@ -69,10 +75,9 @@ export function startPool(lag: () => number, sources: () => string[]) {
           if (i % 5 === 0) for (const it of clean(await adultIndex.sampleAsync({ n: 24, mature: true }))) put(adultPool, it);
           i++;
         }
-        if (Date.now() - saved > 20 * 60_000 && homePool.size > 500) {
+        if (Date.now() - saved > 20 * 60_000 && homePool.size > 300) {
           saved = Date.now();
-          await homePool.save(poolFile());
-          await adultPool.save(poolFile(true));
+          await savePools();
         }
       } catch (err) {
         console.error('[foryou] pool refresh failed', err instanceof Error ? err.message : err);
@@ -143,6 +148,8 @@ export interface ForYouDeps {
   slim: (it: WebImage) => object;
   passes: (it: WebImage, sp: URLSearchParams) => boolean;
   warm: (items: WebImage[]) => void;
+  /** one of the topic pages, for the minutes after a first start when the pool is still small */
+  topic: (mature: boolean) => Promise<WebImage[]>;
 }
 
 export async function handleForYou(req: IncomingMessage, res: ServerResponse, url: URL, d: ForYouDeps): Promise<void> {
@@ -166,7 +173,20 @@ export async function handleForYou(req: IncomingMessage, res: ServerResponse, ur
     if (homePool.size !== size || page.items.length < ask.n) page = forYou(homePool, ask, mature ? adultPool : undefined);
   }
   const why = new Map(page.items.map((x) => [x.it.id, x.why]));
-  const out = d.serve(page.items.map((x) => x.it), mature);
+  let items: WebImage[] = page.items.map((x) => x.it);
+  if (items.length < ask.n * 0.6) {
+    const lists = await Promise.all([d.topic(mature), d.topic(mature), d.topic(mature)]);
+    const seen = (it: WebImage) => ask.seen.has(seenHash(it.id)) || !ask.ok(it as IndexedImage);
+    for (let i = 0; i < 60 && items.length < ask.n; i++)
+      for (const l of lists) {
+        const it = l[i];
+        if (!it || why.has(it.id) || seen(it)) continue;
+        why.set(it.id, { k: 'new' });
+        items.push(it);
+      }
+    items = items.slice(0, ask.n);
+  }
+  const out = d.serve(items, mature);
   d.sendJson(res, 200, { results: out.map((it) => ({ ...d.slim(it), why: why.get(it.id) })), interests: page.interests, pool: homePool.size });
   d.warm(out);
 }

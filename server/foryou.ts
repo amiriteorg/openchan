@@ -231,7 +231,7 @@ export class Pool {
 
   /** In slices (one picture a line, gzipped), so saving 30,000 pictures never holds the thread. */
   async save(file: string): Promise<void> {
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.${Date.now().toString(36)}.tmp`;
     const gz = createGzip({ level: 4 });
     const out = fs.createWriteStream(tmp);
     const done = new Promise<void>((res, rej) => (out.on('finish', res), out.on('error', rej), gz.on('error', rej)));
@@ -239,7 +239,7 @@ export class Pool {
     let i = 0;
     for (const e of [...this.entries.values()]) {
       gz.write(`${JSON.stringify(e.ready ? { ...e.it, ready: 1 } : e.it)}\n`);
-      if (++i % 200 === 0) await new Promise((r) => setTimeout(r, 15));
+      if (++i % 200 === 0) await new Promise((r) => setTimeout(r, 5));
     }
     gz.end();
     await done;

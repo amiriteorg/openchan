@@ -1219,7 +1219,7 @@ html.on-canvas .main { padding: 0; max-width: none; }
 /* ---------- For you: tune, why ---------- */
 .seg.three { grid-template-columns: repeat(3, 1fr); }
 .seg button:disabled { opacity: 0.45; cursor: default; }
-.modal .tune > .dim { margin: 0 0 4px; font-size: 13px; }
+.tune > .dim { margin: 0 0 4px; font-size: 13px; }
 .tune .chips.wrap { gap: 6px; }
 .tune .menu-sep { margin: 16px 0 6px; }
 .tune .switch-row > span:first-child { display: grid; gap: 1px; }
@@ -1424,6 +1424,6 @@ button.file-card:hover { background: var(--line); }
 .connect-list { margin: 0 0 14px; padding-left: 18px; line-height: 1.7; }
 
 /* Tune is there on every screen size (Filters only folds on phones) */
-.tune.chip { display: inline-flex; flex: none; margin: 0 0 0 6px; }
-@media (max-width: 760px) { .topics-bar.with-toggle .filters-toggle.tune { margin: 0 6px 0 0; } }
+.tune-btn { flex: none; margin-left: 6px; }
+@media (max-width: 760px) { .tune-btn { width: 36px; height: 36px; margin: 0 6px 0 0; padding: 0; justify-content: center; } }
 .one-app { padding-top: 12px; }

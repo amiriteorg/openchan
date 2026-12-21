@@ -280,6 +280,15 @@ export function Feed({ q }: { q?: string }) {
           setBusy(false);
         });
     steps
+      .then(async (r) => {
+        // a rare search whose answer is still being dug up: ask again rather than say "nothing"
+        for (let i = 0; i < 3 && r.short && g === gen.current; i++) {
+          if (r.pins.length) addPins(r.pins);
+          await new Promise((x) => setTimeout(x, 2500 + i * 1500));
+          r = await searchPage(query, 1, mature, showAi, filters);
+        }
+        return r;
+      })
       .then(({ pins: s, related: rel, origin: o, apps: a }) => {
         if (g !== gen.current) return;
         setRelated(!similar && !match && !TOPICS.includes(query) ? rel : []);
@@ -414,7 +423,7 @@ export function Feed({ q }: { q?: string }) {
           ))}
         </ScrollRow>
         {home && (
-          <button className="chip filters-toggle tune" onClick={() => setTuning(true)} aria-label="Tune what For you shows" title="Tune what For you shows">
+          <button className="chip tune-btn" onClick={() => setTuning(true)} aria-label="Tune what For you shows" title="Tune what For you shows">
             <Sparkles size={15} />
             <span className="ft-label">Tune</span>
           </button>

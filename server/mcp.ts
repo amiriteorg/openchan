@@ -115,7 +115,13 @@ function tools(d: McpDeps): Tool[] {
         for (const k of ['color', 'shape', 'kind', 'from', 'sort']) if (str(a, k, 20)) f.set(k, str(a, k, 20));
         if (a.large_only === true) f.set('hd', '1');
         const mature = a.adult === true;
-        const r = await d.search(need(str(a, 'query', 120), 'query'), int(a, 'page', 1, 1, 8), mature, f, a.include_ai !== true);
+        const ask = () => d.search(need(str(a, 'query', 120), 'query'), int(a, 'page', 1, 1, 8), mature, f, a.include_ai !== true);
+        let r = await ask();
+        // came out short while still looking: once more, a little later (short pages aren't kept)
+        if (r.partial && r.results.length < 8) {
+          await new Promise((x) => setTimeout(x, 6000));
+          r = await ask();
+        }
         return { data: { results: d.serve(r.results, mature).slice(0, int(a, 'limit', 20, 1, 60)).map(brief), related: r.related?.map((x) => x.q) } };
       },
     },

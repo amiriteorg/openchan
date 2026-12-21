@@ -41,6 +41,7 @@ process.title = 'openchan-api';
 const { apiMiddleware } = await import('./api');
 const { adultIndex, indexStore } = await import('./indexStore');
 const { publicStore } = await import('./publicStore');
+const { savePools } = await import('./foryouApi');
 
 const HOST = process.env.OPENCHAN_API_HOST || '127.0.0.1';
 const PORT = Number(process.env.OPENCHAN_API_PORT) || 4174;
@@ -107,7 +108,9 @@ function shutdown(sig: string) {
     }
     process.exit(code);
   };
-  server.close(() => done(0));
+  // the home feed's pool, so the next start has it at once
+  const pools = Promise.race([savePools().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
+  server.close(() => void pools.then(() => done(0)));
   server.closeIdleConnections();
   setTimeout(() => {
     server.closeAllConnections();

@@ -380,7 +380,12 @@ export async function indexForQuery(query: string, page: number, mature: boolean
   const words = query.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 1).length;
   // sorted by date or size, pictures that only half match don't belong among those that do
   if (words < 2 || sort || exact.items.length >= PAGE_FROM_INDEX) return exact.items as IndexedImage[];
-  const loose = await store.searchAsync({ ...base, any: true, notAll: true, offset: Math.max(0, start - exact.total), limit: PAGE_FROM_INDEX - exact.items.length });
+  // the looser half ranks far more pictures: a slow one mustn't hold up the exact matches
+  const loose = await withDeadline(
+    store.searchAsync({ ...base, any: true, notAll: true, offset: Math.max(0, start - exact.total), limit: PAGE_FROM_INDEX - exact.items.length }),
+    exact.items.length ? 2500 : 20_000,
+    'loose matches',
+  ).catch(() => ({ items: [] as IndexedImage[] }));
   const ids = new Set(exact.items.map((i) => i.id));
   return [...exact.items, ...loose.items.filter((i) => !ids.has(i.id))] as IndexedImage[];
 }
@@ -687,8 +692,9 @@ async function search(
     try {
       // a cold index (its pages not in memory yet) can take seconds: the page goes out with the
       // live half rather than wait, and the index half is ready for the next ask
+      // (with a colour filter the index is all there is: an empty page would be a lie, so it waits)
       // (the quick half is only worth sending quickly: past 700 ms the app may as well take the full page)
-      const raw = await withDeadline(indexHalf, Math.max(300, t0 + (fast ? 700 : INDEX_DEADLINE_MS + 500) - Date.now()), 'index').catch(() => {
+      const raw = await withDeadline(indexHalf, Math.max(300, t0 + (!liveCanPass ? 9000 : fast ? 700 : INDEX_DEADLINE_MS + 500) - Date.now()), 'index').catch(() => {
         partial = true;
         return [] as IndexedImage[];
       });
@@ -755,6 +761,8 @@ async function search(
       mature,
       // with a colour or photo/graphic filter there are no live sources to wait for
       complete: !fast || !liveCanPass,
+      // something was still being looked up: a page that came out short is worth asking for again
+      partial: partial || undefined,
     };
     try {
       indexStore.prioritize(results.filter((r) => !(r as IndexedImage).quality).slice(0, 120).map((r) => r.id));
@@ -762,7 +770,7 @@ async function search(
       /* ignore */
     }
     const warm = page === 1 && !mature && !anyFilter && WARM_SET.has(query.toLowerCase().trim());
-    putSearch(key, response, warm ? WARM_TTL : partial ? 45_000 : undefined);
+    putSearch(key, response, warm ? WARM_TTL : partial ? (results.length < 12 ? 1500 : 45_000) : undefined);
     return response;
   })();
   inflight.set(key, job);
@@ -1070,7 +1078,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       const origin = found.origin && !itemBlocked(found.origin) ? (full ? found.origin : slimResult(found.origin)) : undefined;
       // the same for everyone who asks: browsers keep it briefly, the edge Worker for a minute
       // (an empty page may be a source hiccup, so that one is asked again)
-      if (results.length) res.setHeader('Cache-Control', 'public, max-age=30');
+      if (results.length > 11 || (results.length && !found.partial)) res.setHeader('Cache-Control', 'public, max-age=30');
       const apps = page === 1 ? appsFor(q) : [];
       if (apps.length) warmApps(apps);
       sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult), apps: apps.length ? apps.map(appCard) : undefined });
@@ -1096,6 +1104,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
         return !filterKey(f) || passesFilters(it, f);
       },
       warm: warmResultImages,
+      topic: async (mature) => {
+        const t = WARM_TOPICS[Math.floor(Math.random() * WARM_TOPICS.length)];
+        const r = await search(t, 1, mature, false, SEARCH_DEADLINE_MS, true).catch(() => null);
+        return r?.results ?? [];
+      },
     });
     return true;
   }
