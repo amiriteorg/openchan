@@ -55,6 +55,9 @@ const inflight = new Map<string, Promise<SearchResponse>>();
 const SEARCH_TTL = 10 * 60 * 1000;
 /** federated search answers within this budget; slower sources land in the index */
 const SEARCH_DEADLINE_MS = Number(process.env.SEARCH_DEADLINE_MS || 2500);
+/** The most a page waits for the index's half (it keeps working, and the next ask gets it). */
+const INDEX_DEADLINE_MS = Number(process.env.INDEX_DEADLINE_MS || 2000);
+const indexHalfInflight = new Map<string, Promise<IndexedImage[]>>();
 const SEARCH_CACHE_MAX = 140;
 
 function getSearch(key: string): SearchResponse | undefined {
@@ -579,40 +582,58 @@ async function search(
       let raw: IndexedImage[];
       if (memo && Date.now() - memo.at < 60_000) raw = memo.rows;
       else {
-        raw = topic
-          ? (await indexStore.searchAsync({
-              tag: topic.id,
+        const remember = (rows: IndexedImage[]) => {
+          indexHalfCache.set(rawKey, { at: Date.now(), rows });
+          while (indexHalfCache.size > 60) indexHalfCache.delete(indexHalfCache.keys().next().value as string);
+        };
+        // the quick half and the full page asking at once share one computation
+        let work = indexHalfInflight.get(rawKey);
+        if (!work) {
+          work = (async () => {
+            let raw: IndexedImage[];
+          raw = topic
+            ? (await indexStore.searchAsync({
+                tag: topic.id,
+                mature,
+                hideAi,
+                ...indexFilters(filters),
+                minQuality: 55,
+                sort: 'quality',
+                limit: PAGE_FROM_INDEX,
+                offset: (page - 1) * PAGE_FROM_INDEX,
+              })).items
+            : await indexForQuery(words, page, mature, hideAi, filters);
+          // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
+          // their own index words always get half their page that way; others only when tags run short
+          if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
+          if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
+            // a few distinctive words, not every term: an OR over very common words would scan half the index
+            const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
+            const more = (await indexStore.searchAsync({
+              q: words,
+              any: true,
               mature,
               hideAi,
               ...indexFilters(filters),
-              minQuality: 55,
+              // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
               sort: 'quality',
-              limit: PAGE_FROM_INDEX,
-              offset: (page - 1) * PAGE_FROM_INDEX,
-            })).items
-          : await indexForQuery(words, page, mature, hideAi, filters);
-        // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
-        // their own index words always get half their page that way; others only when tags run short
-        if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
-        if (topic && raw.length < PAGE_FROM_INDEX / 2 + (topic.indexWords ? 1 : 0)) {
-          // a few distinctive words, not every term: an OR over very common words would scan half the index
-          const words = topic.indexWords ?? [topic.query ?? topic.id, ...topic.terms.filter((t) => !t.includes(' ')).slice(0, 5)].join(' ');
-          const more = (await indexStore.searchAsync({
-            q: words,
-            any: true,
-            mature,
-            hideAi,
-            ...indexFilters(filters),
-            // most pictures aren't quality-checked yet: rank checked ones first rather than requiring it
-            sort: 'quality',
-            limit: PAGE_FROM_INDEX - raw.length,
-            offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
-          })).items;
-          const ids = new Set(raw.map((i) => i.id));
-          raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
+              limit: PAGE_FROM_INDEX - raw.length,
+              offset: (page - 1) * (topic.indexWords ? PAGE_FROM_INDEX / 2 : PAGE_FROM_INDEX),
+            })).items;
+            const ids = new Set(raw.map((i) => i.id));
+            raw = [...raw, ...more.filter((i) => !ids.has(i.id))];
+          }
+            return raw;
+          })();
+          indexHalfInflight.set(rawKey, work);
+          void work.then(remember, () => {}).finally(() => indexHalfInflight.delete(rawKey));
         }
-        indexHalfCache.set(rawKey, { at: Date.now(), rows: raw });
-        while (indexHalfCache.size > 60) indexHalfCache.delete(indexHalfCache.keys().next().value as string);
+        // a cold index (its pages not in memory yet) can take seconds: the page goes out with the
+        // live half rather than wait, and the index half is ready for the next ask
+        raw = await withDeadline(work, INDEX_DEADLINE_MS, 'index').catch(() => {
+          partial = true;
+          return [] as IndexedImage[];
+        });
       }
       const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
       local = gate(
@@ -626,9 +647,16 @@ async function search(
     // 18+ on: the separate adult index joins the page (never otherwise)
     if (mature) {
       try {
-        const adultRaw = topic
-          ? (await adultIndex.searchAsync({ tag: topic.id, mature: true, hideAi, ...indexFilters(filters), limit: 60, offset: (page - 1) * 60 })).items
-          : (await indexForQuery(words, page, true, hideAi, filters, adultIndex)).slice(0, 60);
+        const adultRaw = await withDeadline(
+          topic
+            ? adultIndex.searchAsync({ tag: topic.id, mature: true, hideAi, ...indexFilters(filters), limit: 60, offset: (page - 1) * 60 }).then((r) => r.items)
+            : indexForQuery(words, page, true, hideAi, filters, adultIndex).then((r) => r.slice(0, 60)),
+          INDEX_DEADLINE_MS,
+          'adult index',
+        ).catch(() => {
+          partial = true;
+          return [] as IndexedImage[];
+        });
         const have = new Set([...fresh, ...local].flatMap((i) => identityKeys(i)));
         const adult = gate(
           adultRaw.filter((i) => !identityKeys(i).some((k) => have.has(k)) && !forbiddenAdult(i)),

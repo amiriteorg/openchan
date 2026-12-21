@@ -1086,9 +1086,10 @@ export class IndexStore {
     this.ensureLoaded();
     if (this.readers) {
       try {
-        return await this.readers.run<IndexSearchResponse>('search', [params], 8000);
+        return await this.readers.run<IndexSearchResponse>('search', [params], 30_000);
       } catch (err) {
-        // timed out: the page goes out without the index's half rather than freeze every visitor
+        // a runaway query (its thread was replaced): never rerun here, where it would freeze every
+        // visitor (pages don't wait this long anyway: server/api.ts INDEX_DEADLINE_MS)
         if (slowReader(err)) return { items: [], total: 0 };
         console.error('[index] reader search failed, searching inline:', err instanceof Error ? err.message : err);
       }
