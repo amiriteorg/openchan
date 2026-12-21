@@ -635,7 +635,8 @@ async function search(
     try {
       // a cold index (its pages not in memory yet) can take seconds: the page goes out with the
       // live half rather than wait, and the index half is ready for the next ask
-      const raw = await withDeadline(indexHalf, Math.max(300, t0 + INDEX_DEADLINE_MS + (fast ? 0 : 500) - Date.now()), 'index').catch(() => {
+      // (the quick half is only worth sending quickly: past 700 ms the app may as well take the full page)
+      const raw = await withDeadline(indexHalf, Math.max(300, t0 + (fast ? 700 : INDEX_DEADLINE_MS + 500) - Date.now()), 'index').catch(() => {
         partial = true;
         return [] as IndexedImage[];
       });
