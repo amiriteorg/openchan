@@ -94,6 +94,9 @@ function tokenize(q: string): string[] {
  * for long words a prefix ("brutalist" finds "brutalism") — but never a bare
  * prefix on short words, so "red" doesn't find "Redlands".
  */
+/** A word in at least this many pictures takes the quick path in search(). */
+export const COMMON_DOCS = 250_000;
+
 export function ftsTerm(token: string): string {
   const f = termForms(token.replace(/"/g, ''));
   const parts = f.exact.map((w) => `"${w}"`);
@@ -163,6 +166,8 @@ export interface SearchParams {
   notAll?: boolean;
   mature?: boolean;
   source?: string;
+  /** any of these sources (the search filter "From") */
+  sources?: string[];
   tag?: string;
   query?: string;
   orientation?: 'landscape' | 'portrait' | 'square';
@@ -214,6 +219,11 @@ export class IndexStore {
 
   private get dbFile() {
     return this.file ?? path.join(dataDir(), 'index.db');
+  }
+
+  /** The Rules limit this index keeps to: the 18+ index has its own. */
+  get capRule(): 'index-cap' | 'adult-cap' {
+    return /index-adult/.test(path.basename(this.dbFile)) ? 'adult-cap' : 'index-cap';
   }
 
   ensureLoaded(): DatabaseSync {
@@ -391,7 +401,8 @@ export class IndexStore {
   /* ---------------- meta (crawler cursors etc.) ---------------- */
 
   getMeta<T>(k: string): T | undefined {
-    const row = this.st('SELECT v FROM meta WHERE k = ?').get(k) as { v: string } | undefined;
+    const noted = this.notes.get(k);
+    const row = noted !== undefined ? { v: noted } : (this.st('SELECT v FROM meta WHERE k = ?').get(k) as { v: string } | undefined);
     if (!row) return undefined;
     try {
       return JSON.parse(row.v) as T;
@@ -405,16 +416,54 @@ export class IndexStore {
   }
 
   /**
+   * A crawl cursor, written after every request: if the writer thread holds the database
+   * it's skipped at once (the next request writes it again) instead of holding the API's
+   * thread for the full busy wait. Dozens of lanes waiting up to 3 s each stalled every search.
+   */
+  noteMeta(k: string, v: unknown) {
+    // kept here and written together every few seconds: one short write instead of one per request
+    this.notes.set(k, JSON.stringify(v));
+    this.noteTimer ??= setTimeout(() => this.flushNotes(), 5000);
+    this.noteTimer.unref?.();
+  }
+  private notes = new Map<string, string>();
+  private noteTimer: ReturnType<typeof setTimeout> | undefined;
+  flushNotes() {
+    this.noteTimer = undefined;
+    if (!this.notes.size) return;
+    const batch = [...this.notes];
+    this.notes.clear();
+    let ok = false;
+    this.lenient(() => {
+      this.transaction(() => {
+        const st = this.st('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v');
+        for (const [k, v] of batch) st.run(k, v);
+      });
+      ok = true;
+    }, true);
+    // busy: kept for the next round (unless a newer value came meanwhile)
+    if (!ok) {
+      for (const [k, v] of batch) if (!this.notes.has(k)) this.notes.set(k, v);
+      this.noteTimer = setTimeout(() => this.flushNotes(), 5000);
+      this.noteTimer.unref?.();
+    }
+  }
+
+  /**
    * Bookkeeping writes (crawl cursors, queue positions) that the next round writes again
    * anyway: if the writer thread holds the database past the wait, skip it rather than
    * throw into a crawl lane and stop it.
    */
-  private lenient(fn: () => void) {
+  private lenient(fn: () => void, quick = false) {
+    const db = quick && !this.writerConn && !this.readOnly ? this.db : null;
+    db?.exec('PRAGMA busy_timeout = 25');
     try {
       fn();
     } catch (err) {
       if ((err as { errcode?: number }).errcode !== 5) throw err;
-      console.error('[index] busy, bookkeeping write skipped');
+      if (!quick) console.error('[index] busy, bookkeeping write skipped');
+    } finally {
+      db?.exec('PRAGMA busy_timeout = 3000');
     }
   }
 
@@ -440,7 +489,7 @@ export class IndexStore {
   }
 
   queueUpdate(src: string, key: string, page: number, done: boolean) {
-    this.lenient(() => this.st('UPDATE crawl_queue SET page = ?, state = ? WHERE src = ? AND key = ?').run(page, done ? 1 : 0, src, key));
+    this.lenient(() => this.st('UPDATE crawl_queue SET page = ?, state = ? WHERE src = ? AND key = ?').run(page, done ? 1 : 0, src, key), true);
   }
 
   queueCounts(src: string): { todo: number; done: number } {
@@ -647,59 +696,89 @@ export class IndexStore {
    * rate their own pictures (museums, archives), an 18+ mark that came only
    * from our words is also taken back when the words no longer say so.
    */
+  /**
+   * Judge every stored picture again (server/contentSweep.ts). Reading a 25 GB table
+   * is disk work: on the writer thread when there is one, a batch at a time between
+   * its other jobs, so the API's thread never waits on it.
+   */
   async sweep(opts: { unmark?: boolean; onProgress?: (s: SweepState) => void } = {}): Promise<SweepState> {
     this.ensureLoaded();
-    const yieldNow = () => new Promise<void>((r) => setImmediate(r));
-    const total = this.size;
-    const st: SweepState = { running: true, startedAt: Date.now(), checked: 0, total, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
+    if (this.writer) {
+      const st0: SweepState = { running: true, startedAt: Date.now(), checked: 0, total: this.size, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
+      this.sweepState = st0;
+      try {
+        const st = await this.writer.run<SweepState>('sweep', { unmark: opts.unmark }, (p) => {
+          this.sweepState = p as SweepState;
+          opts.onProgress?.(p as SweepState);
+        });
+        this.sweepState = st;
+        this.statsCache = null;
+        return st;
+      } catch (err) {
+        console.error('[index] writer sweep failed, sweeping here:', err instanceof Error ? err.message : err);
+      }
+    }
+    const st: SweepState = { running: true, startedAt: Date.now(), checked: 0, total: this.size, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
     this.sweepState = st;
     let after = 0;
     try {
       for (;;) {
-        const rows = this.st('SELECT rid, data FROM items WHERE rid > ? ORDER BY rid LIMIT 1000').all(after) as Row[];
-        if (!rows.length) break;
-        this.transaction(() => {
-          for (const r of rows) {
-            after = r.rid;
-            st.checked++;
-            const it = JSON.parse(r.data) as IndexedImage;
-            let next: IndexedImage = it;
-            let forbidden = false;
-            // warnings stored before they were marked as ours: our labels, or a source that never warns
-            if (it.warning && !it.warnedByWords && (UNRATED_SOURCES.has(it.source) || OWN_WARNING_LABELS.has(it.warning))) next = { ...it, warnedByWords: true };
-            if (opts.unmark !== false && it.mature && UNRATED_SOURCES.has(it.source)) {
-              // our own earlier verdict: judge afresh
-              const fresh = judge({ ...next, mature: undefined, tags: (it.tags ?? []).filter((t) => t !== 'nsfw' && t !== 'adult') });
-              forbidden = fresh.forbidden;
-              if (!fresh.mature && !forbidden) {
-                next = { ...next, mature: undefined, tags: (it.tags ?? []).filter((t) => t !== 'nsfw' && t !== 'adult') };
-                st.unmarked++;
-              }
-            }
-            const t = tagContent(next);
-            if (forbidden || t.forbidden) {
-              this.remove(r.rid);
-              st.removed++;
-              continue;
-            }
-            if (t.item.mature && !it.mature) st.mature++;
-            if (t.item.warning && !it.warning) st.warned++;
-            if (!t.item.warning && it.warning) st.unwarned++;
-            if (t.item !== it) this.update(r.rid, it, t.item);
-          }
-        });
+        const next = this.sweepBatch(after, st, opts);
+        if (next === null) break;
+        after = next;
         opts.onProgress?.(st);
-        await yieldNow();
+        await new Promise<void>((r) => setTimeout(r, 15));
       }
     } finally {
-      st.running = false;
-      st.finishedAt = Date.now();
-      this.statsCache = null;
-      if (st.removed) hit('minors', st.removed);
-      if (st.warned) hit('graphic-words', st.warned);
-      this.setMeta('contentSweep', { ...st, version: CONTENT_RULES_VERSION });
+      this.finishSweep(st);
     }
     return st;
+  }
+
+  /** One batch of the sweep, from just past `after`: the last rid it read, or null at the end. */
+  sweepBatch(after: number, st: SweepState, opts: { unmark?: boolean } = {}): number | null {
+    const rows = this.st('SELECT rid, data FROM items WHERE rid > ? ORDER BY rid LIMIT 200').all(after) as Row[];
+    if (!rows.length) return null;
+    this.transaction(() => {
+      for (const r of rows) {
+        after = r.rid;
+        st.checked++;
+        const it = JSON.parse(r.data) as IndexedImage;
+        let next: IndexedImage = it;
+        let forbidden = false;
+        // warnings stored before they were marked as ours: our labels, or a source that never warns
+        if (it.warning && !it.warnedByWords && (UNRATED_SOURCES.has(it.source) || OWN_WARNING_LABELS.has(it.warning))) next = { ...it, warnedByWords: true };
+        if (opts.unmark !== false && it.mature && UNRATED_SOURCES.has(it.source)) {
+          // our own earlier verdict: judge afresh
+          const fresh = judge({ ...next, mature: undefined, tags: (it.tags ?? []).filter((t) => t !== 'nsfw' && t !== 'adult') });
+          forbidden = fresh.forbidden;
+          if (!fresh.mature && !forbidden) {
+            next = { ...next, mature: undefined, tags: (it.tags ?? []).filter((t) => t !== 'nsfw' && t !== 'adult') };
+            st.unmarked++;
+          }
+        }
+        const t = tagContent(next);
+        if (forbidden || t.forbidden) {
+          this.remove(r.rid);
+          st.removed++;
+          continue;
+        }
+        if (t.item.mature && !it.mature) st.mature++;
+        if (t.item.warning && !it.warning) st.warned++;
+        if (!t.item.warning && it.warning) st.unwarned++;
+        if (t.item !== it) this.update(r.rid, it, t.item);
+      }
+    });
+    return after;
+  }
+
+  finishSweep(st: SweepState) {
+    st.running = false;
+    st.finishedAt = Date.now();
+    this.statsCache = null;
+    if (st.removed) hit('minors', st.removed);
+    if (st.warned) hit('graphic-words', st.warned);
+    this.setMeta('contentSweep', { ...st, version: CONTENT_RULES_VERSION });
   }
 
   sweepState: SweepState | null = null;
@@ -735,11 +814,11 @@ export class IndexStore {
           return false;
         }
         // past the cap the oldest go, a few hundred at a time (never one long stall)
-        const cap = ruleNum('index-cap');
+        const cap = ruleNum(this.capRule);
         if (this.size > cap) {
           const n = Math.min(this.size - cap + 20, 300);
           this.pruneOldest(n);
-          hit('index-cap', n);
+          hit(this.capRule, n);
         }
         const entry: IndexedImage = {
           ...withTopics(item),
@@ -1002,6 +1081,10 @@ export class IndexStore {
       where.push('i.source = ?');
       args.push(params.source);
     }
+    if (params.sources?.length) {
+      where.push(`i.source IN (${params.sources.map(() => '?').join(',')})`);
+      args.push(...params.sources);
+    }
     if (params.query) {
       where.push('i.rid IN (SELECT rid FROM item_queries WHERE qkey = ?)');
       args.push(normalizeQueryKey(params.query));
@@ -1031,16 +1114,20 @@ export class IndexStore {
       // rows are read. Joining every match (80,000 for a few common words) read that many
       // 3 KB records off disk: seconds per page.
       pool = sort === 'relevance' && !params.exhaustive ? Math.min(6000, Math.max(1500, (offset + limit) * 4)) : 0;
-      if (pool) from = `(SELECT rowid AS r, bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) AS b FROM fts WHERE fts MATCH ? ORDER BY b LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
+      // a very common word ("portrait": 1.5 million pictures) makes the text index score every
+      // match before it can pick the best (seconds, and more as the index grows): take the newest
+      // few thousand that say it in their title instead, best pictures first
+      const common = !!pool && !params.any && !params.prefix && this.isCommon(tokens);
+      if (common) from = `(SELECT rowid AS r, 0 AS b FROM fts WHERE fts MATCH ? ORDER BY rowid DESC LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
+      else if (pool) from = `(SELECT rowid AS r, bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) AS b FROM fts WHERE fts MATCH ? ORDER BY b LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
       else {
         from = 'fts JOIN items i ON i.rid = fts.rowid';
         where.unshift('fts MATCH ?');
       }
       // precise words first; a half-typed word ("typo") falls back to a prefix match below
       const terms = params.prefix ? tokens.map((t) => `"${t.replace(/"/g, '')}"*`) : tokens.map(ftsTerm);
-      fromArgs.push(
-        params.any && params.notAll && terms.length > 1 ? `(${terms.join(' OR ')}) NOT (${terms.join(' AND ')})` : terms.join(params.any ? ' OR ' : ' AND '),
-      );
+      const match = params.any && params.notAll && terms.length > 1 ? `(${terms.join(' OR ')}) NOT (${terms.join(' AND ')})` : terms.join(params.any ? ' OR ' : ' AND ');
+      fromArgs.push(common ? `{title}: (${match})` : match);
       // per candidate, a point lookup in the tag index (never the whole list of a common tag)
       for (const t of tag ? [tag, ...filterTags] : filterTags) {
         where.push('EXISTS (SELECT 1 FROM item_tags x WHERE x.tag = ? AND x.rid = i.rid)');
@@ -1094,6 +1181,8 @@ export class IndexStore {
       // the best few thousand ran out under the filters (18+, duplicates, AI, colour…) while
       // the words match more: rank them all after all
       if (pool && rows.length < limit) {
+        // (a common word's title-only pool came up short: its matches elsewhere, ranked, after all)
+        if (from.includes('0 AS b')) return this.search({ ...params, exhaustive: true });
         const more = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM fts WHERE fts MATCH ? LIMIT ${pool + 1})`).get(fromArgs[0]) as { n: number }).n;
         if (more > pool) return this.search({ ...params, exhaustive: true });
       }
@@ -1144,6 +1233,32 @@ export class IndexStore {
       .slice(0, limit)
       .map(([q, n]) => ({ q, n }));
   }
+
+  /** Words in so many pictures that ranking all their matches is slow (see search()). */
+  private commonCache = new Map<string, { at: number; n: number }>();
+  isCommon(tokens: string[]): boolean {
+    if (!tokens.length) return false;
+    let least = Infinity;
+    for (const t of tokens) {
+      let c = this.commonCache.get(t);
+      if (!c || Date.now() - c.at > 3_600_000) {
+        let n = 0;
+        try {
+          n = (this.st('SELECT doc FROM fts_v WHERE term = ?').get(t) as { doc: number } | undefined)?.doc ?? 0;
+        } catch {
+          /* no vocabulary table (older database): treat as rare */
+        }
+        c = { at: Date.now(), n };
+        this.commonCache.set(t, c);
+        if (this.commonCache.size > 5000) this.commonCache.delete(this.commonCache.keys().next().value as string);
+      }
+      // all words must match: the rarest decides how many there are
+      least = Math.min(least, c.n);
+    }
+    return least >= (this.commonDocs ?? COMMON_DOCS);
+  }
+  /** tests lower the bar */
+  commonDocs?: number;
 
   /** How many items contain each word (from the full-text index itself). */
   docFreq(terms: string[]): Map<string, number> {
@@ -1225,7 +1340,10 @@ export class IndexStore {
    */
   async rebuildDupes(onProgress?: (done: number, total: number) => void): Promise<number> {
     this.ensureLoaded();
-    const yieldNow = () => new Promise<void>((r) => setImmediate(r));
+    // small batches with a breath between them: a sweep of millions of pictures runs on the
+    // API's thread for half an hour, and searches must stay quick meanwhile (1,000 at a time
+    // held the event loop ~250 ms a batch)
+    const yieldNow = () => new Promise<void>((r) => setTimeout(r, 15));
     // 1. read hashes and scores of every probed item
     const hashes = new Map<number, { h: string; score: number; id: string }>();
     let after = 0;
@@ -1571,6 +1689,11 @@ export class IndexStore {
   }
 
   close() {
+    try {
+      this.flushNotes();
+    } catch {
+      /* closing anyway */
+    }
     const w = this.checkpointer;
     this.checkpointer = null;
     void w?.terminate();

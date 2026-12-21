@@ -500,7 +500,12 @@ async function fetchRaw(raw: string, opts: { referer?: string }): Promise<RawRes
         stats.upstreamFailures++;
         return { ok: false, status: res.status === 404 ? 404 : 502, message: `Upstream ${res.status}` };
       }
-      const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      let type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      // some image servers (Mia's S3 bucket) send no type at all: go by the file's extension
+      if (!type || type === 'application/octet-stream' || type === 'binary/octet-stream') {
+        const ext = /\.(jpe?g|png|gif|webp)$/i.exec(new URL(raw).pathname)?.[1]?.toLowerCase();
+        if (ext) type = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+      }
       if (!type.startsWith('image/')) {
         try {
           await res.body?.cancel();

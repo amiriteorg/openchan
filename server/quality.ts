@@ -139,12 +139,14 @@ export async function analyze(
   const grid = gridOrigin(item);
   void seedVariant(grid.url, grid.any, buf, `image/${meta.format ?? 'jpeg'}`, GRID_WIDTH).catch(() => false);
 
-  const base = sharp(buf, { failOn: 'none', animated: false, limitInputPixels: 268_000_000 }).rotate();
+  // a fresh pipeline per copy, not base.clone(): sharp's clone() deep-copies its options,
+  // the downloaded file included, on the API's thread (a tenth of its time on production)
+  const base = () => sharp(buf, { failOn: 'none', animated: false, limitInputPixels: 268_000_000 }).rotate();
   const [grey, small, hashPx, stats] = await Promise.all([
-    base.clone().resize(512, 512, { fit: 'inside', withoutEnlargement: true }).greyscale().raw().toBuffer({ resolveWithObject: true }),
-    base.clone().resize(96, 96, { fit: 'inside' }).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
-    base.clone().resize(9, 8, { fit: 'fill' }).greyscale().raw().toBuffer(),
-    base.clone().stats(),
+    base().resize(512, 512, { fit: 'inside', withoutEnlargement: true }).greyscale().raw().toBuffer({ resolveWithObject: true }),
+    base().resize(96, 96, { fit: 'inside' }).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
+    base().resize(9, 8, { fit: 'fill' }).greyscale().raw().toBuffer(),
+    base().stats(),
   ]);
 
   // sharpness: Laplacian variance on a ≤512 px greyscale copy

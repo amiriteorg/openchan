@@ -6,6 +6,7 @@ import { ARENA_CHANNELS, getSourceInfos, runSources } from './sources';
 import { ARENA_API, arenaHeaders, arenaImage, channelsIn, type V3Page } from './arena';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { fetchJson, withDeadline } from './util';
+import { adultWalks, type Walk } from './walks';
 
 /** Longest a lane waits on one request before treating it as hung and moving on. */
 const LANE_DEADLINE_MS = 90_000;
@@ -59,7 +60,29 @@ const LANES: LaneDef[] = [
   { id: 'pexels', gap: 20_000, pages: 3, perPage: 0 },
   { id: 'pixabay', gap: 4000, pages: 3, perPage: 0 },
   { id: 'unsplash', gap: 75_000, pages: 1, perPage: 0 },
+  // illustration boards (safe-rated only here; the 18+ crawl reads their rated posts)
+  // (not Danbooru: its host is on the adult list, so all of it is 18+ and the 18+ crawl reads it)
+  { id: 'safebooru', gap: 2500, pages: 5, perPage: 100 },
+  { id: 'konachan', gap: 3000, pages: 3, perPage: 100 },
+  // nature records: iNaturalist asks for about one request a second at most; this is far below
+  { id: 'inaturalist', gap: 15_000, pages: 2, perPage: 100 },
+  // corners: a museum, painting and 3D archives, concept art, fandom boards, a 4chan archive
+  { id: 'mia', gap: 1500, pages: 5, perPage: 100 },
+  { id: 'wikiart', gap: 4000, pages: 4, perPage: 0 },
+  { id: 'sketchfab', gap: 2000, pages: 8, perPage: 24 },
+  { id: 'artstation', gap: 3000, pages: 5, perPage: 50 },
+  { id: 'derpibooru', gap: 2500, pages: 6, perPage: 50 },
+  { id: 'furbooru', gap: 2500, pages: 6, perPage: 50 },
+  { id: 'desuarchive', gap: 8000, pages: 10, perPage: 0 },
+  // keyed: a lane only runs once the key is set in Admin → Sources
+  { id: 'digitalnz', gap: 1500, pages: 10, perPage: 100 },
+  { id: 'smithsonian', gap: 4000, pages: 5, perPage: 100 },
 ];
+
+/** How often finished lanes get new terms, how many at a time, and from how many of the index's top tags. */
+const GROW_CHECK_MS = 10 * 60_000;
+const GROW_BATCH = 1500;
+const GROW_POOL = 40_000;
 
 const SOCIAL: WebSourceId[] = ['mastodon', 'pixelfed', 'misskey', 'bluesky', 'lemmy', 'arena'];
 const SOCIAL_ROUND_MS = 30 * 60 * 1000;
@@ -126,7 +149,19 @@ interface CrawlProfile {
   /** grow the vocabulary from the index's own tags (main only) */
   grows: boolean;
   defaultTarget: number;
+  /** whole boards read in id order, no vocabulary needed (server/walks.ts) */
+  walks?: () => Walk[];
 }
+
+/** Where a walk is: just older than `before`; `fresh` while re-reading the newest posts after a finished walk. */
+interface WalkCursor {
+  before?: number;
+  done?: boolean;
+  doneAt?: number;
+  fresh?: boolean;
+}
+/** A finished walk reads the newest posts again this often (until it reaches ones it has). */
+const WALK_REFRESH_MS = 6 * 3_600_000;
 
 class BulkCrawler {
   private readonly profile: CrawlProfile;
@@ -149,7 +184,7 @@ class BulkCrawler {
 
   /** A goal never goes past the index cap (the crawl would only churn: add one, drop the oldest). */
   private clampTarget(n: unknown): number {
-    return Math.min(Math.max(Math.round(Number(n)) || this.profile.defaultTarget, 1000), ruleNum('index-cap'));
+    return Math.min(Math.max(Math.round(Number(n)) || this.profile.defaultTarget, 1000), ruleNum(this.store.capRule));
   }
 
   getState() {
@@ -159,7 +194,7 @@ class BulkCrawler {
     return {
       running: this.running,
       target: this.target,
-      cap: ruleNum('index-cap'),
+      cap: ruleNum(this.store.capRule),
       diskLow: diskLow(),
       size,
       startedAt: this.startedAt,
@@ -197,12 +232,19 @@ class BulkCrawler {
     this.lanes.clear();
     this.store.setMeta('bulk:wanted', { running: true, target: this.target });
     this.ensureLanes();
+    for (const w of this.profile.walks?.() ?? []) void this.runWalk(w);
     if (this.profile.social) {
       void this.runSocial();
       void this.runArena();
     }
-    // lanes that had already finished get new terms from the index
-    if ([...this.lanes.values()].some((l) => l.done)) setTimeout(() => this.growVocab(), 60_000);
+    // lanes that finish get new terms from the index: checked now and then for as long as the crawl runs
+    // (a lane that ran dry between two grows used to wait for another lane to finish before it got any)
+    const tick = () => {
+      if (!this.running) return;
+      if ([...this.lanes.values()].some((l) => l.done && !l.id.startsWith('walk:'))) this.growVocab();
+      setTimeout(tick, GROW_CHECK_MS).unref?.();
+    };
+    setTimeout(tick, 60_000).unref?.();
     return { ok: true };
   }
 
@@ -227,16 +269,16 @@ class BulkCrawler {
    * append-only, so every lane's cursor stays where it was.
    */
   growVocab() {
-    if (!this.profile.grows || !ruleOn('grow-vocabulary') || !this.running || Date.now() - this.lastGrow < 30 * 60_000) return;
+    if (!this.profile.grows || !ruleOn('grow-vocabulary') || !this.running || Date.now() - this.lastGrow < GROW_CHECK_MS - 5000) return;
     this.lastGrow = Date.now();
     const seen = new Set(this.vocab.map((q) => q.toLowerCase()));
     const fresh: string[] = [];
-    for (const { tag } of this.store.topTags(8000)) {
+    for (const { tag } of this.store.topTags(GROW_POOL)) {
       const t = crawlableTag(tag);
       if (!t || seen.has(t)) continue;
       seen.add(t);
       fresh.push(t);
-      if (fresh.length >= 400) break;
+      if (fresh.length >= GROW_BATCH) break;
     }
     if (!fresh.length) return;
     this.store.setMeta('bulk:autoVocab', [...(this.store.getMeta<string[]>('bulk:autoVocab') ?? []), ...fresh]);
@@ -308,7 +350,7 @@ class BulkCrawler {
       hit('disk-reserve');
       return true;
     }
-    return this.store.size >= Math.min(this.target, ruleNum('index-cap'));
+    return this.store.size >= Math.min(this.target, ruleNum(this.store.capRule));
   }
 
   /**
@@ -492,7 +534,7 @@ class BulkCrawler {
         lane.qi++;
         lane.page = 1;
       }
-      this.store.setMeta(`bulk:${def.id}`, { qi: lane.qi, page: lane.page } satisfies Cursor);
+      this.store.noteMeta(`bulk:${def.id}`, { qi: lane.qi, page: lane.page } satisfies Cursor);
       if (lane.qi >= this.vocab.length) {
         lane.done = true;
         // out of terms: grow the vocabulary from the index (this lane restarts with the rest)
@@ -500,6 +542,62 @@ class BulkCrawler {
       }
     }
     this.maybeFinish();
+  }
+
+  /** Read a whole board newest to oldest (server/walks.ts), then keep up with its new posts. */
+  private async runWalk(w: Walk) {
+    const metaKey = `walk:${w.id}`;
+    let cur = this.store.getMeta<WalkCursor>(metaKey) ?? {};
+    const lane: LaneState = {
+      id: w.id, label: w.label, qi: 0, page: 1, requests: 0, found: 0, added: 0, errors: 0, backoffUntil: 0, done: false,
+    };
+    this.lanes.set(w.id, lane);
+    const show = () => {
+      lane.current = cur.done ? 'read to the end · new posts later' : cur.fresh ? 'newest posts' : cur.before ? `posts before #${cur.before}` : 'from the newest';
+    };
+    show();
+    while (!this.stopRequested && !this.full) {
+      await this.sleep(Math.max(w.gap, lane.backoffUntil - Date.now()));
+      if (this.stopRequested) break;
+      lane.paused = lanePaused(this.profile.name === 'adult' ? `adult:${w.id}` : w.id);
+      if (lane.paused) {
+        await this.sleep(5000);
+        continue;
+      }
+      if (cur.done) {
+        // read to the end: from the top again now and then, for what's new
+        if (Date.now() - (cur.doneAt ?? 0) < WALK_REFRESH_MS) {
+          await this.sleep(60_000);
+          continue;
+        }
+        cur = { fresh: true };
+      }
+      lane.requests++;
+      try {
+        lane.inflightSince = Date.now();
+        const out = await withDeadline(w.step(cur.before), LANE_DEADLINE_MS, w.id);
+        const added = out.items.length ? await this.ingest(out.items, '', lane.page) : 0;
+        lane.found += out.items.length;
+        lane.added += added;
+        lane.page++;
+        lane.qi++;
+        lane.lastError = undefined;
+        lane.errors = Math.max(0, lane.errors - 1);
+        // the end of the board, or (re-reading the newest) back among posts we have
+        if (!out.next || (cur.fresh && added === 0 && out.items.length > 0)) cur = { done: true, doneAt: Date.now() };
+        else cur = { ...cur, before: out.next };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'error';
+        lane.errors++;
+        lane.lastError = msg;
+        const wait = /HTTP 429/.test(msg) ? 10 * 60_000 : /timeout|timed out/.test(msg) ? 60_000 : 3 * 60_000;
+        lane.backoffUntil = Date.now() + Math.min(wait * Math.min(lane.errors, 4), 30 * 60_000);
+      } finally {
+        lane.inflightSince = undefined;
+      }
+      this.store.noteMeta(metaKey, cur);
+      show();
+    }
   }
 
   /** Hashtag timelines and Are.na channels: revisit every creative topic each round. */
@@ -535,9 +633,11 @@ class BulkCrawler {
   }
 
   private maybeFinish() {
-    const keyword = [...this.lanes.values()].filter((l) => !l.id.startsWith('social:'));
-    if (this.stopRequested || this.full || keyword.every((l) => l.done)) {
-      if (this.full || keyword.every((l) => l.done)) this.store.setMeta('bulk:wanted', { running: false, target: this.target });
+    const keyword = [...this.lanes.values()].filter((l) => !l.id.startsWith('social:') && !l.id.startsWith('walk:'));
+    // walks never run out (they keep up with new posts): a crawl with walks ends only when stopped or full
+    const outOfWords = keyword.every((l) => l.done) && !this.profile.walks;
+    if (this.stopRequested || this.full || outOfWords) {
+      if (this.full || outOfWords) this.store.setMeta('bulk:wanted', { running: false, target: this.target });
       this.stopRequested = true;
       this.running = false;
       for (const wake of this.sleepers) wake();
@@ -568,7 +668,7 @@ export const bulkCrawler = new BulkCrawler({
   vocab: bulkVocabulary,
   social: true,
   grows: true,
-  defaultTarget: 1_000_000,
+  defaultTarget: 15_000_000,
 });
 
 /**
@@ -579,7 +679,13 @@ export const bulkCrawler = new BulkCrawler({
  * when 18+ is on.
  */
 const ADULT_LANES: LaneDef[] = [
-  { id: 'danbooru', gap: 2500, pages: 5, perPage: 0 },
+  { id: 'danbooru', gap: 2500, pages: 5, perPage: 200 },
+  { id: 'e621', gap: 3000, pages: 5, perPage: 75 },
+  { id: 'yandere', gap: 3000, pages: 5, perPage: 100 },
+  { id: 'redgifs', gap: 3000, pages: 10, perPage: 80 },
+  { id: 'xbooru', gap: 3000, pages: 5, perPage: 100 },
+  { id: 'gelbooru', gap: 2000, pages: 10, perPage: 100 },
+  { id: 'rule34', gap: 2000, pages: 10, perPage: 100 },
   { id: 'wallhaven', gap: 2500, pages: 5, perPage: 24 },
   { id: 'openverse', gap: 20_000, pages: 4, perPage: 50 },
   { id: 'bluesky', gap: 5000, pages: 3, perPage: 100 },
@@ -595,5 +701,6 @@ export const adultCrawler = new BulkCrawler({
   vocab: adultVocabulary,
   social: false,
   grows: false,
-  defaultTarget: 500_000,
+  defaultTarget: 5_000_000,
+  walks: adultWalks,
 });

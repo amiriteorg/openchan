@@ -39,7 +39,7 @@ process.on('unhandledRejection', (err) => console.error('[unhandled rejection]',
 process.title = 'openchan-api';
 
 const { apiMiddleware } = await import('./api');
-const { indexStore } = await import('./indexStore');
+const { adultIndex, indexStore } = await import('./indexStore');
 const { publicStore } = await import('./publicStore');
 
 const HOST = process.env.OPENCHAN_API_HOST || '127.0.0.1';
@@ -96,6 +96,12 @@ function shutdown(sig: string) {
     try {
       indexStore.flush();
       indexStore.close();
+    } catch {
+      // ignore
+    }
+    try {
+      // the 18+ crawl's walk positions
+      adultIndex.close();
     } catch {
       // ignore
     }

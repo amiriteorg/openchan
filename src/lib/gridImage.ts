@@ -9,6 +9,8 @@
 export const ANY_HOST_SOURCES = new Set([
   'web', 'mastodon', 'pixelfed', 'lemmy', 'misskey',
   'fourchan', 'peertube', 'inaturalist', 'yandere', 'konachan', 'safebooru', 'e621', 'coub',
+  'mia', 'digitalnz', 'wikiart', 'sketchfab', 'artstation', 'derpibooru', 'furbooru', 'xbooru',
+  'gelbooru', 'rule34', 'redgifs', 'desuarchive',
 ]);
 
 /** Grid tiles: 360 for 1x screens, 720 for phones and retina screens (most visits). */

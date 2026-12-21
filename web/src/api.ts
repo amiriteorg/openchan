@@ -1,4 +1,5 @@
 import { imageKey, keysOf } from '../../src/lib/dedupe';
+import type { SourceGroupId } from '../../src/lib/sourceGroups';
 import { FULL_WIDTH, GRID_WIDTH, GRID_WIDTHS, fullOrigin, gridOrigin, originalOrigin, proxyPath } from '../../src/lib/gridImage';
 
 /* Data layer: one Pin shape for everything the grid shows, whether it comes
@@ -233,6 +234,8 @@ export interface Filters {
   shape?: 'portrait' | 'landscape' | 'square';
   hd?: boolean;
   kind?: 'photo' | 'graphic';
+  /** one group of sources only (src/lib/sourceGroups.ts) */
+  from?: SourceGroupId;
   /** Videos is on: clips join the feed (not a filter the row shows; it's a setting) */
   video?: boolean;
 }
@@ -243,7 +246,7 @@ export const COLOURS: { id: string; hex: string }[] = [
   { id: 'brown', hex: '#8b5e3c' }, { id: 'black', hex: '#161616' }, { id: 'white', hex: '#f4f4f2' }, { id: 'grey', hex: '#9a9a9a' },
 ];
 
-export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind].filter(Boolean).join('|');
+export const filtersKey = (f: Filters) => [f.color, f.shape, f.hd ? 'hd' : '', f.kind, f.from].filter(Boolean).join('|');
 
 export interface Related {
   label: string;
@@ -280,6 +283,7 @@ export function searchPage(q: string, page: number, mature: boolean, showAi = fa
   if (f.shape) p.set('shape', f.shape);
   if (f.hd) p.set('hd', '1');
   if (f.kind) p.set('kind', f.kind);
+  if (f.from) p.set('from', f.from);
   if (f.video) p.set('video', '1');
   const url = `/api/search?${p}`;
   const hit = pageCache.get(url);

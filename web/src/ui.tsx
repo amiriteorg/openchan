@@ -239,7 +239,7 @@ function SearchBox({ q, setQ }: { q: string; setQ: (v: string) => void }) {
           }
         }}
         placeholder="Search images"
-        title="Search (press / )"
+        title={'Search (press /). -word leaves a word out, "two words" keeps a phrase'}
         type="search"
         autoCapitalize="none"
         autoCorrect="off"

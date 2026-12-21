@@ -20,6 +20,7 @@ import {
 } from './util';
 import { ARENA_API, arenaHeaders, arenaImage, type V3Block, type V3Page } from './arena';
 import { coub, e621, fourchan, inaturalist, konachan, mimeOf, peertube, safebooru, yandere } from './moreSources';
+import { artstation, derpibooru, desuarchive, digitalnz, furbooru, gelbooru, mia, redgifs, rule34, sketchfab, smithsonian, wikiart, xbooru } from './cornerSources';
 
 export interface RunOpts {
   mature: boolean;
@@ -1226,33 +1227,34 @@ interface MetObject {
 const met: Adapter = async (query, page) => {
   const want = 10;
   const candidates = 28;
+  // the old /v1/search (every id at once) was retired on 2026-10-01; v1.1 pages with offset + limit
   const params = new URLSearchParams({
     q: query,
     hasImages: 'true',
     limit: String(candidates),
-    offset: String((page - 1) * want),
+    offset: String((page - 1) * candidates),
   });
   const search = await fetchJson<{ total?: number; objectIDs?: number[] }>(
     `https://collectionapi.metmuseum.org/public/collection/v1.1/search?${params.toString()}`,
   );
   const ids = (search.objectIDs ?? []).slice(0, candidates);
-  const objects = await Promise.all(
-    ids.map(async (id) => {
-      try {
-        const res = await fetch(
-          `https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`,
-          {
-            headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-            signal: AbortSignal.timeout(5000),
-          },
-        );
-        if (!res.ok) return null;
-        return (await res.json()) as MetObject;
-      } catch {
-        return null;
-      }
-    }),
-  );
+  const one = async (id: number): Promise<MetObject | null> => {
+    try {
+      const res = await fetch(`https://collectionapi.metmuseum.org/public/collection/v1/objects/${id}`, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as MetObject;
+    } catch {
+      return null;
+    }
+  };
+  // a few at a time, and only until a page is full: 28 at once tripped the Met's firewall (403s)
+  const objects: (MetObject | null)[] = [];
+  for (let i = 0; i < ids.length && objects.filter((o) => o?.primaryImageSmall).length < want; i += 7) {
+    objects.push(...(await Promise.all(ids.slice(i, i + 7).map(one))));
+  }
   const items: WebImage[] = [];
   for (const o of objects) {
     if (!o || !o.primaryImageSmall) continue;
@@ -2192,7 +2194,7 @@ const archive: Adapter = async (query, page, opts) => {
 /* Danbooru (keyless, huge tagged illustration index)                   */
 /* ------------------------------------------------------------------ */
 
-interface DanbooruPost {
+export interface DanbooruPost {
   id?: number;
   file_url?: string;
   large_file_url?: string;
@@ -2230,17 +2232,22 @@ export function danbooruMedia(p: DanbooruPost): { still?: string; media?: 'gif' 
 }
 
 const danbooru: Adapter = async (query, page, opts) => {
-  const limit = 20;
+  const limit = per(opts, 20, 200);
   const rating = opts.mature ? '' : ' rating:general';
+  // a search is one tag (words joined the booru way): anonymous searches allow two, the rating is one
   const params = new URLSearchParams({
-    tags: `${query}${rating}`.trim(),
+    tags: `${query.trim().toLowerCase().replace(/\s+/g, '_')}${rating}`.trim(),
     limit: String(limit),
     page: String(page),
   });
   const data = await fetchJson<DanbooruPost[] | { success?: boolean; message?: string }>(
     `https://danbooru.donmai.us/posts.json?${params.toString()}`,
   );
-  const posts = Array.isArray(data) ? data : [];
+  return { items: danbooruItems(Array.isArray(data) ? data : [], query) };
+};
+
+/** Danbooru posts as results (the search and the 18+ crawl's walk share it). */
+export function danbooruItems(posts: DanbooruPost[], query: string): WebImage[] {
   const items: WebImage[] = [];
   for (const p of posts) {
     if (!p.id) continue;
@@ -2291,8 +2298,8 @@ const danbooru: Adapter = async (query, page, opts) => {
       sourceQuery: query,
     });
   }
-  return { items };
-};
+  return items;
+}
 
 /* ------------------------------------------------------------------ */
 /* Apple Music artwork (iTunes Search API, keyless)                     */
@@ -3006,6 +3013,109 @@ const SOURCE_DEFS: SourceDef[] = [
     homepage: 'https://coub.com',
     matureCapable: true,
     adapter: coub,
+  },
+  {
+    id: 'mia',
+    label: 'Mia',
+    blurb: 'Minneapolis Institute of Art: public-domain paintings, prints, photographs and objects.',
+    homepage: 'https://collections.artsmia.org',
+    adapter: mia,
+  },
+  {
+    id: 'digitalnz',
+    label: 'DigitalNZ',
+    blurb: "New Zealand's libraries, museums and archives: historic photographs, posters and ephemera — add DIGITALNZ_API_KEY to enable.",
+    homepage: 'https://digitalnz.org',
+    requiresKey: 'DIGITALNZ_API_KEY',
+    adapter: digitalnz,
+  },
+  {
+    id: 'wikiart',
+    label: 'WikiArt',
+    blurb: 'Paintings across art history, from the old masters to the contemporary.',
+    homepage: 'https://www.wikiart.org',
+    adapter: wikiart,
+  },
+  {
+    id: 'sketchfab',
+    label: 'Sketchfab',
+    blurb: 'Rendered previews of 3D models: characters, scans, architecture and props.',
+    homepage: 'https://sketchfab.com',
+    matureCapable: true,
+    adapter: sketchfab,
+  },
+  {
+    id: 'artstation',
+    label: 'ArtStation',
+    blurb: 'Concept art, illustration and 3D from working artists.',
+    homepage: 'https://www.artstation.com',
+    matureCapable: true,
+    adapter: artstation,
+  },
+  {
+    id: 'derpibooru',
+    label: 'Derpibooru',
+    blurb: 'A big tagged booru of pony fan art — safe by default, 18+ optional.',
+    homepage: 'https://derpibooru.org',
+    matureCapable: true,
+    adapter: derpibooru,
+  },
+  {
+    id: 'furbooru',
+    label: 'Furbooru',
+    blurb: 'Tagged furry art — safe by default, 18+ optional.',
+    homepage: 'https://furbooru.org',
+    matureCapable: true,
+    adapter: furbooru,
+  },
+  {
+    id: 'xbooru',
+    label: 'Xbooru',
+    blurb: 'Hentai and adult illustration. 18+ only (an adult host).',
+    homepage: 'https://xbooru.com',
+    matureCapable: true,
+    adapter: xbooru,
+  },
+  {
+    id: 'gelbooru',
+    label: 'Gelbooru',
+    blurb: 'A very large tagged anime booru. 18+ only — add GELBOORU_API_KEY and GELBOORU_USER_ID to enable.',
+    homepage: 'https://gelbooru.com',
+    requiresKey: 'GELBOORU_API_KEY',
+    matureCapable: true,
+    adapter: gelbooru,
+  },
+  {
+    id: 'rule34',
+    label: 'Rule34',
+    blurb: 'Adult fan art of everything. 18+ only — add R34_API_KEY and R34_USER_ID to enable.',
+    homepage: 'https://rule34.xxx',
+    requiresKey: 'R34_API_KEY',
+    matureCapable: true,
+    adapter: rule34,
+  },
+  {
+    id: 'redgifs',
+    label: 'RedGifs',
+    blurb: 'Adult clips and loops, streamed through openchan. 18+ only.',
+    homepage: 'https://www.redgifs.com',
+    matureCapable: true,
+    adapter: redgifs,
+  },
+  {
+    id: 'desuarchive',
+    label: 'Desuarchive',
+    blurb: 'A 4chan archive whose files stay: /a/, /co/, /g/, /k/, /tg/, /wsg/ and more safe-for-work boards.',
+    homepage: 'https://desuarchive.org',
+    adapter: desuarchive,
+  },
+  {
+    id: 'smithsonian',
+    label: 'Smithsonian',
+    blurb: "CC0 images from the Smithsonian's museums — add SMITHSONIAN_API_KEY (api.data.gov) to enable.",
+    homepage: 'https://www.si.edu/openaccess',
+    requiresKey: 'SMITHSONIAN_API_KEY',
+    adapter: smithsonian,
   },
 ];
 

@@ -73,7 +73,44 @@ async function applyQuality(batch: [string, Quality][]): Promise<number> {
 }
 
 let chain: Promise<unknown> = Promise.resolve();
-parentPort!.on('message', (m: { id: number; op: 'add' | 'quality'; payload: unknown }) => {
+
+/**
+ * The content sweep: a batch of 200 at a time, each queued behind the jobs already
+ * waiting, so crawl results and quality checks keep flowing while millions of rows
+ * are read. Progress goes back to the API process now and then.
+ */
+async function sweep(id: number, opts: { unmark?: boolean }) {
+  type St = Parameters<InstanceType<typeof IndexStore>['sweepBatch']>[1];
+  const st: St = { running: true, startedAt: Date.now(), checked: 0, total: store.size, removed: 0, mature: 0, unmarked: 0, warned: 0, unwarned: 0 };
+  let after = 0;
+  let told = 0;
+  try {
+    for (;;) {
+      const next = await (chain = chain.then(() => store.sweepBatch(after, st, opts)).catch((err) => {
+        console.error('[index writer] sweep batch failed:', err instanceof Error ? err.message : err);
+        return after + 200;
+      }));
+      if (next === null) break;
+      after = next as number;
+      if (Date.now() - told > 2000) {
+        told = Date.now();
+        parentPort!.postMessage({ id, ok: true, progress: { ...st } });
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  } finally {
+    store.finishSweep(st);
+  }
+  parentPort!.postMessage({ id, ok: true, r: st, count: store.size, hits: drainHits() });
+}
+
+parentPort!.on('message', (m: { id: number; op: 'add' | 'quality' | 'sweep'; payload: unknown }) => {
+  if (m.op === 'sweep') {
+    sweep(m.id, (m.payload ?? {}) as { unmark?: boolean }).catch((err) =>
+      parentPort!.postMessage({ id: m.id, ok: false, error: err instanceof Error ? err.message : String(err), hits: drainHits() }),
+    );
+    return;
+  }
   chain = chain.then(async () => {
     try {
       const r = m.op === 'add' ? await addMany(m.payload as Parameters<typeof addMany>[0]) : await applyQuality(m.payload as [string, Quality][]);

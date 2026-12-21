@@ -526,7 +526,8 @@ export function inatItems(obs: InatObservation[], query: string): WebImage[] {
         originalUrl: size('original'),
         width: p.original_dimensions?.width,
         height: p.original_dimensions?.height,
-        description: truncate(stripHtml(o.description ?? '') || [o.place_guess, p.attribution].filter(Boolean).join(' · '), 240) || undefined,
+        // the observer's notes only: the place is `via`, and neither says what the picture shows
+        description: truncate(stripHtml(o.description ?? ''), 240) || undefined,
         tags: cleanTags([common ?? '', sci ?? '', o.taxon?.iconic_taxon_name ?? '', 'nature', 'wildlife'], 7),
         sourceQuery: query,
       });
@@ -776,8 +777,10 @@ export const e621: Adapter = async (query, page, opts) => {
   if (!opts.mature) return { items: [] };
   const host = 'e621.net';
   const params = new URLSearchParams({ tags: query.trim().toLowerCase().replace(/\s+/g, '_'), limit: String(per(opts, 20, 75)), page: String(page) });
-  const data = await fetchJson<{ posts?: E621Post[] }>(`https://${host}/posts.json?${params.toString()}`, { timeout: 6000 });
-  return { items: e621Items(host, data.posts ?? [], query) };
+  // the API answered { posts: [...] } until late 2026; now a bare array
+  const data = await fetchJson<E621Post[] | { posts?: E621Post[] }>(`https://${host}/posts.json?${params.toString()}`, { timeout: 6000 });
+  // posts on e621's anonymous blacklist come with no file URL (e621Items skips them)
+  return { items: e621Items(host, Array.isArray(data) ? data : data.posts ?? [], query) };
 };
 
 /* ------------------------------------------------------------------ */

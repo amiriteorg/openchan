@@ -50,6 +50,75 @@ export function termIn(term: string, words: Set<string> | string[]): boolean {
   return false;
 }
 
+/**
+ * Sources whose title and tags name what the picture shows (a species); their
+ * notes and the place it was seen are context, so "sunset beach" doesn't bring
+ * every crab ever photographed on a beach called Sunset Beach.
+ */
+export const SUBJECT_SOURCES = new Set(['inaturalist']);
+/** Sources whose `via` is a curated channel or community name (it says what's in it). */
+const CHANNEL_VIA = new Set(['arena', 'lemmy']);
+
+/** How much a word counts, by where in a result it was found. */
+export const FIELD_WEIGHT = { strong: 1, body: 0.7, weak: 0.25 } as const;
+
+export interface Coverage {
+  /** 0…1: the share of the query a result says, weighted by where */
+  score: number;
+  /** words found in the title or tags */
+  strong: number;
+  /** words found only in the description */
+  body: number;
+  /** words found only in the place, account or provider */
+  weak: number;
+  /** the query as a phrase: in the title or tags, in the description, or nowhere */
+  phrase: 'strong' | 'body' | null;
+}
+
+/**
+ * How well a result's own words say what was asked, and where. A word in the
+ * title or tags counts fully, in the description 70%, in the place it was taken
+ * or the account that posted it a quarter. A colour word also counts when the
+ * picture measurably is that colour.
+ */
+export function coverage(it: WebImage, terms: string[]): Coverage {
+  const none: Coverage = { score: 1, strong: 0, body: 0, weak: 0, phrase: null };
+  if (!terms.length) return none;
+  const subject = SUBJECT_SOURCES.has(it.source);
+  const channel = CHANNEL_VIA.has(it.source) ? it.via : undefined;
+  const strongText = [it.title, (it.tags ?? []).join(' ')].filter(Boolean).join(' \u2002 ');
+  const bodyText = [subject ? '' : it.description, channel].filter(Boolean).join(' \u2002 ');
+  const weakText = [subject ? it.description : '', channel ? '' : it.via, it.creator].filter(Boolean).join(' ');
+  const strongWords = new Set(wordsOf(strongText));
+  const bodyWords = new Set(wordsOf(bodyText));
+  const weakWords = new Set(wordsOf(weakText));
+  const colours = (it as IndexedImage).quality?.tags ?? [];
+  let strong = 0;
+  let body = 0;
+  let weak = 0;
+  for (const t of terms) {
+    if (termIn(t, strongWords) || (COLOUR_WORDS.has(t) && colours.includes(t === 'gray' ? 'grey' : t))) strong++;
+    else if (termIn(t, bodyWords)) body++;
+    else if (termIn(t, weakWords)) weak++;
+  }
+  let score = (strong * FIELD_WEIGHT.strong + body * FIELD_WEIGHT.body + weak * FIELD_WEIGHT.weak) / terms.length;
+  let phrase: Coverage['phrase'] = null;
+  if (terms.length > 1) {
+    const p = terms.join(' ');
+    const glued = terms.join('');
+    const flatStrong = wordsOf(strongText).join(' ');
+    const flatBody = wordsOf(bodyText).join(' ');
+    if (flatStrong.includes(p) || flatStrong.split(' ').includes(glued)) {
+      phrase = 'strong';
+      score = 1;
+    } else if (flatBody.includes(p) || flatBody.split(' ').includes(glued)) {
+      phrase = 'body';
+      score = Math.max(score, 0.85);
+    }
+  }
+  return { score, strong, body, weak, phrase };
+}
+
 /** Social posts that are a question or a thread, not a picture. */
 const CHATTER = /\?\s*$|^\s*(help|thoughts|anyone|any idea|what|why|how|does|do you|is there|is it|looking for|need|psa|question|discussion|request)\b/i;
 const SOCIAL = new Set(['lemmy', 'mastodon', 'bluesky', 'misskey', 'pixelfed', 'reddit', 'tumblr']);
@@ -76,18 +145,18 @@ export function scoreResult(it: WebImage, ctx: RerankContext, terms = queryTerms
   const title = (it.title || '').toLowerCase();
   const text = fullText(it);
   if (terms.length) {
-    const textWords = new Set(wordsOf(text));
     const titleWords = new Set(wordsOf(title));
-    const matched = terms.filter((t) => termIn(t, textWords)).length;
-    s += (3 * matched) / terms.length;
+    // where the words were found matters: a title or tag says what the picture is,
+    // a place name or an account name doesn't
+    const cov = coverage(it, terms);
+    s += 4 * cov.score;
     if (terms.length > 1) {
-      if (matched === terms.length) s += 1;
+      if (cov.strong === terms.length) s += 1;
       if (terms.every((t) => termIn(t, titleWords))) s += 1.5;
       const phrase = terms.join(' ');
       const flatTitle = wordsOf(title).join(' ');
-      const flatText = wordsOf(text).join(' ');
       if (flatTitle.includes(phrase)) s += 2.5;
-      else if (flatText.includes(phrase) || text.includes(terms.join(''))) s += 1.5;
+      else if (cov.phrase) s += cov.phrase === 'strong' ? 1.5 : 1;
     } else if (termIn(terms[0], titleWords)) s += 0.8;
     const tags = new Set((it.tags ?? []).map((t) => t.toLowerCase()));
     if (tags.has(terms.join(' ')) || tags.has(terms.join(''))) s += 1;
@@ -179,4 +248,30 @@ export function rerank<T extends WebImage>(items: T[], ctx: RerankContext): T[] 
     if (a) authors.set(a, (authors.get(a) ?? 0) + 1);
   }
   return out;
+}
+
+export interface ParsedQuery {
+  /** what the sources are asked: the words, without the minus words and quote marks */
+  text: string;
+  /** "-spider": results that say it are left out */
+  exclude: string[];
+  /** "\"art deco\"": results must say it word for word */
+  phrases: string[];
+}
+
+/** A search box's own syntax: `-word` rules a word out, `"two words"` asks for the phrase. */
+export function parseQuery(raw: string): ParsedQuery {
+  const phrases: string[] = [];
+  const exclude: string[] = [];
+  let rest = raw.replace(/"([^"]{2,80})"/g, (_, p: string) => {
+    const flat = wordsOf(p).join(' ');
+    if (flat.includes(' ')) phrases.push(flat);
+    return ` ${p} `;
+  });
+  rest = rest.replace(/(^|\s)[-−]([\p{L}\p{N}][\p{L}\p{N}'’]*)/gu, (_, sp: string, w: string) => {
+    exclude.push(w.toLowerCase());
+    return sp;
+  });
+  const text = rest.replace(/"/g, ' ').replace(/\s+/g, ' ').trim();
+  return { text, exclude: [...new Set(exclude)].slice(0, 8), phrases: phrases.slice(0, 4) };
 }

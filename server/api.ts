@@ -31,7 +31,8 @@ import { handleStream, signStream, streamState } from './stream';
 import { analyze as analyzeQuality } from './quality';
 import { topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
-import { rerank } from './rerank';
+import { parseQuery, rerank } from './rerank';
+import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
 import { readableTag, relatedTerms, safeSuggestion } from './suggest';
 
 const webHost = (it: WebImage) => (it.source === 'web' ? (it.sourceName || '').toLowerCase().replace(/^www\./, '') : undefined);
@@ -296,6 +297,8 @@ export interface Filters {
   kind?: 'photo' | 'graphic';
   /** the viewer turned Videos on (GIFs always come) */
   video?: boolean;
+  /** one group of sources only (src/lib/sourceGroups.ts) */
+  from?: SourceGroupId;
 }
 
 export const FILTER_COLOURS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'monochrome'];
@@ -310,11 +313,13 @@ export function parseFilters(sp: URLSearchParams): Filters {
   const kind = sp.get('kind');
   if (kind === 'photo' || kind === 'graphic') f.kind = kind;
   if (sp.get('video') === '1') f.video = true;
+  const from = sourceGroup(sp.get('from'));
+  if (from) f.from = from.id;
   return f;
 }
 
 const filterKey = (f: Filters) => {
-  const parts = [f.color, f.shape, f.hd ? 'hd' : '', f.kind].filter(Boolean);
+  const parts = [f.color, f.shape, f.hd ? 'hd' : '', f.kind, f.from ? `from:${f.from}` : ''].filter(Boolean);
   return parts.length ? `::f=${parts.join('|')}` : '';
 };
 
@@ -322,9 +327,11 @@ const indexFilters = (f: Filters) => ({
   orientation: f.shape,
   minDim: f.hd ? 1600 : undefined,
   allTags: [f.color, f.kind].filter((x): x is string => !!x),
+  sources: f.from ? [...(sourceGroup(f.from)?.sources ?? [])] : undefined,
 });
 
 export function passesFilters(it: WebImage, f: Filters): boolean {
+  if (f.from && !inGroup(f.from, it.source)) return false;
   const w = Number(it.width) || 0;
   const h = Number(it.height) || 0;
   if ((f.hd || f.shape) && !(w && h)) return false;
@@ -491,10 +498,15 @@ async function search(
       return response;
     }
 
+    // the search box's own syntax: -word rules a word out, "a phrase" in quotes (server/rerank.ts)
+    const pq = parseQuery(query);
+    const words = pq.text || query;
+    const ruled = { exclude: pq.exclude, phrases: pq.phrases };
+
     if (indexOnly) {
       const limit = 48;
       const local = await indexStore.searchAsync({
-        q: query,
+        q: words,
         mature,
         hideAi,
         ...indexFilters(filters),
@@ -504,7 +516,7 @@ async function search(
       const response: SearchResponse = {
         query,
         page,
-        results: motion(local.items),
+        results: motion(gate(local.items, { query: '', keepOrder: true, ...ruled }).kept),
         sources: [],
         indexedCount: local.items.length,
         mature,
@@ -514,17 +526,21 @@ async function search(
     }
 
     let partial = false;
-    const topic = topicFor(query);
+    const topic = topicFor(words);
     // colour and photo/graphic come from our own quality check: live pictures can't pass those
     // filters, so waiting for them would only delay the page
     const liveCanPass = !filters.color && !filters.kind;
-    const outcomes = fast || !liveCanPass ? [] : await runSources(query, page, {
+    const outcomes = fast || !liveCanPass ? [] : await runSources(words, page, {
       mature,
       topic,
       video: !!filters.video,
+      // "From": only that group's sources are asked (within a topic's own, when there is one)
+      sourceIds: filters.from
+        ? (sourceGroup(filters.from)!.sources as readonly string[]).filter((id) => !topic || topic.sources.includes(id as WebSourceId)) as WebSourceId[]
+        : undefined,
       // keep search snappy: answer with what arrived; stragglers feed the index
       deadline: deadlineMs,
-      onLate: (late) => void addInSlices(late.items, query, page),
+      onLate: (late) => void addInSlices(late.items, words, page),
     });
     partial = outcomes.some((o) => o.error === 'still loading');
     noteSourceOutcomes(outcomes.map((o) => ({ id: o.id, ms: o.ms, count: o.items.length, error: o.error })));
@@ -540,7 +556,7 @@ async function search(
 
     // Index everything we just fetched so future searches can fall back on it,
     // after the answer has gone out (the page doesn't need it)
-    setImmediate(() => void addInSlices(live, query, page));
+    setImmediate(() => void addInSlices(live, words, page));
 
     // anything already sent on earlier pages of this query (several sources ignore paging)
     const sent = new Set<string>();
@@ -551,7 +567,7 @@ async function search(
     const anyFilter = !!filterKey(filters);
 
     // relevance + quality bar (see server/relevance.ts)
-    const gated = gate(live, { topic, query, hideAi, keepOrder: true });
+    const gated = gate(live, { topic, query: words, hideAi, keepOrder: true, ...ruled });
     const fresh = gated.kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
 
     // the local index (a million crawled pictures, probed for quality) is searched alongside
@@ -574,7 +590,7 @@ async function search(
               limit: PAGE_FROM_INDEX,
               offset: (page - 1) * PAGE_FROM_INDEX,
             })).items
-          : await indexForQuery(query, page, mature, hideAi, filters);
+          : await indexForQuery(words, page, mature, hideAi, filters);
         // a topic whose pictures aren't (all) tagged yet: find them by its words too. Topics with
         // their own index words always get half their page that way; others only when tags run short
         if (topic?.indexWords) raw = raw.slice(0, PAGE_FROM_INDEX / 2);
@@ -601,7 +617,7 @@ async function search(
       const liveKeys = new Set(fresh.flatMap((i) => identityKeys(i)));
       local = gate(
         raw.filter((i) => unseen(i) && !identityKeys(i).some((k) => liveKeys.has(k)) && (identityKeys(i).forEach((k) => liveKeys.add(k)), true)),
-        { topic, query, hideAi, keepOrder: true },
+        { topic, query: words, hideAi, keepOrder: true, ...ruled },
       ).kept.map((i) => ({ ...i, indexed: true }));
     } catch {
       // ignore index errors
@@ -612,11 +628,11 @@ async function search(
       try {
         const adultRaw = topic
           ? (await adultIndex.searchAsync({ tag: topic.id, mature: true, hideAi, ...indexFilters(filters), limit: 60, offset: (page - 1) * 60 })).items
-          : (await indexForQuery(query, page, true, hideAi, filters, adultIndex)).slice(0, 60);
+          : (await indexForQuery(words, page, true, hideAi, filters, adultIndex)).slice(0, 60);
         const have = new Set([...fresh, ...local].flatMap((i) => identityKeys(i)));
         const adult = gate(
           adultRaw.filter((i) => !identityKeys(i).some((k) => have.has(k)) && !forbiddenAdult(i)),
-          { topic, query, hideAi, keepOrder: true },
+          { topic, query: words, hideAi, keepOrder: true, ...ruled },
         ).kept.map((i) => ({ ...i, indexed: true }));
         local = [...local, ...adult];
       } catch {
@@ -628,7 +644,7 @@ async function search(
     // one ordering for live and indexed alike: on-query first, good pictures first, spread out
     // a last check at serving time: the classifier improves, and older index rows keep their old verdict
     const safe = motion(serveFilter([...fresh, ...local], mature));
-    const results: WebImage[] = rerank(safe, { query: topic ? '' : query, topic, hostOf: webHost }).slice(0, 240);
+    const results: WebImage[] = rerank(safe, { query: topic ? '' : words, topic, hostOf: webHost }).slice(0, 240);
     const indexedCount = results.filter((r) => (r as { indexed?: boolean }).indexed).length;
 
     const response: SearchResponse = {
@@ -637,7 +653,7 @@ async function search(
       topic: topic?.id,
       filtered: gated.dropped,
       results,
-      related: page === 1 && !topic ? relatedTerms(results, query) : undefined,
+      related: page === 1 && !topic ? relatedTerms(results, words) : undefined,
       sources,
       indexedCount,
       mature,

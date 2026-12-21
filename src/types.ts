@@ -38,7 +38,20 @@ export type WebSourceId =
   | 'konachan'
   | 'safebooru'
   | 'e621'
-  | 'coub';
+  | 'coub'
+  | 'mia'
+  | 'digitalnz'
+  | 'wikiart'
+  | 'sketchfab'
+  | 'artstation'
+  | 'derpibooru'
+  | 'furbooru'
+  | 'xbooru'
+  | 'gelbooru'
+  | 'rule34'
+  | 'redgifs'
+  | 'desuarchive'
+  | 'smithsonian';
 
 export type SourceId = WebSourceId | 'upload' | 'web';
 

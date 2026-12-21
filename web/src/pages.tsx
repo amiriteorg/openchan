@@ -26,6 +26,7 @@ import { Empty, Masonry, pinAspect, ScrollRow, Sentinel, Spinner, Tile, TOPICS, 
 import { CreateBoard } from './boardpicker';
 import { makeVisualDedupe } from './visualdup';
 import { coarsePointer, useScrollLock } from './viewport';
+import { SOURCE_GROUPS } from '../../src/lib/sourceGroups';
 
 /* ================================ Feed ================================ */
 
@@ -138,7 +139,7 @@ export function Feed({ q }: { q?: string }) {
     // back / forward: the feed as you left it, no refetch
     const snap = cameBack() && retryKey === 0 ? snaps.get(cacheKey) : undefined;
     // what the server is asked, minus size and shape (the grid can filter those itself at once)
-    const base = `${query}|${mature}|${showAi}|${video}|${filters.color ?? ''}|${filters.kind ?? ''}`;
+    const base = `${query}|${mature}|${showAi}|${video}|${filters.color ?? ''}|${filters.kind ?? ''}|${filters.from ?? ''}`;
     const sameBase = base === prevBase.current;
     prevBase.current = base;
     replaceNext.current = false;
@@ -373,6 +374,21 @@ export function Feed({ q }: { q?: string }) {
             ))}
           </div>
         </ScrollRow>
+        <ScrollRow className="filter-row scroll" label="From">
+          <div className="seg-mini" role="group" aria-label="From">
+            {[{ id: undefined, label: 'Everywhere' }, ...SOURCE_GROUPS].map((g) => (
+              <button
+                key={g.id ?? 'all'}
+                className={filters.from === g.id ? 'on' : ''}
+                aria-pressed={filters.from === g.id}
+                data-default={!g.id || undefined}
+                onClick={() => setFilters({ ...picked, from: g.id })}
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
+        </ScrollRow>
         <ScrollRow className="filter-row scroll colours" label="Colour">
           <div className="swatches" role="group" aria-label="Colour">
             {COLOURS.map((c) => (
@@ -393,6 +409,9 @@ export function Feed({ q }: { q?: string }) {
             </button>
           )}
         </ScrollRow>
+        <p className="filter-hint">
+          In the search: <kbd>-spider</kbd> leaves a word out, <kbd>"art deco"</kbd> keeps a phrase together.
+        </p>
       </div>
       {related.length > 0 && (
         <ScrollRow className="chips scroll related" label="Related searches">

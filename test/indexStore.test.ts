@@ -39,6 +39,19 @@ describe('IndexStore (SQLite)', () => {
   });
   afterEach(() => store.close());
 
+  it('a very common word takes the quick path: newest title matches, best first', () => {
+    store.commonDocs = 5;
+    for (let i = 0; i < 12; i++) store.add(img({ title: `Portrait ${i}` }), 'q');
+    store.add(img({ title: 'Landscape', description: 'not a portrait in the title' }), 'q');
+    expect(store.isCommon(['portrait'])).toBe(true);
+    const r = store.search({ q: 'portrait', limit: 10 });
+    expect(r.items).toHaveLength(10);
+    expect(r.items.every((i) => /Portrait/.test(i.title ?? ''))).toBe(true);
+    // a page the title-only pool can't fill falls back to ranking every match
+    const all = store.search({ q: 'portrait', limit: 50 });
+    expect(all.items).toHaveLength(13);
+  });
+
   it('keeps its count in step with adds and removals', () => {
     const items = [img(), img(), img()];
     expect(store.size).toBe(0);

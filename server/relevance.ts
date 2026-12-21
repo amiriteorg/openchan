@@ -1,7 +1,7 @@
 import type { WebImage, IndexedImage } from '../src/types';
 import { aiVerdict, type AiVerdict } from '../src/lib/ai';
 import { keysOf } from '../src/lib/dedupe';
-import { queryTerms, termIn, wordsOf } from './rerank';
+import { coverage, queryTerms, termIn, wordsOf } from './rerank';
 import { hit, ruleNum, ruleOn, ruleWords } from './rules';
 import { hasMediaIntent, isSpam, isTextScreenshot, itemTopicScore, MEDIA_SOURCES, topicScore, type Topic } from '../src/lib/categories';
 
@@ -14,10 +14,10 @@ import { hasMediaIntent, isSpam, isTextScreenshot, itemTopicScore, MEDIA_SOURCES
  *  - no source repeating the same caption more than twice (bot accounts)
  */
 
-export type DropReason = 'spam' | 'text-shot' | 'small' | 'low-quality' | 'off-topic' | 'repeat' | 'ai' | 'cross-post' | 'same-post' | 'series';
+export type DropReason = 'spam' | 'text-shot' | 'small' | 'low-quality' | 'off-topic' | 'repeat' | 'ai' | 'cross-post' | 'same-post' | 'series' | 'excluded';
 
 /** Sources where one post can carry several images: the feed shows one tile per post. */
-const MULTI_IMAGE_POSTS = new Set(['mastodon', 'pixelfed', 'bluesky', 'misskey', 'lemmy']);
+const MULTI_IMAGE_POSTS = new Set(['mastodon', 'pixelfed', 'bluesky', 'misskey', 'lemmy', 'inaturalist']);
 
 /** Everything that makes two results "the same": id, image keys, and the post they came from. */
 /** Personal captions: a numbered series from one author shows once. Museums are excluded. */
@@ -80,8 +80,23 @@ export function itemAi(it: WebImage): AiVerdict {
  * both decided at the source adapters, not dropped here.
  * Don't add filters by subject or opinion to this function.
  */
-export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hideAi?: boolean; keepOrder?: boolean }) {
-  const dropped: Record<DropReason, number> = { spam: 0, 'text-shot': 0, small: 0, 'low-quality': 0, 'off-topic': 0, repeat: 0, ai: 0, 'cross-post': 0, 'same-post': 0, series: 0 };
+export function gate(
+  items: WebImage[],
+  opts: {
+    topic?: Topic;
+    query: string;
+    hideAi?: boolean;
+    keepOrder?: boolean;
+    /** words the searcher ruled out ("kitchen -spider") */
+    exclude?: string[];
+    /** phrases the searcher put in quotes: said word for word */
+    phrases?: string[];
+  },
+) {
+  const dropped: Record<DropReason, number> = { spam: 0, 'text-shot': 0, small: 0, 'low-quality': 0, 'off-topic': 0, repeat: 0, ai: 0, 'cross-post': 0, 'same-post': 0, series: 0, excluded: 0 };
+  const exclude = (opts.exclude ?? []).filter(Boolean);
+  const phrases = (opts.phrases ?? []).filter(Boolean);
+  const minCover = ruleNum('match-strength') / 100;
   const series = new Set<string>();
   const crossPosts = new Set<string>();
   const posts = new Set<string>();
@@ -91,6 +106,15 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
   const kept: WebImage[] = [];
   for (const it of items) {
     const text = textOf(it);
+    if (exclude.length || phrases.length) {
+      const words = wordsOf(text);
+      const set = new Set(words);
+      const flat = words.join(' ');
+      if (exclude.some((w) => termIn(w, set)) || phrases.some((p) => !flat.includes(p))) {
+        dropped.excluded++;
+        continue;
+      }
+    }
     if (ruleOn('spam') && (isSpam(text) || spamWords(text))) {
       dropped.spam++;
       hit('spam');
@@ -133,10 +157,9 @@ export function gate(items: WebImage[], opts: { topic?: Topic; query: string; hi
         continue;
       }
     } else if (tokens.length && ruleOn('match-words')) {
-      // whole words (and their plurals), so "red" doesn't match "Redlands"
-      const words = new Set(wordsOf(text));
-      const glued = tokens.length > 1 && text.toLowerCase().includes(tokens.join(''));
-      if (!glued && !tokens.some((tok) => termIn(tok, words))) {
+      // enough of the query, said where it counts: a word in the title or tags fully,
+      // the description 70%, a place or account name a quarter (server/rerank.ts coverage)
+      if (coverage(it, tokens).score < minCover) {
         dropped['off-topic']++;
         hit('match-words');
         continue;
@@ -205,7 +228,9 @@ export function rank(items: WebImage[], topic: Topic | undefined, tokens: string
     const text = textOf(it).toLowerCase();
     let s = topic
       ? Math.min(3, topicScore(topic, text, hostOf(it))) + (it.source === 'arena' && topic.arena?.some((ch) => it.via === `#${ch}`) ? 2 : 0)
-      : tokens.filter((tok) => termIn(tok, wordsOf(text))).length * 1.5;
+      : tokens.length
+        ? coverage(it, tokens).score * Math.min(tokens.length, 3) * 1.5
+        : 0;
     const q = (it as IndexedImage).quality;
     if (q) s += (q.score - 60) / 20;
     const edge = Math.max(Number(it.width) || 0, Number(it.height) || 0);

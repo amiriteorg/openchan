@@ -214,7 +214,7 @@ export function tagContent<T extends Taggable>(it: T): { item: T; forbidden: boo
  * Bump when the word lists or weights change: the index re-judges every stored
  * picture once per version (server/indexStore.ts sweep, started at boot).
  */
-export const CONTENT_RULES_VERSION = 3;
+export const CONTENT_RULES_VERSION = 4;
 
 /**
  * Sources that never rate their own pictures (museums, archives, stock): an
