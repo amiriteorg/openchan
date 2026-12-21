@@ -32,7 +32,7 @@ const lowest = (ids: (number | undefined)[]): number | undefined => {
 };
 
 /** Danbooru: `page=b<id>` reads before an id without a page limit; 200 a page. */
-function danbooruWalk(rating: 'e' | 'q' | 's', gap = 2000): Walk {
+function danbooruWalk(rating: 'e' | 'q' | 's', gap = 4000): Walk {
   return {
     id: `walk:danbooru:${rating}`,
     source: 'danbooru',
@@ -48,7 +48,7 @@ function danbooruWalk(rating: 'e' | 'q' | 's', gap = 2000): Walk {
 }
 
 /** e621: the same `page=b<id>`, 320 a page; its API asks for at most two requests a second. */
-function e621Walk(rating: 'e' | 'q', gap = 2000): Walk {
+function e621Walk(rating: 'e' | 'q', gap = 4000): Walk {
   return {
     id: `walk:e621:${rating}`,
     source: 'e621',
@@ -66,7 +66,7 @@ function e621Walk(rating: 'e' | 'q', gap = 2000): Walk {
 }
 
 /** Moebooru (yande.re, Konachan): `id:<N` in the tags, 100 a page. */
-function moebooruWalk(id: 'yandere' | 'konachan', label: string, host: string, rating: 'e' | 'q', gap = 2500): Walk {
+function moebooruWalk(id: 'yandere' | 'konachan', label: string, host: string, rating: 'e' | 'q', gap = 4000): Walk {
   return {
     id: `walk:${id}:${rating}`,
     source: id,
@@ -83,7 +83,7 @@ function moebooruWalk(id: 'yandere' | 'konachan', label: string, host: string, r
 }
 
 /** Xbooru (Gelbooru 0.2): `id:<N` in the tags, 100 a page. */
-function xbooruWalk(gap = 2500): Walk {
+function xbooruWalk(gap = 4000): Walk {
   return {
     id: 'walk:xbooru:e',
     source: 'xbooru',
@@ -118,7 +118,11 @@ function philomenaWalk(site: PhilomenaSite, gap = 2500): Walk {
   };
 }
 
-/** The 18+ crawl's walks, biggest boards first. */
+/**
+ * The 18+ crawl's walks, biggest boards first. A request every 4 s each (about
+ * 300,000 pictures an hour in all): at twice that, the index's writes crowded the
+ * disk enough that searches slowed for everyone.
+ */
 export function adultWalks(): Walk[] {
   return [
     danbooruWalk('e'),
