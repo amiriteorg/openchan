@@ -216,6 +216,8 @@ export function wikiartItems(list: WikiArtPainting[], query: string): WebImage[]
 
 /** WikiArt pages by token: the token for page n is remembered from page n−1. */
 const wikiartTokens = new Map<string, string>();
+/** Out of its 400 requests an hour it answers 500 ("Free API limit exceeded"): it's left alone for a while. */
+let wikiartRestUntil = 0;
 export const wikiart: Adapter = async (query, page) => {
   const key = query.toLowerCase().trim();
   let token = '';
@@ -224,12 +226,17 @@ export const wikiart: Adapter = async (query, page) => {
     // never asked page n−1 (the crawl starts at 1): nothing to page from
     if (!token) return { items: [] };
   }
+  if (Date.now() < wikiartRestUntil) throw new Error('rate limited');
   const params = new URLSearchParams({ term: query });
   if (token) params.set('paginationToken', token);
   const data = await fetchJson<{ data?: WikiArtPainting[]; paginationToken?: string; hasMore?: boolean }>(
     `https://www.wikiart.org/en/api/2/PaintingSearch?${params.toString()}`,
     { timeout: 9000 },
-  );
+  ).catch((err: unknown) => {
+    if (!/HTTP (429|500)/.test(String(err))) throw err;
+    wikiartRestUntil = Date.now() + 10 * 60_000;
+    throw new Error('rate limited');
+  });
   // `hasMore` is always false; a full page (60) and a token mean there is a next one
   if (data.paginationToken && (data.data?.length ?? 0) >= 60) {
     wikiartTokens.set(`${key}|${page + 1}`, decodeURIComponent(data.paginationToken));

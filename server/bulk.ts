@@ -68,7 +68,8 @@ const LANES: LaneDef[] = [
   { id: 'inaturalist', gap: 15_000, pages: 2, perPage: 100 },
   // corners: a museum, painting and 3D archives, concept art, fandom boards, a 4chan archive
   { id: 'mia', gap: 1500, pages: 5, perPage: 100 },
-  { id: 'wikiart', gap: 4000, pages: 4, perPage: 0 },
+  // 400 requests an hour is all WikiArt gives for free: 240 here, the rest for people searching
+  { id: 'wikiart', gap: 15_000, pages: 4, perPage: 0 },
   { id: 'sketchfab', gap: 2000, pages: 8, perPage: 24 },
   { id: 'artstation', gap: 3000, pages: 5, perPage: 50 },
   // one operator for both, and it blocks an address that asks often: a request every 15 s each

@@ -36,7 +36,7 @@ describe('what the slow sources say', () => {
     const fetch = slowFetch(0, () => new Response('', { status: 500 }));
     vi.stubGlobal('fetch', fetch);
     const answers = new Answers();
-    const ask = () => runSources('lighthouse', 1, { sourceIds: ['wikiart'], deadline: 500, answers });
+    const ask = () => runSources('lighthouse', 1, { sourceIds: ['artic'], deadline: 500, answers });
     expect((await ask())[0].error).toBe('source unreachable');
     await wait(5);
     await ask();
@@ -61,5 +61,17 @@ describe('what the slow sources say', () => {
     const b = answersFor('again');
     vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 4 * 60_000 });
     expect(answersFor('again')).not.toBe(b);
+  });
+
+  it('WikiArt out of its hourly requests is left alone for ten minutes', async () => {
+    const fetch = slowFetch(0, () => new Response('', { status: 500 }));
+    vi.stubGlobal('fetch', fetch);
+    const ask = async () => (await runSources('harbor', 1, { sourceIds: ['wikiart'], deadline: 500 }))[0].error;
+    expect(await ask()).toBe('rate limited');
+    expect(await ask()).toBe('rate limited');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 11 * 60_000 });
+    await ask();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });

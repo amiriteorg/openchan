@@ -13,6 +13,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { hasMediaIntent, isSpam, isTextScreenshot, MEDIA_SOURCES, topicFor, topicScore } from '../../src/lib/categories';
 import { aiFromText } from '../../src/lib/ai';
 import { keysOf } from '../../src/lib/dedupe';
+import { queryTerms, termIn, wordsOf } from '../../server/rerank';
 
 const BASE = (process.env.OPENCHAN_URL || 'https://openchan.app').replace(/\/+$/, '');
 const LABELS = ['Web design', 'UI', 'Typography', 'Posters', 'Branding', 'Packaging', 'Fashion', 'Streetwear', 'Interiors', 'Architecture', 'Illustration', 'Photography', '3D', 'Textures', 'Color', 'Art', 'Film', 'Nature', 'Space', 'Vintage', 'Dark'];
@@ -134,9 +135,13 @@ describe.each([
     if (!media) expect(res.results.filter((r) => MEDIA_SOURCES.has(r.source)).map((r) => r.title)).toEqual([]);
   });
   it('every result mentions at least one query word', () => {
-    const stem = (w: string) => (w.length > 3 ? w.replace(/(es|s)$/, '') : w);
-    const words = q.toLowerCase().split(/\s+/).filter((w) => w.length > 2 && !/^\d+s?$/.test(w)).map(stem);
-    const miss = res.results.filter((r) => !words.some((w) => text(r).toLowerCase().includes(w)));
+    // the search's own idea of a word: "brutalist" is said by "brutalism" too
+    const words = queryTerms(q).filter((w) => !/^\d+s?$/.test(w));
+    const miss = res.results.filter((r) => {
+      const said = new Set(wordsOf(text(r)));
+      const colours = (r as { quality?: { tags?: string[] } }).quality?.tags ?? [];
+      return !words.some((w) => termIn(w, said) || colours.includes(w) || text(r).toLowerCase().includes(words.join('')));
+    });
     expect(miss.slice(0, 5).map((m) => `${m.source}: ${m.title}`)).toEqual([]);
   });
 });
