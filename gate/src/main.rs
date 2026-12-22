@@ -379,7 +379,10 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
                 h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
             } else {
-                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
                 h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
                 h.insert(
                     HeaderName::from_static("content-security-policy"),
@@ -1072,8 +1075,22 @@ mod tests {
         for ext in [".png", ".MP4", ".mp3", ".webp"] {
             assert!(RE_UPLOAD_MEDIA.is_match(&f(ext)), "{ext}");
         }
-        for ext in [".html", ".js", ".svg", ".xml", ".css", ".pdf", ".glb", ".png.html", "", ".xhtml"] {
-            assert!(RE_UPLOAD.is_match(&f(ext)) && !RE_UPLOAD_MEDIA.is_match(&f(ext)), "{ext}");
+        for ext in [
+            ".html",
+            ".js",
+            ".svg",
+            ".xml",
+            ".css",
+            ".pdf",
+            ".glb",
+            ".png.html",
+            "",
+            ".xhtml",
+        ] {
+            assert!(
+                RE_UPLOAD.is_match(&f(ext)) && !RE_UPLOAD_MEDIA.is_match(&f(ext)),
+                "{ext}"
+            );
         }
         assert!(!RE_UPLOAD.is_match("/file/spoiler.png"));
     }
