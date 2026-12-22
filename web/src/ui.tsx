@@ -1,6 +1,8 @@
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ArrowUpRight, Ban, Camera, LayoutPanelTop, ThumbsDown, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
-import { createCollection, downloadPin, paletteOf, toggleInCollection } from './collections';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { ArrowUpRight, Ban, Camera, LayoutPanelTop, ThumbsDown, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, ChevronUp, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
+import { createCollection, downloadPin, toggleInCollection } from './collections';
+import { Details, Facts, Swatches, Why } from './details';
+import { SLIDE_GAP, useSwipe } from './swipe';
 import { matchFile } from './match';
 import { useUnread } from './watch';
 import { hashWhenIdle, serverHash } from './visualdup';
@@ -8,7 +10,7 @@ import { suggest, type Pin } from './api';
 import { createPortal, flushSync } from 'react-dom';
 import { coarsePointer, useDarkChrome, useScrollLock } from './viewport';
 import { isZoomed, usePinchZoom } from './zoom';
-import { fmtDur, LbMedia, MediaBadge, TileMotion } from './media';
+import { LbMedia, MediaBadge, TileMotion } from './media';
 import { peekEndedAt } from './peek';
 import { overlayOpen, useBackClose } from './history';
 import {
@@ -1012,6 +1014,8 @@ const GRID_SIZES = '(max-width: 640px) 50vw, 300px';
  */
 function LbImage({ pin, style, zoomed, scale = 1, onClick }: { pin: Pin; style?: CSSProperties; zoomed?: boolean; scale?: number; onClick: () => void }) {
   const [ready, setReady] = useState(false);
+  // the big copy can't be had (a dead link): the grid's own copy stands in
+  const [lost, setLost] = useState(false);
   const veiled = useVeiled(pin);
   // zoomed in past the viewer's copy: the original takes over once it's in, for the detail
   const [sharp, setSharp] = useState<string | null>(null);
@@ -1027,7 +1031,7 @@ function LbImage({ pin, style, zoomed, scale = 1, onClick }: { pin: Pin; style?:
   return (
     <div className={`lb-frame${zoomed ? ' zoomed' : ''}${veiled ? ' veiled' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
       {!ready && pin.srcset && <img className="lb-ph" src={pin.thumb} srcSet={pin.srcset} sizes={GRID_SIZES} alt="" decoding="async" />}
-      <img className={`lb-img${ready ? ' in' : ''}`} src={sharp ?? pin.full} alt={pin.title} decoding="async" onLoad={() => setReady(true)} />
+      <img className={`lb-img${ready ? ' in' : ''}`} src={sharp ?? (lost ? pin.thumb : pin.full)} alt={pin.title} decoding="async" onLoad={() => setReady(true)} onError={() => setLost(true)} />
       {veiled && (
         <button
           className="veil"
@@ -1077,12 +1081,12 @@ function morph(tile: HTMLElement | null, update: () => void, settle?: () => HTML
 }
 
 export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
-  const [cur, setCur] = useState<{ pin: Pin; i: number } | null>(null);
+  const [cur, setCur] = useState<{ pin: Pin; i: number; extra?: { pin: Pin; after: string }[] } | null>(null);
   const open = useCallback(
     (i: number) => {
       const pin = pins[i];
       if (!pin) return;
-      morph(tileImg(pin.id), () => setCur({ pin, i }), () => document.querySelector<HTMLImageElement>('.lb-frame img'));
+      morph(tileImg(pin.id), () => setCur({ pin, i }), () => document.querySelector<HTMLImageElement>('.lb-slide.cur .lb-frame img'));
     },
     [pins],
   );
@@ -1090,9 +1094,16 @@ export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
   const show = useCallback((pin: Pin) => setCur({ pin, i: 0 }), []);
   let view: ReactNode = null;
   if (cur) {
-    const found = pins.findIndex((p) => p.id === cur.pin.id);
-    const at = Math.min(cur.i, pins.length);
-    const list = found >= 0 ? pins : [...pins.slice(0, at), cur.pin, ...pins.slice(at)];
+    // ones opened from another picture's details sit right after that one, wherever else they are
+    let all = pins;
+    for (const x of cur.extra ?? []) {
+      all = all.filter((p) => p.id !== x.pin.id);
+      const at = all.findIndex((p) => p.id === x.after) + 1;
+      if (at) all = [...all.slice(0, at), x.pin, ...all.slice(at)];
+    }
+    const found = all.findIndex((p) => p.id === cur.pin.id);
+    const at = Math.min(cur.i, all.length);
+    const list = found >= 0 ? all : [...all.slice(0, at), cur.pin, ...all.slice(at)];
     const index = found >= 0 ? found : at;
     view = (
       <Lightbox
@@ -1100,10 +1111,12 @@ export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
         index={index}
         onIndex={(n) => {
           if (!list[n]) return;
-          setCur({ pin: list[n], i: n });
+          setCur({ pin: list[n], i: n, extra: cur.extra });
           // swiping towards the end of what's loaded: fetch the next page
           if (n >= list.length - 4) onNearEnd?.();
         }}
+        // from "More like this": it slots in after this one, so back is a swipe away
+        onShow={(pin) => setCur({ pin, i: index + 1, extra: [...(cur.extra ?? []).filter((x) => x.pin.id !== pin.id), { pin, after: cur.pin.id }] })}
         onClose={() => {
           const id = cur.pin.id;
           const img = tileImg(id);
@@ -1172,11 +1185,13 @@ function Lightbox({
   pins,
   index,
   onIndex,
+  onShow,
   onClose,
 }: {
   pins: Pin[];
   index: number;
   onIndex: (i: number) => void;
+  onShow: (pin: Pin) => void;
   onClose: () => void;
 }) {
   const pin = pins[index];
@@ -1188,11 +1203,17 @@ function Lightbox({
   // pinch (touch, trackpad), ctrl+scroll, + / - / 0 keys; resets on every new picture
   const { zoom, zoomRef, set: setZoom, step, consumeDrag } = usePinchZoom(lbRef, pin?.id);
   const zoomed = isZoomed(zoom);
+  /** the details: a sheet on phones, a column on wide screens; they stay open from picture to picture */
+  const [more, setMore] = useState(false);
+  /** phones: a tap clears everything but the picture; another brings it back */
+  const [bare, setBare] = useState(false);
   // one listener for the viewer's life; it reads the latest handlers through a ref
   const keys = useRef<(e: KeyboardEvent) => void>(() => {});
   keys.current = (e) => {
     if ((e.target as HTMLElement | null)?.closest('input, textarea')) return;
-    if (e.key === 'Escape') onClose();
+    if (e.key === 'Escape') return more ? setMore(false) : onClose();
+    if (e.key === 'i' && !e.metaKey && !e.ctrlKey) setMore(!more);
+    if (e.key === 'ArrowUp' && !more) setMore(true);
     if (e.key === 'ArrowLeft') prev();
     if (e.key === 'ArrowRight') next();
     if (e.key === '+' || e.key === '=') step(1.6);
@@ -1223,6 +1244,12 @@ function Lightbox({
     // warm the neighbours (two ahead: swiping forward is the common case)
     [pins[index + 1], pins[index + 2], pins[index - 1]].forEach((p) => p && warmFull(p));
   }, [index, pins]);
+  // the pictures either side, in place for the finger: after the opening animation, not during it
+  const [sides, setSides] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setSides(true), 320);
+    return () => clearTimeout(t);
+  }, []);
   // time spent with a picture is the quietest sign of liking it (kept on this device: taste.ts)
   useEffect(() => {
     if (!pin) return;
@@ -1232,139 +1259,113 @@ function Lightbox({
       if (document.visibilityState === 'visible' && s > 2.5 && s < 600) signals.note(pin, s > 9 ? 'study' : 'look');
     };
   }, [pin?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const touch = useRef<{ x: number; y: number } | null>(null);
   const lastTap = useRef(0);
+  const tapTimer = useRef(0);
+  useEffect(() => () => clearTimeout(tapTimer.current), [pin?.id]);
   const [burst, setBurst] = useState(false);
-  const [drag, setDrag] = useState(0);
+  useSwipe(lbRef, {
+    enabled: () => !isZoomed(zoomRef.current),
+    canPrev: index > 0,
+    canNext: index < pins.length - 1,
+    details: more,
+    // in the same frame as the strip going back to rest: the picture doesn't blink
+    onPrev: () => flushSync(prev),
+    onNext: () => flushSync(next),
+    onDown: () => (more ? setMore(false) : onClose()),
+    onUp: () => {
+      setBare(false);
+      setMore(true);
+    },
+  });
   const veiledNow = useVeiled(pin);
   if (!pin) return null;
-  // a GIF or clip plays (once any warning is lifted); a still is a picture
-  const Frame = pin.media && pin.stream && !veiledNow ? LbMedia : LbImage;
+  // a video has its own controls to show and hide
+  const clear = bare && !more && !(pin.media === 'video' && !veiledNow);
+  const tapped = () => {
+    if (consumeDrag()) return;
+    const now = Date.now();
+    const double = now - lastTap.current < 300;
+    lastTap.current = double ? 0 : now;
+    // zoomed in: a click (or double-tap) goes back to the whole picture
+    if (isZoomed(zoomRef.current)) {
+      if (!coarsePointer() || double) setZoom({ s: 1, x: 0, y: 0 });
+      return;
+    }
+    if (!coarsePointer()) return onClose();
+    // double-tap saves; a single tap shows only the picture (once it can't become a double)
+    clearTimeout(tapTimer.current);
+    if (double) {
+      if (!saved) toggleSaved(pin);
+      setBurst(true);
+      setTimeout(() => setBurst(false), 650);
+    } else tapTimer.current = window.setTimeout(() => (more ? setMore(false) : setBare((b) => !b)), 300);
+  };
+  const less = () => {
+    signals.note(pin, 'less');
+    dispatchEvent(new CustomEvent('oc-removed', { detail: pin.id }));
+    if (index < pins.length - 1) onIndex(index + 1);
+    else onClose();
+  };
   return (
     <div
       ref={lbRef}
-      className={`lb${zoomed ? ' zoomed' : ''}`}
+      className={`lb${zoomed ? ' zoomed' : ''}${more ? ' more' : ''}${clear ? ' bare' : ''}${sides ? ' settled' : ''}`}
       role="dialog"
       aria-modal="true"
       aria-label={pin.title || 'Image viewer'}
       tabIndex={-1}
-      onClick={(e) => e.target === e.currentTarget && onClose()}
-      onTouchStart={(e) => {
-        // two fingers or a zoomed picture: that's pinch / pan, not a swipe;
-        // nor is a finger on a video's controls (scrubbing, the volume, a menu)
-        const onControls = !!(e.target as HTMLElement).closest?.('[data-no-swipe]');
-        if (e.touches.length > 1 || isZoomed(zoomRef.current) || onControls) {
-          touch.current = null;
-          setDrag(0);
-          return;
-        }
-        touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-      }}
-      onTouchMove={(e) => {
-        if (e.touches.length > 1) {
-          touch.current = null;
-          setDrag(0);
-        }
-        if (!touch.current) return;
-        const dy = e.touches[0].clientY - touch.current.y;
-        const dx = e.touches[0].clientX - touch.current.x;
-        if (dy > 0 && Math.abs(dy) > Math.abs(dx)) setDrag(dy);
-      }}
-      onTouchEnd={(e) => {
-        if (!touch.current) return;
-        const dx = e.changedTouches[0].clientX - touch.current.x;
-        const dy = e.changedTouches[0].clientY - touch.current.y;
-        touch.current = null;
-        setDrag(0);
-        if (dy > 110 && Math.abs(dx) < 80) return onClose(); // swipe down closes
-        // swipe up: more like this picture (its own page)
-        if (dy < -110 && Math.abs(dx) < 80) return void lbRef.current?.querySelector<HTMLAnchorElement>('a[title="More like this"]')?.click();
-        if (dx > 50 && Math.abs(dy) < 60) prev();
-        if (dx < -50 && Math.abs(dy) < 60) next();
-      }}
-      style={drag ? { background: `rgba(0,0,0,${Math.max(0.3, 0.94 - drag / 500)})` } : undefined}
     >
-      <Frame
-        key={pin.id}
-        pin={pin}
-        zoomed={zoomed}
-        scale={zoom.s}
-        style={
-          zoomed
-            ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }
-            : drag
-              ? { transform: `translateY(${drag}px) scale(${Math.max(0.85, 1 - drag / 1500)})` }
-              : undefined
-        }
-        onClick={() => {
-          if (consumeDrag()) return;
-          // zoomed in: a click (or double-tap) goes back to the whole picture
-          if (isZoomed(zoomRef.current)) {
-            if (!coarsePointer() || Date.now() - lastTap.current < 300) setZoom({ s: 1, x: 0, y: 0 });
-            lastTap.current = Date.now();
-            return;
-          }
-          // double-tap saves (phones); a single click/tap closes on desktop
-          const now = Date.now();
-          if (now - lastTap.current < 300) {
-            lastTap.current = 0;
-            if (!saved) toggleSaved(pin);
-            setBurst(true);
-            setTimeout(() => setBurst(false), 650);
-            return;
-          }
-          lastTap.current = now;
-          if (!coarsePointer()) onClose();
-        }}
-      />
+      <div className="lb-track">
+        {[-1, 0, 1].map((d) => {
+          const p = pins[index + d];
+          if (!p || (d && (!sides || p.id === pin.id))) return null;
+          // a GIF or clip plays (once any warning is lifted), and only on screen; a still is a picture
+          const Frame = !d && p.media && p.stream && !veiledNow ? LbMedia : LbImage;
+          return (
+            <div
+              key={p.id}
+              className={`lb-slide${d ? '' : ' cur'}`}
+              style={d ? { left: `calc(${d} * (100% + ${SLIDE_GAP}px))` } : undefined}
+              inert={d !== 0}
+              onClick={(e) => e.target === e.currentTarget && tapped()}
+            >
+              <Frame
+                pin={p}
+                zoomed={!d && zoomed}
+                scale={d ? 1 : zoom.s}
+                style={!d && zoomed ? { transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` } : undefined}
+                onClick={tapped}
+              />
+            </div>
+          );
+        })}
+      </div>
       {burst && (
         <span className="lb-burst" aria-hidden>
           <Heart size={84} fill="currentColor" />
         </span>
       )}
       <div className="lb-bar" ref={barRef}>
-        <div className="lb-meta">
-          <strong title={pin.title} dir="auto">
-            {pin.title}
-          </strong>
-          {/* each part isolated: a right-to-left name mustn't reorder "1280 × 1707" */}
-          <span>
-            {[pin.source, pin.creator && pin.creator !== pin.source ? pin.creator : '', pin.w && pin.h ? `${pin.w} × ${pin.h}` : '', pin.dur ? fmtDur(pin.dur) : '']
-              .filter(Boolean)
-              .map((part, i) => (
-                <Fragment key={i}>
-                  {i > 0 && ' · '}
-                  <bdi>{part}</bdi>
-                </Fragment>
-              ))}
-          </span>
-          {pin.why && (
-            <span className="lb-why">
-              {pin.why.k === 'taste' ? <>Because you like <bdi>{pin.why.l}</bdi></> : pin.why.k === 'near' ? <>Not far from <bdi>{pin.why.l}</bdi></> : 'Something different'}
-              <button
-                className="linkish"
-                onClick={() => {
-                  signals.note(pin, 'less');
-                  dispatchEvent(new CustomEvent('oc-removed', { detail: pin.id }));
-                  if (index < pins.length - 1) onIndex(index + 1);
-                  else onClose();
-                }}
-              >
-                Less like this
-              </button>
-            </span>
-          )}
-          {(
-            <div className="lb-tags">
-              <Swatches key={pin.id} pin={pin} />
+        {more ? (
+          <Details key={pin.id} pin={pin} onLeave={onClose} onShow={onShow} onLess={less} />
+        ) : (
+          <div className="lb-meta">
+            <button className="lb-open" onClick={() => setMore(true)} aria-label="Details" title="Details (I)">
+              <strong dir="auto">{pin.title}</strong>
+              <ChevronUp size={16} />
+            </button>
+            <Facts pin={pin} />
+            <Why pin={pin} onLess={less} />
+            <ScrollRow key={pin.id} className="lb-tags scroll">
               {pin.tags?.map((t) => (
                 <a key={t} href={href.feed(t)} onClick={onClose}>
                   {t}
                 </a>
               ))}
-            </div>
-          )}
-        </div>
+              <Swatches pin={pin} />
+            </ScrollRow>
+          </div>
+        )}
         <div className="lb-actions">
           <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)} aria-pressed={saved}>
             <Bookmark size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save'}
@@ -1414,42 +1415,6 @@ function Lightbox({
         </button>
       )}
     </div>
-  );
-}
-
-/** The picture's own colours: tap one to copy it. */
-function Swatches({ pin }: { pin: Pin }) {
-  const [cols, setCols] = useState<string[]>([]);
-  const [copied, setCopied] = useState<string | null>(null);
-  useEffect(() => {
-    if (pin.warn) return;
-    let live = true;
-    // after the picture itself: swiping past quickly costs nothing
-    const t = setTimeout(() => void paletteOf([pin], 5).then((c) => live && setCols([...new Set(c)]), () => {}), 350);
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [pin]);
-  if (!cols.length) return null;
-  return (
-    <span className="lb-colours" role="group" aria-label="Colours">
-      {cols.map((c) => (
-        <button
-          key={c}
-          style={{ background: c }}
-          title={copied === c ? 'Copied' : `Copy ${c.toUpperCase()}`}
-          aria-label={`Copy ${c}`}
-          onClick={() =>
-            void navigator.clipboard?.writeText(c.toUpperCase()).then(() => {
-              setCopied(c);
-              setTimeout(() => setCopied(null), 1100);
-            })
-          }
-        />
-      ))}
-      {copied && <span className="lb-copied" role="status">{copied.toUpperCase()} copied</span>}
-    </span>
   );
 }
 

@@ -604,8 +604,13 @@ export function VideoPlayer({ pin, style, zoomed }: { pin: Pin; style?: CSSPrope
   // a single tap waits a moment: it may be the first of two (a skip), which shouldn't hide the bar
   const pendingTap = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(pendingTap.current), []);
+  const downAt = useRef<{ x: number; y: number } | null>(null);
   const onSurface = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+    // the end of a swipe or a pinch isn't a tap
+    const d0 = downAt.current;
+    downAt.current = null;
+    if (!d0 || Math.hypot(e.clientX - d0.x, e.clientY - d0.y) > 10) return;
     const r = e.currentTarget.getBoundingClientRect();
     const fx = (e.clientX - r.left) / r.width;
     const side = fx < 0.33 ? 'l' : fx > 0.67 ? 'r' : 'c';
@@ -748,7 +753,7 @@ export function VideoPlayer({ pin, style, zoomed }: { pin: Pin; style?: CSSPrope
         preload="auto"
         aria-label={pin.title || 'Video'}
       />
-      <div className="vp-surface" onPointerUp={onSurface} />
+      <div className="vp-surface" onPointerDown={(e) => (downAt.current = e.isPrimary ? { x: e.clientX, y: e.clientY } : null)} onPointerUp={onSurface} />
 
       {waiting && !failed && !(paused && (shown || blocked)) && <span className="vp-spin" aria-label="Loading" />}
       {paused && (shown || blocked) && !scrubbing && !failed && (

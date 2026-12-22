@@ -5,6 +5,8 @@ export type Zoom = { s: number; x: number; y: number };
 type Pt = { x: number; y: number };
 export const IDENTITY: Zoom = { s: 1, x: 0, y: 0 };
 export const MAX_ZOOM = 6;
+/** The picture on screen: its neighbours wait on either side of it. */
+const FRAME = '.lb-slide.cur .lb-frame';
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v)) || 0; // no -0
 
@@ -51,7 +53,7 @@ export function usePinchZoom(root: RefObject<HTMLElement | null>, resetKey: unkn
   useEffect(() => {
     const el = root.current;
     if (!el) return;
-    const frame = () => el.querySelector<HTMLElement>('.lb-frame');
+    const frame = () => el.querySelector<HTMLElement>(FRAME);
     /** untransformed centre and size of the frame */
     const geom = () => {
       const f = frame();
@@ -186,7 +188,7 @@ export function usePinchZoom(root: RefObject<HTMLElement | null>, resetKey: unkn
   /** Keyboard and buttons: zoom by a factor about the frame's centre. */
   const step = useCallback(
     (factor: number) => {
-      const f = root.current?.querySelector<HTMLElement>('.lb-frame');
+      const f = root.current?.querySelector<HTMLElement>(FRAME);
       if (!f) return;
       const r = f.getBoundingClientRect();
       const z = cur.current;
