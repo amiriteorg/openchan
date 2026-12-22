@@ -248,7 +248,7 @@ export function persisted<T>(key: string, initial: T) {
   };
 }
 
-function memory<T>(initial: T) {
+export function memory<T>(initial: T) {
   let value = initial;
   const subs = new Set<() => void>();
   return {

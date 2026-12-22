@@ -29,7 +29,7 @@ import { itemBlocked, urlBlocked } from './adminSettings';
 import { enabledSourceIds, getSourceInfos, interleave, runSources, wikiLegacyStreams } from './sources';
 import { handleStream, signStream, streamState } from './stream';
 import { analyze as analyzeQuality } from './quality';
-import { topicFor } from '../src/lib/categories';
+import { TOPICS, topicFor } from '../src/lib/categories';
 import { gate, identityKeys } from './relevance';
 import { parseQuery, rerank } from './rerank';
 import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
@@ -43,6 +43,7 @@ import { readableTag, relatedTerms, safeSuggestion } from './suggest';
 const webHost = (it: WebImage) => (it.source === 'web' ? (it.sourceName || '').toLowerCase().replace(/^www\./, '') : undefined);
 import { webCrawler } from './webCrawler';
 import { withDeadline } from './util';
+import { LikeSession } from './similar';
 import { PublicStoreError, publicStore } from './publicStore';
 
 type Next = (err?: unknown) => void;
@@ -506,6 +507,52 @@ function addInSlices(items: WebImage[], query: string, page: number) {
   return keep.length ? indexStore.addMany(keep, query, page).catch(() => 0) : Promise.resolve(0);
 }
 
+/** Open "more like this" pages: each keeps its place, so page 12 follows from page 11. */
+const likeSessions = new Map<string, { s: LikeSession; seed: WebImage; at: number }>();
+const topicWords = new Set(TOPICS.flatMap((t) => [...t.tags, ...t.terms.filter((x) => !x.includes(' '))]));
+async function moreLike(id: string, page: number, mature: boolean, hideAi: boolean, ms: number) {
+  const key = `${id}|${mature ? 1 : 0}${hideAi ? 1 : 0}`;
+  let open = likeSessions.get(key);
+  if (!open || Date.now() - open.s.at > 45 * 60_000) {
+    const seed: WebImage | undefined = indexStore.get(id) ?? (mature ? adultIndex.get(id) : undefined) ?? recentItems.get(id);
+    if (!seed || (seed.mature && !mature)) return null;
+    // an adult picture's likes are mostly in the adult index; everything else's never are
+    const stores = seed.mature ? [adultIndex, indexStore] : [indexStore];
+    const both = async (ask: (x: typeof indexStore) => Promise<{ items: IndexedImage[] }>) => ({ items: (await Promise.all(stores.map((x) => ask(x).catch(() => ({ items: [] as IndexedImage[] }))))).flatMap((r) => r.items) });
+    const base = { mature, hideAi, quick: true };
+    open = {
+      seed,
+      at: Date.now(),
+      s: new LikeSession(
+        seed,
+        {
+          total: () => stores[0].size,
+          freq: (w) => stores[0].docFreqAsync(w),
+          search: (p) => both((x) => x.searchAsync({ ...base, ...p })),
+          loose: (x, offset) => both((st) => st.similarAsync(x, { ...base, limit: 110, offset })),
+          atHand: (it) => likeInPool(seed.mature ? [homePool, adultPool] : [homePool], [it], () => true, 150),
+          known: (w) => topicWords.has(w),
+          keys: identityKeys,
+        },
+        (it) => (mature || !it.mature) && !(hideAi && (it.ai === 'ai' || it.ai === 'likely')) && !(it.mature && forbiddenAdult(it)),
+      ),
+    };
+  }
+  open.at = Date.now();
+  likeSessions.delete(key);
+  likeSessions.set(key, open);
+  while (likeSessions.size > 120) likeSessions.delete(likeSessions.keys().next().value as string);
+  const r = await open.s.page(page, ms);
+  // the next page is worked out while this one is being looked at
+  if (page > 1 || r.items.length) setImmediate(() => open!.s.ahead());
+  return { ...r, seed: open.seed, terms: open.s.terms };
+}
+
+/** live pictures of the searches running right now, source by source (the quick half borrows them) */
+const liveSoFar = new Map<string, Awaited<ReturnType<typeof runSources>>>();
+/** how many of them make a page worth showing early */
+const EARLY_ENOUGH = 16;
+
 /** "more like this" answers that came too late for their page */
 const likeLate = new Map<string, Awaited<ReturnType<typeof indexStore.similarAsync>>>();
 
@@ -539,6 +586,24 @@ async function search(
   const job = (async (): Promise<SearchResponse> => {
     // "More like this": like:<item id>
     if (query.startsWith('like:')) {
+      // one picture: a page that goes on for as long as it's read (server/similar.ts)
+      const one = query.slice(5).trim();
+      if (!/\s/.test(one) && !filterKey(filters)) {
+        const found = await moreLike(one, page, mature, hideAi, fast ? 250 : 2200);
+        if (found) {
+          const kept = motion(serveFilter(gate(found.items, { query: '', hideAi, keepOrder: true }).kept, mature)).map((i) => ({ ...i, indexed: true }));
+          const response: SearchResponse = {
+            query, page, results: kept, sources: [], indexedCount: kept.length, mature, terms: found.terms,
+            // the picture itself heads its page: like:<id> doubles as the picture's own address
+            origin: page === 1 ? serveFilter([found.seed], mature)[0] : undefined,
+            partial: found.partial || undefined,
+            complete: !found.partial,
+            end: found.done || undefined,
+          };
+          putSearch(key, response, found.partial ? 700 : undefined);
+          return response;
+        }
+      }
       const limit = 60;
       const ids = query.slice(5).split(/\s+/).filter(Boolean).slice(0, 40);
       const stored = ids.map((x) => indexStore.get(x)).filter((x): x is IndexedImage => !!x);
@@ -676,7 +741,10 @@ async function search(
     })();
     indexHalf.catch(() => {});
 
+    const soFar: Awaited<ReturnType<typeof runSources>> = [];
+    if (!fast && liveCanPass) liveSoFar.set(rawKey, soFar);
     const outcomes = fast || !liveCanPass ? [] : await runSources(words, page, {
+      onEach: (o) => o.items.length && soFar.push(o),
       mature,
       topic,
       video: !!filters.video,
@@ -689,7 +757,7 @@ async function search(
       // most sources in and a full page to show: go (a background refresh waits for everyone)
       enough: deadlineMs <= SEARCH_DEADLINE_MS ? { share: 0.6, items: 100, after: 1100 } : undefined,
       onLate: (late) => void addInSlices(late.items, words, page),
-    });
+    }).finally(() => liveSoFar.get(rawKey) === soFar && liveSoFar.delete(rawKey));
     partial = outcomes.some((o) => o.error === 'still loading');
     noteSourceOutcomes(outcomes.map((o) => ({ id: o.id, ms: o.ms, count: o.items.length, error: o.error })));
     const live = interleave(outcomes);
@@ -716,7 +784,7 @@ async function search(
 
     // relevance + quality bar (see server/relevance.ts)
     const gated = gate(live, { topic, query: words, hideAi, keepOrder: true, ...ruled });
-    const fresh = gated.kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
+    let fresh = gated.kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
 
     // the local index (a million crawled pictures, probed for quality) is searched alongside
     let local: WebImage[] = [];
@@ -736,6 +804,17 @@ async function search(
       ).kept.map((i) => ({ ...i, indexed: true }));
     } catch {
       // ignore index errors
+    }
+    // the quick half with a cold index: the full page is being put together at the same moment,
+    // so what its first sources brought goes out now instead of nothing
+    if (fast && !local.length && partial) {
+      for (;;) {
+        const early = interleave([...(liveSoFar.get(rawKey) ?? [])]);
+        fresh = gate(early, { topic, query: words, hideAi, keepOrder: true, ...ruled }).kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
+        if (fresh.length >= EARLY_ENOUGH || Date.now() - t0 > 1100 || !liveSoFar.has(rawKey)) break;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      if (fresh.length < EARLY_ENOUGH) fresh = [];
     }
 
     // 18+ on: the separate adult index joins the page (never otherwise)
@@ -1089,7 +1168,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
     // "like:" a set of pictures carries their ids (a collection's worth); words stay short
     const q = qRaw.slice(0, qRaw.startsWith('like:') ? 2400 : 120);
     const pageRaw = parseInt(url.searchParams.get('page') || '1', 10);
-    const page = Number.isFinite(pageRaw) ? Math.min(Math.max(pageRaw, 1), 20) : 1;
+    // more like one picture goes on; a search's pages thin out long before this
+    const page = Number.isFinite(pageRaw) ? Math.min(Math.max(pageRaw, 1), q.startsWith('like:') ? 60 : 20) : 1;
     const mature = url.searchParams.get('mature') === '1';
     const indexOnly = url.searchParams.get('indexOnly') === '1';
     if (!q) {
@@ -1109,7 +1189,8 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       const origin = found.origin && !itemBlocked(found.origin) ? (full ? found.origin : slimResult(found.origin)) : undefined;
       // the same for everyone who asks: browsers keep it briefly, the edge Worker for a minute
       // (an empty page may be a source hiccup, so that one is asked again)
-      if (results.length > 11 || (results.length && !found.partial)) res.setHeader('Cache-Control', 'public, max-age=30');
+      // (nor is an unfinished "more like this" page kept: asked again, it has more)
+      if ((results.length > 11 && !(found.partial && q.startsWith('like:'))) || (results.length && !found.partial)) res.setHeader('Cache-Control', 'public, max-age=30');
       const apps = page === 1 ? appsFor(q) : [];
       if (apps.length) warmApps(apps);
       sendJson(res, 200, { ...found, origin, results: full ? results : results.map(slimResult), apps: apps.length ? apps.map(appCard) : undefined });

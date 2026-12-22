@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowUpRight, Ban, Camera, LayoutPanelTop, ThumbsDown, Bookmark, EyeOff, Check, Compass, Download, Heart, LayoutGrid, ChevronLeft, ChevronRight, ChevronUp, FolderPlus, MessageSquare, PenSquare, Plus, Search, Send, Sparkles, UserRound, X } from 'lucide-react';
 import { createCollection, downloadPin, toggleInCollection } from './collections';
-import { Details, Facts, Swatches, Why } from './details';
+import { Details, Facts, Swatches, warmLike, Why } from './details';
 import { SLIDE_GAP, useSwipe } from './swipe';
 import { matchFile } from './match';
 import { useUnread } from './watch';
@@ -18,6 +18,7 @@ import {
   handStore,
   href,
   matureStore,
+  memory,
   openPost,
   recentStore,
   rememberSearch,
@@ -1024,14 +1025,18 @@ function LbImage({ pin, style, zoomed, scale = 1, onClick }: { pin: Pin; style?:
     if (!wantSharp || sharp) return;
     const hi = new Image();
     hi.decoding = 'async';
-    hi.onload = () => setSharp(pin.orig!);
+    hi.onload = () => void hi.decode().catch(() => {}).then(() => setSharp(pin.orig!));
     hi.src = pin.orig!;
   }, [wantSharp]); // eslint-disable-line react-hooks/exhaustive-deps
   const a = Math.min(4, Math.max(0.25, pinAspect(pin)));
   return (
     <div className={`lb-frame${zoomed ? ' zoomed' : ''}${veiled ? ' veiled' : ''}`} style={{ ...style, ['--a' as string]: String(a) }} onClick={onClick}>
       {!ready && pin.srcset && <img className="lb-ph" src={pin.thumb} srcSet={pin.srcset} sizes={GRID_SIZES} alt="" decoding="async" />}
-      <img className={`lb-img${ready ? ' in' : ''}`} src={sharp ?? (lost ? pin.thumb : pin.full)} alt={pin.title} decoding="async" onLoad={() => setReady(true)} onError={() => setLost(true)} />
+      <img className={`lb-img${ready ? ' in' : ''}`} src={sharp ?? (lost ? pin.thumb : pin.full)} alt={pin.title} decoding="async"
+        // decoded before it's shown, off the page's own thread: a swipe never waits for it
+        onLoad={(e) => void e.currentTarget.decode().catch(() => {}).then(() => setReady(true))}
+        onError={() => setLost(true)}
+      />
       {veiled && (
         <button
           className="veil"
@@ -1086,67 +1091,78 @@ function morph(tile: HTMLElement | null, update: () => void, settle?: () => HTML
   settled(t, () => (tile.style.viewTransitionName = ''));
 }
 
+type Shown = { pin: Pin; i: number; extra?: { pin: Pin; after: string }[] } | null;
+
+/**
+ * The viewer for a list of pictures. What it's showing lives in the viewer's own host, not
+ * in the page: turning to the next picture redraws the viewer, never the grid behind it.
+ */
 export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
-  const [cur, setCur] = useState<{ pin: Pin; i: number; extra?: { pin: Pin; after: string }[] } | null>(null);
+  const [shown] = useState(() => memory<Shown>(null));
+  const latest = useRef(pins);
+  latest.current = pins;
   const open = useCallback(
     (i: number) => {
-      const pin = pins[i];
+      const pin = latest.current[i];
       if (!pin) return;
-      morph(tileImg(pin.id), () => setCur({ pin, i }), () => document.querySelector<HTMLImageElement>('.lb-slide.cur .lb-frame img'));
+      morph(tileImg(pin.id), () => shown.set({ pin, i }), () => document.querySelector<HTMLImageElement>('.lb-slide.cur .lb-frame img'));
     },
-    [pins],
+    [shown],
   );
   /** a picture that isn't in the grid (a page's own picture): it leads the viewer's list */
-  const show = useCallback((pin: Pin) => setCur({ pin, i: 0 }), []);
-  let view: ReactNode = null;
-  if (cur) {
-    // ones opened from another picture's details sit right after that one, wherever else they are
-    let all = pins;
-    for (const x of cur.extra ?? []) {
-      all = all.filter((p) => p.id !== x.pin.id);
-      const at = all.findIndex((p) => p.id === x.after) + 1;
-      if (at) all = [...all.slice(0, at), x.pin, ...all.slice(at)];
-    }
-    const found = all.findIndex((p) => p.id === cur.pin.id);
-    const at = Math.min(cur.i, all.length);
-    const list = found >= 0 ? all : [...all.slice(0, at), cur.pin, ...all.slice(at)];
-    const index = found >= 0 ? found : at;
-    view = (
-      <Lightbox
-        pins={list}
-        index={index}
-        onIndex={(n) => {
-          if (!list[n]) return;
-          setCur({ pin: list[n], i: n, extra: cur.extra });
-          // swiping towards the end of what's loaded: fetch the next page
-          if (n >= list.length - 4) onNearEnd?.();
-        }}
-        // from "More like this": it slots in after this one, so back is a swipe away
-        onShow={(pin) => setCur({ pin, i: index + 1, extra: [...(cur.extra ?? []).filter((x) => x.pin.id !== pin.id), { pin, after: cur.pin.id }] })}
-        onClose={() => {
-          const id = cur.pin.id;
-          const img = tileImg(id);
-          const back = () => {
-            setCur(null);
-            // leave the grid where the last picture viewed is
-            requestAnimationFrame(() => document.querySelector(`[data-pin="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }));
-          };
-          // the grid is scroll-locked under the viewer: only a tile in sight can take the picture back
-          if (!img) return back();
-          const r = img.getBoundingClientRect();
-          if (r.bottom < 0 || r.top > innerHeight) return back();
-          const doc = document as ViewTransitionDoc;
-          if (!doc.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return back();
-          const t = doc.startViewTransition(() => {
-            flushSync(() => setCur(null));
-            img.style.viewTransitionName = 'oc-pic';
-          });
-          settled(t, () => (img.style.viewTransitionName = ''));
-        }}
-      />
-    );
+  const show = useCallback((pin: Pin) => shown.set({ pin, i: 0 }), [shown]);
+  return { open, show, view: <LightboxHost shown={shown} pins={pins} onNearEnd={onNearEnd} /> };
+}
+
+function LightboxHost({ shown, pins, onNearEnd }: { shown: ReturnType<typeof memory<Shown>>; pins: Pin[]; onNearEnd?: () => void }) {
+  const cur = useStore(shown);
+  const setCur = shown.set;
+  if (!cur) return null;
+  // ones opened from another picture's details sit right after that one, wherever else they are
+  let all = pins;
+  for (const x of cur.extra ?? []) {
+    all = all.filter((p) => p.id !== x.pin.id);
+    const at = all.findIndex((p) => p.id === x.after) + 1;
+    if (at) all = [...all.slice(0, at), x.pin, ...all.slice(at)];
   }
-  return { open, show, view };
+  const found = all.findIndex((p) => p.id === cur.pin.id);
+  const at = Math.min(cur.i, all.length);
+  const list = found >= 0 ? all : [...all.slice(0, at), cur.pin, ...all.slice(at)];
+  const index = found >= 0 ? found : at;
+  return (
+    <Lightbox
+      pins={list}
+      index={index}
+      onIndex={(n) => {
+        if (!list[n]) return;
+        setCur({ pin: list[n], i: n, extra: cur.extra });
+        // swiping towards the end of what's loaded: fetch the next page
+        if (n >= list.length - 4) onNearEnd?.();
+      }}
+      // from "More like this": it slots in after this one, so back is a swipe away
+      onShow={(pin) => setCur({ pin, i: index + 1, extra: [...(cur.extra ?? []).filter((x) => x.pin.id !== pin.id), { pin, after: cur.pin.id }] })}
+      onClose={() => {
+        const id = cur.pin.id;
+        const img = tileImg(id);
+        const back = () => {
+          setCur(null);
+          // leave the grid where the last picture viewed is
+          requestAnimationFrame(() => document.querySelector(`[data-pin="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }));
+        };
+        // the grid is scroll-locked under the viewer: only a tile in sight can take the picture back
+        if (!img) return back();
+        const r = img.getBoundingClientRect();
+        if (r.bottom < 0 || r.top > innerHeight) return back();
+        const doc = document as ViewTransitionDoc;
+        if (!doc.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return back();
+        const t = doc.startViewTransition(() => {
+          flushSync(() => setCur(null));
+          img.style.viewTransitionName = 'oc-pic';
+        });
+        settled(t, () => (img.style.viewTransitionName = ''));
+      }}
+    />
+  );
 }
 
 /**
@@ -1211,14 +1227,20 @@ function Lightbox({
   const zoomed = isZoomed(zoom);
   /** the details: a sheet on phones, a column on wide screens; they stay open from picture to picture */
   const [more, setMore] = useState(false);
+  /** phones: the details fill the screen once they're being read through */
+  const [tall, setTall] = useState(false);
   /** phones: a tap clears everything but the picture; another brings it back */
   const [bare, setBare] = useState(false);
+  const closeMore = () => {
+    setMore(false);
+    setTall(false);
+  };
   // one listener for the viewer's life; it reads the latest handlers through a ref
   const keys = useRef<(e: KeyboardEvent) => void>(() => {});
   keys.current = (e) => {
     if ((e.target as HTMLElement | null)?.closest('input, textarea')) return;
-    if (e.key === 'Escape') return more ? setMore(false) : onClose();
-    if (e.key === 'i' && !e.metaKey && !e.ctrlKey) setMore(!more);
+    if (e.key === 'Escape') return more ? closeMore() : onClose();
+    if (e.key === 'i' && !e.metaKey && !e.ctrlKey) return more ? closeMore() : setMore(true);
     if (e.key === 'ArrowUp' && !more) setMore(true);
     if (e.key === 'ArrowLeft') prev();
     if (e.key === 'ArrowRight') next();
@@ -1242,7 +1264,11 @@ function Lightbox({
     if (!bar) return;
     // no measuring here: the observer's first report comes in the same frame, after the
     // browser's own layout, instead of forcing one in the middle of opening the viewer
-    const ro = new ResizeObserver(([e]) => lbRef.current?.style.setProperty('--bar-h', `${Math.ceil(e.borderBoxSize?.[0]?.blockSize ?? bar.offsetHeight)}px`));
+    const ro = new ResizeObserver(([e]) => {
+      const h = Math.ceil(e.borderBoxSize?.[0]?.blockSize ?? bar.offsetHeight);
+      // a sheet over most of the screen covers the picture; it doesn't squeeze it
+      if (h < innerHeight * 0.68) lbRef.current?.style.setProperty('--bar-h', `${h}px`);
+    });
     ro.observe(bar);
     return () => ro.disconnect();
   }, [!pin]);
@@ -1256,6 +1282,12 @@ function Lightbox({
     const t = setTimeout(() => setSides(true), 320);
     return () => clearTimeout(t);
   }, []);
+  // staying with a picture: what's like it is looked up before it's asked for
+  useEffect(() => {
+    if (!pin || pin.warn) return;
+    const t = setTimeout(() => warmLike(pin), 1400);
+    return () => clearTimeout(t);
+  }, [pin?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // time spent with a picture is the quietest sign of liking it (kept on this device: taste.ts)
   useEffect(() => {
     if (!pin) return;
@@ -1277,7 +1309,8 @@ function Lightbox({
     // in the same frame as the strip going back to rest: the picture doesn't blink
     onPrev: () => flushSync(prev),
     onNext: () => flushSync(next),
-    onDown: () => (more ? setMore(false) : onClose()),
+    // one step back at a time: the full sheet, the half one, the viewer
+    onDown: () => (tall ? setTall(false) : more ? closeMore() : onClose()),
     onUp: () => {
       setBare(false);
       setMore(true);
@@ -1304,7 +1337,7 @@ function Lightbox({
       if (!saved) toggleSaved(pin);
       setBurst(true);
       setTimeout(() => setBurst(false), 650);
-    } else tapTimer.current = window.setTimeout(() => (more ? setMore(false) : setBare((b) => !b)), 300);
+    } else tapTimer.current = window.setTimeout(() => (more ? closeMore() : setBare((b) => !b)), 300);
   };
   const less = () => {
     signals.note(pin, 'less');
@@ -1315,7 +1348,7 @@ function Lightbox({
   return (
     <div
       ref={lbRef}
-      className={`lb${zoomed ? ' zoomed' : ''}${more ? ' more' : ''}${clear ? ' bare' : ''}${sides ? ' settled' : ''}`}
+      className={`lb${zoomed ? ' zoomed' : ''}${more ? ' more' : ''}${more && tall ? ' tall' : ''}${clear ? ' bare' : ''}${sides ? ' settled' : ''}`}
       role="dialog"
       aria-modal="true"
       aria-label={pin.title || 'Image viewer'}
@@ -1353,7 +1386,17 @@ function Lightbox({
       )}
       <div className="lb-bar" ref={barRef}>
         {more ? (
-          <Details key={pin.id} pin={pin} onLeave={onClose} onShow={onShow} onLess={less} />
+          <Details
+            key={pin.id}
+            pin={pin}
+            onLeave={onClose}
+            onShow={(p) => {
+              setTall(false);
+              onShow(p);
+            }}
+            onLess={less}
+            onTall={() => setTall(true)}
+          />
         ) : (
           <div className="lb-meta">
             <button className="lb-open" onClick={() => setMore(true)} aria-label="Details" title="Details (I)">

@@ -293,6 +293,10 @@ export interface SearchPage {
   apps?: AppCard[];
   /** came out short while the server was still looking: ask again in a moment */
   short?: boolean;
+  /** the server was still looking: the same page has more in a moment */
+  partial?: boolean;
+  /** "more like this" has nothing further */
+  end?: boolean;
 }
 
 /**
@@ -322,15 +326,17 @@ export function searchPage(q: string, page: number, mature: boolean, showAi = fa
   const url = `/api/search?${p}`;
   const hit = pageCache.get(url);
   if (hit && Date.now() - hit.at < 60_000) return hit.p;
-  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; partial?: boolean; origin?: WebImage; apps?: AppCard[] }>(url).then((d) => ({
+  const req = json<{ results: WebImage[]; related?: Related[]; complete?: boolean; partial?: boolean; end?: boolean; origin?: WebImage; apps?: AppCard[] }>(url).then((d) => ({
     pins: d.results.filter((r) => r.thumbUrl || r.fullUrl).map(webPin),
     related: d.related ?? [],
     complete: d.complete !== false,
     origin: d.origin ? webPin(d.origin) : undefined,
     apps: d.apps,
     short: !!d.partial && d.results.length < 12,
+    partial: !!d.partial,
+    end: !!d.end,
   }));
-  void req.then((r) => r.short && pageCache.get(url)?.p === req && pageCache.delete(url), () => {});
+  void req.then((r) => (r.short || (r.partial && q.startsWith('like:'))) && pageCache.get(url)?.p === req && pageCache.delete(url), () => {});
   req.catch(() => pageCache.get(url)?.p === req && pageCache.delete(url));
   pageCache.set(url, { at: Date.now(), p: req });
   while (pageCache.size > 24) pageCache.delete(pageCache.keys().next().value as string);
@@ -349,15 +355,32 @@ export async function searchInSteps(
   f: Filters,
   onFirst: (first: SearchPage) => void,
 ): Promise<SearchPage> {
-  let first: SearchPage | null = null;
-  try {
-    first = await searchPage(q, page, mature, showAi, f, true);
-  } catch {
-    /* the full request below says whether the server is reachable */
-  }
-  if (first?.complete) return first;
-  if (first?.pins.length) onFirst(first);
-  return searchPage(q, page, mature, showAi, f);
+  // the full page is asked for as soon as it's clear the quick half has work to do, not after it:
+  // on a search nobody made lately that's a second saved. An answer the edge holds beats the timer.
+  let full: Promise<SearchPage> | null = null;
+  let whole = false;
+  let arrived!: (v: null) => void;
+  const fullIn = new Promise<null>((r) => (arrived = r));
+  const askFull = () =>
+    (full ??= searchPage(q, page, mature, showAi, f).then((r) => {
+      whole = true;
+      arrived(null);
+      return r;
+    }));
+  const timer = setTimeout(() => void askFull().catch(() => {}), 180);
+  const quick = searchPage(q, page, mature, showAi, f, true).then(
+    (first) => {
+      clearTimeout(timer);
+      if (first.complete) return first;
+      if (first.pins.length && !whole) onFirst(first);
+      return null;
+    },
+    // the full request says whether the server is reachable
+    () => null,
+  );
+  // whichever has the whole page first
+  const done = await Promise.race([quick, fullIn]);
+  return done ?? askFull();
 }
 
 /* ---------------- For you (server/foryou.ts) ---------------- */

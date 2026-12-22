@@ -1,7 +1,8 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type RefObject } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { searchPage, type Pin } from './api';
 import { paletteOf } from './collections';
+import { MediaBadge } from './media';
 import { fmtDur } from './mediaUtil';
 import { href, matureStore, showAiStore, signals, useStore, useVeiled } from './state';
 
@@ -71,42 +72,139 @@ export function Swatches({ pin }: { pin: Pin }) {
 
 const canCompare = (pin: Pin) => !pin.thread && !pin.app;
 
-/** Pictures like this one: null while looking. Nothing is asked until the details stay on a picture for a moment. */
-function useSimilar(pin: Pin): Pin[] | null {
-  const mature = useStore(matureStore);
-  const showAi = useStore(showAiStore);
-  const [pins, setPins] = useState<Pin[] | null>(null);
-  useEffect(() => {
-    if (!canCompare(pin)) return;
-    let live = true;
-    let t = 0;
-    const ask = (again: boolean) =>
-      searchPage(`like:${pin.id}`, 1, mature, showAi).then(
-        (r) => {
-          if (!live) return;
-          const found = r.pins.filter((p) => p.id !== pin.id).slice(0, 18);
-          if (found.length) setPins(found);
-          // the server was still looking: one more go
-          if (again && (r.short || !found.length)) t = window.setTimeout(() => void ask(false), 2500);
-          else if (!found.length) setPins([]);
-        },
-        () => live && setPins((p) => p ?? []),
-      );
-    t = window.setTimeout(() => void ask(true), 300);
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [pin.id, mature, showAi]); // eslint-disable-line react-hooks/exhaustive-deps
-  return pins;
+/*
+ * Pictures like this one, page after page. Kept per picture for the visit: swipe on and
+ * back, and the list and the place in it are as they were.
+ */
+interface Like {
+  pins: Pin[];
+  page: number;
+  end: boolean;
+  busy: Promise<void> | null;
+  failed: boolean;
+  scroll: number;
+}
+const likes = new Map<string, Like>();
+function likeOf(key: string): Like {
+  const had = likes.get(key);
+  const l = had ?? { pins: [], page: 1, end: false, busy: null, failed: false, scroll: 0 };
+  likes.delete(key);
+  likes.set(key, l);
+  if (likes.size > 30) likes.delete(likes.keys().next().value as string);
+  return l;
+}
+const likeKey = (id: string) => `${id}|${matureStore.get()}|${showAiStore.get()}`;
+
+/** The next stretch. The server answers with the sure matches first and the rest a moment later. */
+function moreLike(id: string, tell: () => void): Promise<void> {
+  const l = likeOf(likeKey(id));
+  if (l.end) return Promise.resolve();
+  if (l.busy) return l.busy.then(tell);
+  l.failed = false;
+  l.busy = (async () => {
+    const have = new Set([id, ...l.pins.map((p) => p.id)]);
+    for (let tries = 0; tries < 7; tries++) {
+      // the very first ask takes what the server has in memory, so something's there at once
+      const quick = l.page === 1 && !tries;
+      const r = await searchPage(`like:${id}`, l.page, matureStore.get(), showAiStore.get(), {}, quick);
+      const fresh = r.pins.filter((p) => !have.has(p.id) && have.add(p.id));
+      if (fresh.length) {
+        l.pins = [...l.pins, ...fresh];
+        tell();
+      }
+      if (quick && r.partial) continue;
+      if (r.end || (!r.partial && !r.pins.length) || l.page >= 60) l.end = true;
+      if (!r.partial) {
+        l.page++;
+        return;
+      }
+      if (fresh.length >= 24) return;
+      await new Promise((x) => setTimeout(x, 500 + tries * 500));
+    }
+    if (!l.pins.length) l.end = true;
+  })()
+    .catch(() => {
+      l.failed = true;
+    })
+    .finally(() => {
+      l.busy = null;
+    });
+  return l.busy.then(tell);
 }
 
-function MiniTile({ pin, onShow }: { pin: Pin; onShow: (p: Pin) => void }) {
+/** Someone is staying with a picture: its likes are looked up before they swipe up for them. */
+export function warmLike(pin: Pin) {
+  if (canCompare(pin) && !likeOf(likeKey(pin.id)).pins.length) void moreLike(pin.id, () => {});
+}
+
+const LikeTile = memo(function LikeTile({ pin, onShow }: { pin: Pin; onShow: (p: Pin) => void }) {
   const veiled = useVeiled(pin);
+  const [ready, setReady] = useState(false);
+  const [gone, setGone] = useState(false);
+  const a = Math.min(1.9, Math.max(0.56, pin.w && pin.h ? pin.w / pin.h : 1));
   return (
-    <button className={`lb-mini${veiled ? ' veiled' : ''}`} style={{ background: pin.color }} onClick={() => onShow(pin)} aria-label={pin.title || 'Similar picture'}>
-      <img src={pin.thumb} srcSet={pin.srcset} sizes="130px" alt="" loading="lazy" decoding="async" onError={(e) => e.currentTarget.parentElement?.remove()} />
+    <button className={`lb-mini${veiled ? ' veiled' : ''}`} style={{ aspectRatio: String(a), background: pin.color }} onClick={() => !gone && onShow(pin)} aria-label={pin.title || 'Similar picture'}>
+      {!gone && <img className={ready ? 'in' : ''} src={pin.thumb} srcSet={pin.srcset} sizes="(max-width: 760px) 50vw, 180px" alt="" loading="lazy" decoding="async" onLoad={() => setReady(true)} onError={() => setGone(true)} />}
+      <MediaBadge pin={pin} />
     </button>
+  );
+});
+
+/** Two columns, each picture under the shorter one: what's placed never moves when more arrive. */
+function LikeGrid({ pin, box, onShow }: { pin: Pin; box: RefObject<HTMLDivElement | null>; onShow: (p: Pin) => void }) {
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const l = likeOf(likeKey(pin.id));
+  const end = useRef<HTMLDivElement>(null);
+  const live = useRef(true);
+  const ask = useCallback(() => void moreLike(pin.id, () => live.current && redraw()), [pin.id]);
+  useEffect(() => {
+    live.current = true;
+    return () => void (live.current = false);
+  }, []);
+  // nothing is asked until the details stay on a picture for a moment (swiping past costs nothing)
+  useEffect(() => {
+    if (l.pins.length) return;
+    const t = setTimeout(ask, l.busy ? 0 : 250);
+    return () => clearTimeout(t);
+  }, [ask]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the next stretch is fetched about two screens before the end comes into view
+  useEffect(() => {
+    if (!end.current || l.end || l.failed || !l.pins.length) return;
+    const io = new IntersectionObserver(([e]) => e.isIntersecting && ask(), { root: box.current, rootMargin: '0px 0px 1400px 0px' });
+    io.observe(end.current);
+    return () => io.disconnect();
+  }, [l.pins.length, l.page, l.end, l.failed, ask, box]);
+  const cols = useMemo(() => {
+    const out: Pin[][] = [[], []];
+    const h = [0, 0];
+    for (const p of l.pins) {
+      const c = h[0] <= h[1] ? 0 : 1;
+      out[c].push(p);
+      h[c] += 1 / Math.min(1.9, Math.max(0.56, p.w && p.h ? p.w / p.h : 1)) + 0.03;
+    }
+    return out;
+  }, [l.pins]);
+  if (l.end && !l.pins.length) return <p className="lb-info-note">Nothing close enough to this one yet.</p>;
+  return (
+    <>
+      <div className="lb-minis" aria-busy={!l.end}>
+        {cols.map((col, c) => (
+          <div key={c}>
+            {col.map((p) => (
+              <LikeTile key={p.id} pin={p} onShow={onShow} />
+            ))}
+            {!l.end && !l.failed && [0.8, 1.2].map((a) => <span key={a} className="lb-mini wait" style={{ aspectRatio: String(c ? a : 2 - a) }} />)}
+          </div>
+        ))}
+      </div>
+      <div ref={end} />
+      {l.failed && (
+        <button className="btn" onClick={() => (ask(), redraw())}>
+          Try again
+        </button>
+      )}
+      {l.end && <p className="lb-info-note">That’s everything like it.</p>}
+    </>
   );
 }
 
@@ -114,12 +212,31 @@ function MiniTile({ pin, onShow }: { pin: Pin; onShow: (p: Pin) => void }) {
  * Everything about the picture on screen: swipe up on phones, "i" or a click on the
  * caption elsewhere. A sheet under the picture, or a column beside it on wide screens.
  */
-export function Details({ pin, onLeave, onShow, onLess }: { pin: Pin; onLeave: () => void; onShow: (p: Pin) => void; onLess: () => void }) {
+export function Details({ pin, onLeave, onShow, onLess, onTall }: { pin: Pin; onLeave: () => void; onShow: (p: Pin) => void; onLess: () => void; onTall: () => void }) {
   const box = useRef<HTMLDivElement>(null);
-  const similar = useSimilar(pin);
-  useEffect(() => box.current?.scrollTo(0, 0), [pin.id]);
+  const touched = useRef(false);
+  useLayoutEffect(() => {
+    // back at a picture whose likes were being looked through: the same place in them
+    box.current?.scrollTo(0, likeOf(likeKey(pin.id)).scroll);
+  }, [pin.id]);
+  const go = useRef(onShow);
+  go.current = onShow;
+  const show = useCallback((p: Pin) => go.current(p), []);
   return (
-    <div className="lb-info" ref={box} role="region" aria-label="Details">
+    <div
+      className="lb-info"
+      ref={box}
+      role="region"
+      aria-label="Details"
+      onTouchStart={() => (touched.current = true)}
+      onWheel={() => (touched.current = true)}
+      onScroll={(e) => {
+        const y = e.currentTarget.scrollTop;
+        likeOf(likeKey(pin.id)).scroll = y;
+        // reading on: the sheet takes the screen (phones)
+        if (touched.current && y > 24) onTall();
+      }}
+    >
       <h2 dir="auto">{pin.title || 'Untitled'}</h2>
       <Facts pin={pin} />
       <Why pin={pin} onLess={onLess} />
@@ -133,17 +250,15 @@ export function Details({ pin, onLeave, onShow, onLess }: { pin: Pin; onLeave: (
         </div>
       )}
       <Swatches pin={pin} />
-      {canCompare(pin) && similar?.length !== 0 && (
+      {canCompare(pin) && (
         <>
           <div className="lb-info-head">
             <span>More like this</span>
             <a href={href.feed(`like:${pin.id}`)} onClick={() => (signals.note(pin, 'similar'), onLeave())}>
-              See all <ArrowRight size={14} />
+              Open as page <ArrowRight size={14} />
             </a>
           </div>
-          <div className="lb-minis" aria-busy={!similar}>
-            {similar ? similar.map((p) => <MiniTile key={p.id} pin={p} onShow={onShow} />) : Array.from({ length: 6 }, (_, i) => <span key={i} className="lb-mini wait" />)}
-          </div>
+          <LikeGrid pin={pin} box={box} onShow={show} />
         </>
       )}
     </div>

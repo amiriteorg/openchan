@@ -66,6 +66,8 @@ const keepSnap = (key: string, s: Snap) => {
 /** a search runs out; the home feed goes on (each page is new, so this is hundreds of pictures) */
 const MAX_PAGES = 8;
 const MAX_HOME_PAGES = 40;
+/** "more like this" goes on (server/similar.ts) */
+const MAX_LIKE_PAGES = 60;
 
 /** Board threads among the pictures: one every so often, never a block of them at the top. */
 function weave(pins: Pin[], board: Pin[], every = 9): Pin[] {
@@ -343,7 +345,7 @@ export function Feed({ q }: { q?: string }) {
     if (pins.length && !stale) keepSnap(cacheKey, { pins, page, done, related, origin, apps });
   }, [pins, page, done, related, origin, apps, stale, cacheKey]);
 
-  const maxPages = home ? MAX_HOME_PAGES : MAX_PAGES;
+  const maxPages = home ? MAX_HOME_PAGES : similar ? MAX_LIKE_PAGES : MAX_PAGES;
   const more = useCallback(() => {
     if (busy || done || !settled || page >= maxPages) return;
     const g = gen.current;
@@ -352,16 +354,18 @@ export function Feed({ q }: { q?: string }) {
     setMoreFailed(false);
     if (home) markSeen();
     // the next page's index half joins at once; its live pictures follow
-    const load: Promise<{ pins: Pin[] }> = home
+    const load: Promise<{ pins: Pin[]; partial?: boolean }> = home
       ? homePage(pins, mature, showAi, filters)
-      : filters.sort
+      : filters.sort || similar
         ? searchPage(query, next, mature, showAi, filters)
         : searchInSteps(query, next, mature, showAi, filters, (first) => g === gen.current && addPins(first.pins));
     load
-      .then(({ pins: s }) => {
+      .then(({ pins: s, partial }) => {
         if (g !== gen.current) return;
-        if (!s.length) setDone(true);
         addPins(s);
+        // still being looked up: the same page is asked for again when the end comes near
+        if (similar && partial) return;
+        if (!s.length) setDone(true);
         setPage(next);
       })
       .catch(() => g === gen.current && setMoreFailed(true))

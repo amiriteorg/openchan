@@ -3167,6 +3167,8 @@ export async function runSources(
     onLate?: (outcome: SourceOutcome) => void;
     /** answer sooner: once this share of the sources gave this many pictures, `after` ms at the earliest */
     enough?: { share: number; items: number; after: number };
+    /** told of each source as it answers */
+    onEach?: (outcome: SourceOutcome) => void;
   } = {},
 ): Promise<SourceOutcome[]> {
   const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic, perPage: opts.perPage, video: !!opts.video };
@@ -3206,13 +3208,9 @@ export async function runSources(
           }
           items.push(it);
         }
-        return {
-          id: def.id,
-          label: def.label,
-          items,
-          total: res.total,
-          ms: Date.now() - start,
-        };
+        const outcome = { id: def.id, label: def.label, items, total: res.total, ms: Date.now() - start };
+        opts.onEach?.(outcome);
+        return outcome;
       } catch (err) {
         const raw = err instanceof Error ? err.message : 'unavailable';
         let message = raw;

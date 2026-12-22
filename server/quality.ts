@@ -1,5 +1,6 @@
 import sharp from 'sharp';
 import { seedVariant } from './proxy';
+import { turn } from './turns';
 import { GRID_WIDTH, archiveResized, gridOrigin } from '../src/lib/gridImage';
 import type { ImageQuality, IndexedImage } from '../src/types';
 import { USER_AGENT, readCapped, safeFetch } from './util';
@@ -143,10 +144,10 @@ export async function analyze(
   // the downloaded file included, on the API's thread (a tenth of its time on production)
   const base = () => sharp(buf, { failOn: 'none', animated: false, limitInputPixels: 268_000_000 }).rotate();
   const [grey, small, hashPx, stats] = await Promise.all([
-    base().resize(512, 512, { fit: 'inside', withoutEnlargement: true }).greyscale().raw().toBuffer({ resolveWithObject: true }),
-    base().resize(96, 96, { fit: 'inside' }).removeAlpha().raw().toBuffer({ resolveWithObject: true }),
-    base().resize(9, 8, { fit: 'fill' }).greyscale().raw().toBuffer(),
-    base().stats(),
+    turn(2, () => base().resize(512, 512, { fit: 'inside', withoutEnlargement: true }).greyscale().raw().toBuffer({ resolveWithObject: true })),
+    turn(2, () => base().resize(96, 96, { fit: 'inside' }).removeAlpha().raw().toBuffer({ resolveWithObject: true })),
+    turn(2, () => base().resize(9, 8, { fit: 'fill' }).greyscale().raw().toBuffer()),
+    turn(2, () => base().stats()),
   ]);
 
   // sharpness: Laplacian variance on a ≤512 px greyscale copy

@@ -6,7 +6,7 @@ import { Worker } from 'node:worker_threads';
  * which the API answered nothing else — every visitor's images and pages waited.
  * Each reader thread holds its own read-only connection to the same database file.
  */
-export type ReaderMethod = 'search' | 'similar' | 'nextToProbe' | 'sample' | 'byHash';
+export type ReaderMethod = 'search' | 'similar' | 'nextToProbe' | 'sample' | 'byHash' | 'docFreq';
 type Job = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; worker: Slot };
 type Slot = { w: Worker; busy: number; dead: boolean };
 

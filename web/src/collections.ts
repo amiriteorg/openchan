@@ -40,6 +40,17 @@ function load(src: string): Promise<HTMLImageElement> {
 
 const hex = (c: number[]) => `#${c.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
 
+/** A 32 px copy, decoded and shrunk away from the page's own thread (a full tile took 10–40 ms on a phone). */
+async function small(src: string): Promise<CanvasImageSource> {
+  try {
+    const r = await fetch(src);
+    if (r.ok) return await createImageBitmap(await r.blob(), { resizeWidth: 32, resizeHeight: 32, resizeQuality: 'medium' });
+  } catch {
+    /* an SVG, or a browser without it: the ordinary way */
+  }
+  return load(src);
+}
+
 /** Dominant colours across a set of images (same-origin thumbs only, so canvas isn't tainted). */
 export async function paletteOf(pins: Pin[], k = 6): Promise<string[]> {
   const px: number[][] = [];
@@ -49,7 +60,7 @@ export async function paletteOf(pins: Pin[], k = 6): Promise<string[]> {
   await Promise.all(
     pins.slice(0, 24).map(async (p) => {
       try {
-        const img = await load(p.thumb);
+        const img = await small(p.thumb);
         ctx.clearRect(0, 0, 32, 32);
         ctx.drawImage(img, 0, 0, 32, 32);
         const d = ctx.getImageData(0, 0, 32, 32).data;

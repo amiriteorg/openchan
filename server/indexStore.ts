@@ -66,7 +66,7 @@ function withTopics<T extends { title?: string; description?: string; tags?: str
 const MAX_QUERIES = 20_000;
 /** Tags that appear on nearly everything and add noise to the tag cloud. */
 const IGNORED_TOP_TAGS = new Set(['web crawl']);
-const DERIVED_TAGS = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'wide', 'high-res']);
+export const DERIVED_TAGS = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'wide', 'high-res']);
 /** dHash bands (bit widths add to 64). Five bands: hamming ≤ 4 ⇒ one band is identical. */
 const BANDS = [13, 13, 13, 13, 12];
 
@@ -184,6 +184,8 @@ export interface SearchParams {
   hideAi?: boolean;
   /** every one of these tags is required (colour, "photo"/"graphic"…) */
   allTags?: string[];
+  /** only the best matches at hand: no counting, no second look when they're few (server/similar.ts) */
+  quick?: boolean;
   /** match any word instead of all of them */
   any?: boolean;
   /** ranked a little higher when the item carries this tag (e.g. the same dominant colour) */
@@ -1239,7 +1241,8 @@ export class IndexStore {
         );
         rows = ids.map((rid) => byRid.get(rid)).filter((r): r is Row => !!r);
       } else rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as Row[];
-      if (!tokens.length && tag && rows.length === limit) {
+      if (params.quick) total = offset + rows.length;
+      else if (!tokens.length && tag && rows.length === limit) {
         // a full page of a topic: counting walked the whole topic (seconds, with a colour filter)
         // and nothing pages a topic by its total: say "more than this page"
         total = offset + rows.length + limit;
@@ -1249,7 +1252,7 @@ export class IndexStore {
       }
       // the best few thousand ran out under the filters (18+, duplicates, AI, colour…) while
       // the words match more: rank them all after all
-      if (pool && rows.length < limit) {
+      if (pool && rows.length < limit && !params.quick) {
         // (a common word's title-only pool came up short: its matches elsewhere, ranked, after all)
         if (from.includes('0 AS b')) return this.search({ ...params, exhaustive: true });
         const more = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM fts WHERE fts MATCH ? LIMIT ${pool + 1})`).get(fromArgs[0]) as { n: number }).n;
@@ -1260,7 +1263,7 @@ export class IndexStore {
       return { items: [], total: 0 };
     }
     // nothing for the precise words (on any page, not just the first): fall back to prefixes
-    if (!rows.length && tokens.length && !params.prefix && (offset === 0 || total === 0)) return this.search({ ...params, prefix: true });
+    if (!rows.length && tokens.length && !params.prefix && !params.quick && (offset === 0 || total === 0)) return this.search({ ...params, prefix: true });
     return {
       items: rows.map((r) => ({ ...(JSON.parse(r.data) as IndexedImage), indexed: true })),
       total: Math.max(total, offset + rows.length),
@@ -1353,6 +1356,21 @@ export class IndexStore {
       out.set(t, r?.doc ?? 0);
     }
     return out;
+  }
+
+  private freqCache = new Map<string, number>();
+  /** docFreq() on a reader thread, remembered: how common a word is hardly changes in a day. */
+  async docFreqAsync(terms: string[]): Promise<Map<string, number>> {
+    this.ensureLoaded();
+    const ask = terms.filter((t) => !this.freqCache.has(t));
+    if (ask.length) {
+      const got = this.readers ? await this.readers.run<Map<string, number>>('docFreq', [ask], 8000).catch(() => null) : this.docFreq(ask);
+      if (got) {
+        if (this.freqCache.size > 60_000) this.freqCache.clear();
+        for (const [w, n] of got) this.freqCache.set(w, n);
+      }
+    }
+    return new Map(terms.map((t) => [t, this.freqCache.get(t) ?? 0]));
   }
 
   /**
@@ -1881,10 +1899,10 @@ function aiFlag(it: IndexedImage): number {
 const TOPIC_ID_SET = new Set<string>(TOPICS.map((t) => t.id));
 const COLOUR_TAGS = ['black', 'white', 'grey', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'monochrome'];
 const colourTag = (tags: string[]) => tags.find((t) => COLOUR_TAGS.includes(t));
-const SIMILAR_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'its', 'are', 'was', 'his', 'her', 'their', 'our', 'you', 'your', 'untitled', 'image', 'photo', 'picture', 'view', 'new', 'one', 'two', 'des', 'les', 'der', 'die', 'das', 'und', 'von', 'del', 'por', 'una', 'het', 'een', 'jpg', 'png', 'file', 'detail', 'part', 'no', 'object',
+export const SIMILAR_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'its', 'are', 'was', 'his', 'her', 'their', 'our', 'you', 'your', 'untitled', 'image', 'photo', 'picture', 'view', 'new', 'one', 'two', 'des', 'les', 'der', 'die', 'das', 'und', 'von', 'del', 'por', 'una', 'het', 'een', 'jpg', 'png', 'file', 'detail', 'part', 'no', 'object',
   // caption filler that says nothing about the picture
   'example', 'examples', 'img', 'pic', 'pics', 'photos', 'images', 'pictures', 'shows', 'showing', 'shot', 'via', 'more', 'some', 'very', 'just', 'like', 'what', 'about', 'here', 'there', 'when', 'which', 'have', 'has', 'had', 'been', 'being', 'also', 'other', 'than', 'then', 'them', 'they', 'these', 'those', 'opinion', 'divides', 'sharply', 'titled', 'holding', 'random']);
-const SIMILAR_SKIP_TAGS = new Set(['web crawl', 'nsfw', 'adult', 'openverse', 'wikimedia', 'flickr', 'museum', 'public domain', 'cc0']);
+export const SIMILAR_SKIP_TAGS = new Set(['web crawl', 'nsfw', 'adult', 'openverse', 'wikimedia', 'flickr', 'museum', 'public domain', 'cc0']);
 
 function popcount(n: number): number {
   let c = 0;

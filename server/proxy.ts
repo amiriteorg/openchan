@@ -3,11 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 
-// one libvips thread per resize, many resizes side by side (the libuv pool is sized to the
-// cores): measured ~15% faster under load than a few resizes each fanning out to every core.
+// one libvips thread per resize, many resizes side by side (one per core, turns.ts): measured ~15% faster under load than a few resizes each fanning out to every core.
 // libvips' own operation cache only holds memory here: every variant is cached as bytes below.
 sharp.concurrency(1);
 sharp.cache(false);
+import { turn, turnLoad, type Rank } from './turns';
 import { USER_AGENT, readCapped, safeFetch } from './util';
 import { stripTracking } from '../src/lib/dedupe';
 import { openverseToken } from './sources';
@@ -30,7 +30,7 @@ import { hit, ruleNum, ruleOn } from './rules';
  *   lightbox asks for a larger width. GIF/SVG pass through untouched.
  *
  * Cache layers:
- *   1. In-memory LRU for resized variants (320 MB) + raw upstream buffers (96 MB).
+ *   1. In-memory LRU for resized variants (768 MB) + raw upstream buffers (160 MB).
  *   2. On-disk cache under data/image-cache (survives restarts; 6 GB by default,
  *      the image-cache rule in Admin → Rules), least recently used out first.
  *   3. Browser / Service Worker cache via immutable Cache-Control + ETag.
@@ -146,8 +146,8 @@ interface RawImage {
   type: string;
 }
 
-const MAX_BYTES = 320 * 1024 * 1024;
-const MAX_RAW_BYTES = 96 * 1024 * 1024;
+const MAX_BYTES = 768 * 1024 * 1024;
+const MAX_RAW_BYTES = 160 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 /** the on-disk cache cap, from the admin's Rules (GB) */
 const MAX_DISK = () => ruleNum('image-cache') * 1024 ** 3;
@@ -411,6 +411,7 @@ export function getProxyCacheStats() {
     diskFiles: diskIndex.size,
     diskBudget: MAX_DISK(),
     warmQueue: warmQueue.length,
+    turns: turnLoad(),
     ...stats,
   };
 }
@@ -564,6 +565,7 @@ async function shapeImage(
   body: Buffer,
   type: string,
   transform: ImageTransform | undefined,
+  rank: Rank,
 ): Promise<{ body: Buffer; type: string }> {
   if (!transform) return { body, type };
   const width = transform.width ? Math.max(32, Math.min(4096, Math.round(transform.width))) : undefined;
@@ -598,7 +600,7 @@ async function shapeImage(
     } else {
       return { body, type };
     }
-    const out = await pipeline.toBuffer();
+    const out = await turn(rank, () => pipeline.toBuffer());
     if (!out.byteLength) return { body, type };
     return { body: out, type: `image/${format}` };
   } catch {
@@ -687,7 +689,7 @@ async function fetchAndShape(
       void writeAlias(key, contentKey);
       return { ok: true, body: existing.body, type: existing.type, etag: existing.etag, cache: 'disk' };
     }
-    const shaped = await shapeImage(rawRes.body, rawRes.type, opts.transform);
+    const shaped = await shapeImage(rawRes.body, rawRes.type, opts.transform, opts.cell ? 0 : 1);
     const entry: CacheEntry = {
       body: shaped.body,
       type: shaped.type,
@@ -780,7 +782,8 @@ interface WarmJob {
 const warmQueue: WarmJob[] = [];
 const warmQueued = new Set<string>();
 let warmActive = 0;
-const WARM_CONCURRENCY = 16;
+// mostly waiting on other sites: the resizes themselves take turns
+const WARM_CONCURRENCY = 28;
 const WARM_QUEUE_MAX = 3000;
 const WARM_STALE_MS = 90_000;
 
@@ -873,7 +876,7 @@ export async function seedVariant(url: string, any: boolean, buf: Buffer, type: 
   const key = variantKey(any ? `any::${raw}` : raw, transform);
   if (aliases.has(key) || (await readAlias(key))) return false;
   const contentKey = variantKey(`c:${crypto.createHash('sha256').update(buf).digest('hex')}`, transform);
-  const shaped = await shapeImage(buf, type, transform);
+  const shaped = await shapeImage(buf, type, transform, 2);
   const entry: CacheEntry = { body: shaped.body, type: shaped.type, bytes: shaped.body.byteLength, etag: makeEtag(contentKey) };
   await writeDisk(contentKey, entry);
   await writeAlias(key, contentKey);

@@ -284,6 +284,8 @@ export interface SearchResponse {
   complete?: boolean;
   /** parts of it were still on their way when it was sent */
   partial?: boolean;
+  /** "more like this" has nothing further */
+  end?: boolean;
 }
 
 export interface SourceInfo {

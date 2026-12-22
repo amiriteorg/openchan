@@ -8,6 +8,12 @@ const SHELL = 'oc-shell-1';
 const PARTS = 'oc-parts-1';
 
 self.addEventListener('install', (e) => {
+  // pictures and searches never pass through here: where the browser can be told so, they
+  // don't wait for this worker to wake up either
+  if (e.addRoutes) {
+    const direct = ['/api/*', '/file/*', '/auth/*'].map((pathname) => ({ condition: { urlPattern: new URLPattern({ pathname }) }, source: 'network' }));
+    e.waitUntil(Promise.resolve(e.addRoutes(direct)).catch(() => {}));
+  }
   e.waitUntil(caches.open(SHELL).then((c) => c.add(new Request('/', { cache: 'reload' }))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {

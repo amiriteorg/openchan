@@ -23,7 +23,7 @@ registerHooks({
 const { IndexStore } = await import('./indexStore');
 const store = new IndexStore(workerData.file as string, { readOnly: true });
 
-type Method = 'search' | 'similar' | 'nextToProbe' | 'sample' | 'byHash';
+type Method = 'search' | 'similar' | 'nextToProbe' | 'sample' | 'byHash' | 'docFreq';
 parentPort!.on('message', (m: { id: number; method: Method; args: unknown[] }) => {
   try {
     const call = store[m.method] as (...a: unknown[]) => unknown;
