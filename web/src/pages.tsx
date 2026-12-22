@@ -127,6 +127,8 @@ export function Feed({ q }: { q?: string }) {
   /** page 1 has fully arrived (the fast half alone doesn't count): only then load page 2 */
   const [settled, setSettled] = useState(false);
   const [done, setDone] = useState(false);
+  /** the quick places had nothing; the slow ones are still being asked */
+  const [digging, setDigging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [moreFailed, setMoreFailed] = useState(false);
   const [related, setRelated] = useState<Related[]>([]);
@@ -170,6 +172,7 @@ export function Feed({ q }: { q?: string }) {
     const g = ++gen.current;
     setGone(new Set());
     setMoreFailed(false);
+    setDigging(false);
     setError(null);
     // back / forward: the feed as you left it, no refetch
     const snap = cameBack() && retryKey === 0 ? snaps.get(cacheKey) : undefined;
@@ -206,6 +209,7 @@ export function Feed({ q }: { q?: string }) {
       }
       setStale(false);
       setBusy(false);
+      setDigging(false);
       setSettled(true);
     };
     const keepOld = () => {
@@ -284,9 +288,12 @@ export function Feed({ q }: { q?: string }) {
     steps
       .then(async (r) => {
         // a rare search whose answer is still being dug up: ask again rather than say "nothing"
-        for (let i = 0; i < 3 && r.short && g === gen.current; i++) {
+        // (the server picks up where it was, so each ask is short; past ten seconds what's here is the answer)
+        const t0 = Date.now();
+        for (let i = 0; i < 3 && r.short && g === gen.current && Date.now() - t0 < 7500; i++) {
           if (r.pins.length) addPins(r.pins);
-          await new Promise((x) => setTimeout(x, 2500 + i * 1500));
+          else setDigging(true);
+          await new Promise((x) => setTimeout(x, 1600 + i * 600));
           r = await searchPage(query, 1, mature, showAi, filters);
         }
         return r;
@@ -578,6 +585,7 @@ export function Feed({ q }: { q?: string }) {
         render={(p, i) => <Tile key={p.id} pin={p} index={i} onOpen={openPin} dedupe={match ? undefined : dedupe} onGone={hide} />}
       />
       </div>
+      {digging && <p className="digging" role="status">Nothing yet. Still asking the slower archives…</p>}
       {busy && !dim && <Spinner />}
       {!busy && pins.length > 0 && shown.length === 0 && <Empty title="Nothing matches these filters yet." />}
       {!busy && moreFailed && (

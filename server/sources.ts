@@ -20,6 +20,7 @@ import {
 } from './util';
 import { ARENA_API, arenaHeaders, arenaImage, type V3Block, type V3Page } from './arena';
 import { coub, e621, fourchan, inaturalist, konachan, mimeOf, peertube, safebooru, yandere } from './moreSources';
+import type { Answers } from './answers';
 import { artstation, derpibooru, desuarchive, digitalnz, furbooru, gelbooru, mia, redgifs, rule34, sketchfab, smithsonian, wikiart, xbooru } from './cornerSources';
 
 export interface RunOpts {
@@ -543,7 +544,12 @@ const pixelfed: Adapter = async (query, page, opts) => {
     ),
   );
   const ok = pages.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
-  if (!ok.length) throw (pages[0] as PromiseRejectedResult).reason;
+  if (!ok.length) {
+    const why = (pages[0] as PromiseRejectedResult).reason;
+    // a tag nobody has used is a 404: nothing found, not a fault
+    if (/HTTP 404/.test(String(why))) return { items: [] };
+    throw why;
+  }
   const statuses = ok.flatMap((d) => (d.tags ?? []).map((x) => x.status)).filter((s): s is MastoStatus => !!s);
   return { items: mastoItems('pixelfed', 'Pixelfed', statuses, query, opts.mature) };
 };
@@ -3169,6 +3175,8 @@ export async function runSources(
     enough?: { share: number; items: number; after: number };
     /** told of each source as it answers */
     onEach?: (outcome: SourceOutcome) => void;
+    /** what these sources already said to this very page (server/answers.ts): not asked twice */
+    answers?: Answers;
   } = {},
 ): Promise<SourceOutcome[]> {
   const runOpts: RunOpts = { mature: !!opts.mature, topic: opts.topic, perPage: opts.perPage, video: !!opts.video };
@@ -3244,7 +3252,10 @@ export async function runSources(
   const outcomes = await Promise.all(
     defs.map((def) => {
       const start = Date.now();
-      const job = run(def);
+      const before = opts.answers?.get(def.id);
+      const job = before ?? run(def);
+      if (before) void before.then((o) => !o.error && opts.onEach?.(o));
+      else opts.answers?.set(def.id, job);
       let done = false;
       void job.then((o) => {
         done = true;
@@ -3255,7 +3266,8 @@ export async function runSources(
       return Promise.race([
         job,
         over.then((): SourceOutcome => {
-          if (!done) void job.then((late) => opts.onLate?.(late));
+          // (one picked up from before is already spoken for)
+          if (!done && !before) void job.then((late) => opts.onLate?.(late));
           return { id: def.id, label: def.label, items: [], ms: Date.now() - start, error: 'still loading' };
         }),
       ]);

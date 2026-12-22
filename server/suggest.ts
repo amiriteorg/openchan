@@ -14,13 +14,29 @@ const DERIVED = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'pho
 
 const INSTITUTION = /\b(museum|museu|library|archives?|institute|centre|center|collection|aggregator|university|repository|foundation|heritage|national)\b/;
 
+/** Upload categories sites file things under ("cars-vehicles"), not words anyone searches. */
+const FILED_UNDER = new Set([
+  'animals-pets', 'art-abstract', 'cars-vehicles', 'characters-creatures', 'cultural-heritage-history', 'electronics-gadgets', 'fashion-style',
+  'food-drink', 'furniture-home', 'nature-plants', 'news-politics', 'places-travel', 'science-technology', 'sports-fitness', 'weapons-military',
+]);
+/** What our adapters put on everything from one source: it says where a picture is from, not what it shows. */
+const STAMPS: Partial<Record<WebImage['source'], readonly string[]>> = {
+  sketchfab: ['3d model'],
+  artstation: ['digital art', 'illustration', '3d'],
+  coub: ['loop'],
+  fourchan: ['imageboard'],
+  desuarchive: ['imageboard'],
+  openchan: ['imageboard', 'openchan'],
+};
+
 export function readableTag(raw: string): string | null {
   const t = raw.toLowerCase().trim().replace(/\s+/g, ' ');
   if (t.length < 3 || t.length > 28) return null;
   if (/[:_/=|#@\\[\]{}()<>'"]/.test(t)) return null;
-  if (NOISE.test(t) || DERIVED.has(t) || INSTITUTION.test(t)) return null;
+  if (NOISE.test(t) || DERIVED.has(t) || FILED_UNDER.has(t) || INSTITUTION.test(t)) return null;
   const words = t.split(' ');
-  if (words.length > 3) return null;
+  // ("oil paint paint": a museum's material list run together)
+  if (words.length > 3 || new Set(words).size < words.length) return null;
   // glued hashtags ("architecturephotography") read badly
   if (words.length === 1 && t.length > 16) return null;
   // numbers only as decades or the usual design shorthands
@@ -54,6 +70,7 @@ function captionTags(it: WebImage): boolean {
 
 export function relatedTerms(results: WebImage[], query: string, max = 10): { label: string; q: string }[] {
   const terms = queryTerms(query);
+  const glued = terms.join('');
   const latin = !/[^\p{Script=Latin}\d\s'&.,-]/u.test(query);
   // a tag counts once per author: forty uploads from one account are one opinion
   const voices = new Map<string, Set<string>>();
@@ -62,7 +79,7 @@ export function relatedTerms(results: WebImage[], query: string, max = 10): { la
     const who = `${it.source}|${(it.creator || it.via || it.id).toLowerCase()}`;
     for (const raw of it.tags ?? []) {
       const t = readableTag(raw);
-      if (!t || BROAD.has(t) || COLOURS.has(t) || WORDISH.has(t) || INSTITUTION.test(t)) continue;
+      if (!t || STAMPS[it.source]?.includes(t) || BROAD.has(t) || COLOURS.has(t) || WORDISH.has(t) || INSTITUTION.test(t)) continue;
       if (latin && /[^\p{Script=Latin}\d\s'&.,-]/u.test(t)) continue;
       let set = voices.get(t);
       if (!set) voices.set(t, (set = new Set()));
@@ -77,6 +94,8 @@ export function relatedTerms(results: WebImage[], query: string, max = 10): { la
     const words = wordsOf(t);
     // the query itself, or only its words
     if (words.every((w) => terms.some((q) => termIn(q, [w])))) continue;
+    // or the query as a hashtag ("redbicycle")
+    if (terms.length > 1 && termIn(glued, [words.join('')])) continue;
     // one spelling per word ("chair" / "chairs")
     const key = words.map((w) => w.replace(/(es|s)$/, '')).join(' ');
     if (taken.has(key)) continue;

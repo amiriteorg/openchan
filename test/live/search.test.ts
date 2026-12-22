@@ -25,7 +25,9 @@ const KNOWN_BAD: Record<string, RegExp[]> = {
 type Item = { ai?: string; id: string; source: string; title?: string; description?: string; tags?: string[]; via?: string; creator?: string; width?: number; height?: number; thumbUrl?: string; fullUrl?: string; originalUrl?: string };
 type Res = { results: Item[]; sources: { id: string; count: number; error?: string }[]; topic?: string; filtered?: Record<string, number> };
 
-async function getJson(path: string): Promise<{ data: Res; ms: number }> {
+/** `full=1`: the app's own answer leaves descriptions out, and results are judged by them too. */
+async function getJson(ask: string): Promise<{ data: Res; ms: number }> {
+  const path = `${ask}&full=1`;
   const t0 = Date.now();
   try {
     const r = await fetch(BASE + path, { headers: { Accept: 'application/json' } });

@@ -180,6 +180,7 @@ img { display: block; max-width: 100%; }
 .dim { color: var(--muted); }
 .fine { color: var(--muted); font-size: 13px; text-align: center; margin: 28px 0 0; }
 .fine a { text-decoration: underline; text-underline-offset: 2px; }
+.digging { margin: 40px 0 0; text-align: center; color: var(--muted); }
 .empty { text-align: center; padding: 80px 16px; display: grid; justify-items: center; gap: 12px; }
 .empty-title { font-size: 17px; font-weight: 700; margin: 0; }
 .spin {

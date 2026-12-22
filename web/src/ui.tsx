@@ -1241,6 +1241,7 @@ function Lightbox({
     if ((e.target as HTMLElement | null)?.closest('input, textarea')) return;
     if (e.key === 'Escape') return more ? closeMore() : onClose();
     if (e.key === 'i' && !e.metaKey && !e.ctrlKey) return more ? closeMore() : setMore(true);
+    if (e.key === 's' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat && pin) toggleSaved(pin);
     if (e.key === 'ArrowUp' && !more) setMore(true);
     if (e.key === 'ArrowLeft') prev();
     if (e.key === 'ArrowRight') next();
@@ -1416,7 +1417,7 @@ function Lightbox({
           </div>
         )}
         <div className="lb-actions">
-          <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)} aria-pressed={saved}>
+          <button className={`btn a-save${saved ? ' on' : ''}`} onClick={() => toggleSaved(pin)} aria-pressed={saved} aria-keyshortcuts="s">
             <Bookmark size={15} fill={saved ? 'currentColor' : 'none'} /> {saved ? 'Saved' : 'Save'}
           </button>
           <CollectMenu pin={pin} />

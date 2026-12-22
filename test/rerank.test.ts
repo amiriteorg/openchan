@@ -168,6 +168,25 @@ describe('suggestions and related searches', () => {
     expect(labels).toEqual(['bentwood']);
   });
 
+  it('no tag says a word twice', () => {
+    expect(readableTag('oil paint paint')).toBeNull();
+    expect(readableTag('oil paint')).toBe('oil paint');
+  });
+
+  it('leaves out what only says where a picture is from', () => {
+    const items = [
+      ...Array.from({ length: 4 }, (_, i) => img({ source: 'sketchfab', creator: `s${i}`, tags: ['sports-fitness', '3d model', 'wheel'] })),
+      ...Array.from({ length: 4 }, (_, i) => img({ source: 'artstation', creator: `a${i}`, tags: ['digital art'] })),
+      ...Array.from({ length: 4 }, (_, i) => img({ source: 'desuarchive', creator: `d${i}`, tags: ['imageboard'] })),
+      // the query as a hashtag narrows nothing
+      ...Array.from({ length: 4 }, (_, i) => img({ source: 'pixelfed', creator: `p${i}`, tags: ['redbicycle'] })),
+    ];
+    expect(relatedTerms(items, 'red bicycle').map((r) => r.label)).toEqual(['wheel']);
+    // said by the people posting, the same words count
+    const said = Array.from({ length: 4 }, (_, i) => img({ source: 'flickr', creator: `f${i}`, tags: ['digital art'] }));
+    expect(relatedTerms(said, 'red bicycle').map((r) => r.label)).toEqual(['digital art']);
+  });
+
   it('refines by narrowing, or switches when the tag already says the query', () => {
     expect(refine('chair', 'eames')).toBe('chair eames');
     expect(refine('chair', 'eames chair')).toBe('eames chair');

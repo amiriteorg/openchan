@@ -30,6 +30,7 @@ import { enabledSourceIds, getSourceInfos, interleave, runSources, wikiLegacyStr
 import { handleStream, signStream, streamState } from './stream';
 import { analyze as analyzeQuality } from './quality';
 import { TOPICS, topicFor } from '../src/lib/categories';
+import { answersFor, answersIfAny } from './answers';
 import { gate, identityKeys } from './relevance';
 import { parseQuery, rerank } from './rerank';
 import { inGroup, sourceGroup, type SourceGroupId } from '../src/lib/sourceGroups';
@@ -743,7 +744,9 @@ async function search(
 
     const soFar: Awaited<ReturnType<typeof runSources>> = [];
     if (!fast && liveCanPass) liveSoFar.set(rawKey, soFar);
-    const outcomes = fast || !liveCanPass ? [] : await runSources(words, page, {
+    const answers = fast || !liveCanPass ? undefined : answersFor(rawKey);
+    const outcomes = !answers ? [] : await runSources(words, page, {
+      answers,
       onEach: (o) => o.items.length && soFar.push(o),
       mature,
       topic,
@@ -758,9 +761,13 @@ async function search(
       enough: deadlineMs <= SEARCH_DEADLINE_MS ? { share: 0.6, items: 100, after: 1100 } : undefined,
       onLate: (late) => void addInSlices(late.items, words, page),
     }).finally(() => liveSoFar.get(rawKey) === soFar && liveSoFar.delete(rawKey));
-    partial = outcomes.some((o) => o.error === 'still loading');
+    const missed = outcomes.filter((o) => o.error === 'still loading').map((o) => o.id);
+    answers?.sentWithout(missed);
+    partial = missed.length > 0;
     noteSourceOutcomes(outcomes.map((o) => ({ id: o.id, ms: o.ms, count: o.items.length, error: o.error })));
     const live = interleave(outcomes);
+    // what the page before went out without has usually arrived by now: it goes on this one
+    const late = answers && page > 1 ? answersIfAny(keyFor(page - 1, false))?.late() ?? [] : [];
     const sources: SourceStat[] = outcomes.map((o) => ({
       id: o.id,
       label: o.label,
@@ -783,7 +790,7 @@ async function search(
     const anyFilter = !!filterKey(filters);
 
     // relevance + quality bar (see server/relevance.ts)
-    const gated = gate(live, { topic, query: words, hideAi, keepOrder: true, ...ruled });
+    const gated = gate(late.length ? interleave([...outcomes, ...late]) : live, { topic, query: words, hideAi, keepOrder: true, ...ruled });
     let fresh = gated.kept.filter((it) => unseen(it) && (!anyFilter || passesFilters(it, filters)));
 
     // the local index (a million crawled pictures, probed for quality) is searched alongside
