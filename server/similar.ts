@@ -17,7 +17,7 @@ export const LIKE_PAGE = 48;
 /** "vases" and "vase" are one word */
 const stem = (w: string) => (w.length > 4 && w.endsWith('s') && !/(ss|us|is)$/.test(w) ? w.slice(0, -1) : w);
 /** caption furniture that isn't a subject: dates, credits, booru bookkeeping */
-const FILLER = new Set('amp quot nbsp https http www com all day days old name artist artists dec jan feb mar apr jun jul aug sep oct nov december january february march april june july august september october november monday tuesday wednesday thursday friday saturday sunday today year years made making work works great good best nice love little big first last another collection model set size sizes sources social film copy original use used using page number series simple background commentary request highres absurdres'.split(' '));
+const FILLER = new Set('amp quot nbsp https http www com all day days old name artist artists dec jan feb mar apr jun jul aug sep oct nov december january february march april june july august september october november monday tuesday wednesday thursday friday saturday sunday today year years made making work works great good best nice love little big first last another lucky enough one two three four five many much life collection model set size sizes sources social film copy original use used using page number series simple background commentary request highres absurdres'.split(' '));
 const split = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !SIMILAR_STOP.has(w) && !FILLER.has(w) && !/\d/.test(w));
 const subjectTags = (it: WebImage) => (it.tags ?? []).map((t) => t.toLowerCase()).filter((t) => !DERIVED_TAGS.has(t) && !SIMILAR_SKIP_TAGS.has(t) && !/[:_/=]|^pd\b|^cc\b/.test(t));
 
@@ -137,9 +137,15 @@ export class LikeSession {
   private titles = new Map<string, number>();
   private sources = new Map<string, number>();
   private step = 0;
+  /** found so far (the pool shrinks as pages go out, so its size says nothing about that) */
+  private found = 0;
+  /** searches not answered yet, those of rounds that stopped waiting included */
+  private pending = 0;
   private dryRuns = 0;
   private gathering: Promise<void> | null = null;
   readonly at = Date.now();
+  /** longest a round waits for its slowest search (ms) */
+  patience = 3000;
 
   private seed: WebImage;
   private index: LikeIndex;
@@ -168,6 +174,7 @@ export class LikeSession {
       const s = near === 1 ? own : near * (0.65 * likeness(subject, seed, it) + 0.35 * own);
       if (s < FLOOR * near) continue;
       const had = this.pool.get(it.id);
+      if (!had) this.found++;
       if (!had || had.s < s) this.pool.set(it.id, { it, s });
     }
   }
@@ -179,20 +186,24 @@ export class LikeSession {
   /** One round of searches: deeper from the first picture, then outwards from its best matches. */
   private gather(): Promise<void> {
     return (this.gathering ??= (async () => {
-      const before = this.pool.size;
+      const before = this.found;
       const step = this.step++;
       this.subject ??= await this.about(this.seed);
       if (!step && this.index.atHand) this.add(this.index.atHand(this.seed), this.subject, this.seed, 1);
+      const count = <T>(work: Promise<T>) => (this.pending++, work.finally(() => this.pending--));
       const run = async (seed: WebImage, subject: Subject, offset: number, near: number) => {
         const jobs: Promise<unknown>[] = pairsOf(subject).slice(0, near === 1 ? 4 : 2).map((q) =>
-          this.index.search({ q, limit: 90, offset, sort: 'relevance' }).then((r) => this.add(r.items, subject, seed, near)),
+          count(this.index.search({ q, limit: 90, offset, sort: 'relevance' }).then((r) => this.add(r.items, subject, seed, near))),
         );
-        if (near === 1 || !jobs.length) jobs.push(this.index.loose(seed.id, offset).then((r) => this.add(r.items, subject, seed, near)));
-        await Promise.allSettled(jobs);
+        // one search stuck on a cold disk doesn't hold the round up; what it finds still joins later
+        const patiently = (work: Promise<unknown>) => Promise.race([work, new Promise<void>((r) => setTimeout(r, this.patience).unref())]);
+        await patiently(Promise.allSettled(jobs));
+        // any-of-its-words ranks a great many pictures: only when the exact searches fell short
+        if (!jobs.length || (near === 1 && this.pool.size < LIKE_PAGE * 1.3)) await patiently(count(this.index.loose(seed.id, offset).then((r) => this.add(r.items, subject, seed, near))).catch(() => {}));
       };
       if (step < 3) await run(this.seed, this.subject, step * 90, 1);
       // the first picture's own words are used up (or were never enough): its matches take over
-      if (step >= 3 || this.pool.size - before < 20) {
+      if (step >= 3 || this.found - before < 20) {
         const next = [...this.sent, ...[...this.pool.values()].sort((a, b) => b.s - a.s).map((f) => f.it)].filter((it) => !this.expanded.has(it.id)).slice(0, 3);
         const near = Math.max(0.35, 0.85 - this.expanded.size * 0.02);
         await Promise.allSettled(
@@ -201,9 +212,13 @@ export class LikeSession {
             await run(it, await this.about(it), 0, near);
           }),
         );
-        if (!next.length) this.dryRuns = 3;
+        if (!next.length && !this.pending) this.dryRuns = 3;
+        // nothing to go on from yet: give the searches still out a moment
+        else if (!next.length) await new Promise((r) => setTimeout(r, Math.min(100, this.patience)));
       }
-      this.dryRuns = this.pool.size > before ? 0 : this.dryRuns + 1;
+      // searches still out: nothing found yet isn't the same as nothing
+      if (this.found > before) this.dryRuns = 0;
+      else if (!this.pending) this.dryRuns++;
     })().finally(() => (this.gathering = null)));
   }
 

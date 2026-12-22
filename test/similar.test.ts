@@ -75,15 +75,36 @@ describe('a page that goes on', () => {
   });
   it('a slow index: answers in time, and has the rest when asked again', async () => {
     const { all, index } = world(80);
-    const slow = { ...index, loose: (id: string, o: number) => new Promise<{ items: WebImage[] }>((r) => setTimeout(() => void index.loose(id, o).then(r), 120)), search: (p: Parameters<LikeIndex['search']>[0]) => new Promise<{ items: WebImage[] }>((r) => setTimeout(() => void index.search(p).then(r), 120)) };
+    const slow = { ...index, loose: (id: string, o: number) => new Promise<{ items: WebImage[] }>((r) => setTimeout(() => void index.loose(id, o).then(r), 500)), search: (p: Parameters<LikeIndex['search']>[0]) => new Promise<{ items: WebImage[] }>((r) => setTimeout(() => void index.search(p).then(r), 500)) };
     const s = new LikeSession(all[0], slow, () => true);
     const t = Date.now();
     const first = await s.page(1, 40);
-    expect(Date.now() - t).toBeLessThan(100);
+    expect(Date.now() - t).toBeLessThan(400);
     expect(first.partial).toBe(true);
     const again = await s.page(1, 2000);
     expect(again.items.length).toBe(LIKE_PAGE);
     // what was shown stays where it was
     expect(again.items.slice(0, first.items.length).map((x) => x.id)).toEqual(first.items.map((x) => x.id));
+  });
+  it('one stuck search does not stop the page', async () => {
+    const { all, index } = world(80);
+    const stuck = { ...index, loose: () => new Promise<{ items: WebImage[] }>(() => {}) };
+    const s = new LikeSession(all[0], stuck, () => true);
+    s.patience = 20;
+    expect((await s.page(1, 1000)).items.length).toBe(LIKE_PAGE);
+    expect((await s.page(2, 1000)).items.length).toBeGreaterThan(0);
+  });
+  it('a slow round is not an empty one: it carries on once the index answers', async () => {
+    const { all, index } = world(80);
+    let ms = 60;
+    const slow = <T>(work: () => Promise<T>) => new Promise<T>((r) => setTimeout(() => void work().then(r), ms));
+    const s = new LikeSession(all[0], { ...index, search: (p) => slow(() => index.search(p)), loose: (id, o) => slow(() => index.loose(id, o)) }, () => true);
+    s.patience = 5;
+    for (let i = 0; i < 4; i++) expect((await s.page(1, 15)).done).toBe(false);
+    ms = 1;
+    await new Promise((r) => setTimeout(r, 80));
+    expect((await s.page(1, 1000)).items.length).toBe(LIKE_PAGE);
+    // the rest of its kind (there are eighty)
+    expect((await s.page(2, 1000)).items.length).toBeGreaterThanOrEqual(80 - 1 - LIKE_PAGE);
   });
 });

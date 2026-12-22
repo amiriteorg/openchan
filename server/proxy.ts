@@ -366,9 +366,11 @@ async function scanDisk(): Promise<void> {
     const aliasCutoff = Date.now() - 30 * 86400_000;
     const found: { base: string; size: number; mtime: number }[] = [];
     const aliasFound: { name: string; mtime: number }[] = [];
-    for (let i = 0; i < names.length; i += 500) {
+    // a few at a time, with a breath between: at full tilt this held visitors up for a minute after a restart
+    for (let i = 0; i < names.length; i += 80) {
+      if (i) await new Promise((r) => setTimeout(r, 6));
       await Promise.all(
-        names.slice(i, i + 500).map(async (n) => {
+        names.slice(i, i + 80).map(async (n) => {
           const isBin = n.endsWith('.bin');
           if (!isBin && !n.endsWith('.alias')) return;
           const st = await fs.stat(path.join(DISK_DIR, n)).catch(() => null);

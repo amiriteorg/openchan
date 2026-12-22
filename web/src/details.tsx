@@ -82,12 +82,14 @@ interface Like {
   end: boolean;
   busy: Promise<void> | null;
   failed: boolean;
+  /** how many times it was asked: the end of the list is watched afresh after each */
+  asked: number;
   scroll: number;
 }
 const likes = new Map<string, Like>();
 function likeOf(key: string): Like {
   const had = likes.get(key);
-  const l = had ?? { pins: [], page: 1, end: false, busy: null, failed: false, scroll: 0 };
+  const l = had ?? { pins: [], page: 1, end: false, busy: null, failed: false, asked: 0, scroll: 0 };
   likes.delete(key);
   likes.set(key, l);
   if (likes.size > 30) likes.delete(likes.keys().next().value as string);
@@ -128,6 +130,7 @@ function moreLike(id: string, tell: () => void): Promise<void> {
     })
     .finally(() => {
       l.busy = null;
+      l.asked++;
     });
   return l.busy.then(tell);
 }
@@ -173,7 +176,7 @@ function LikeGrid({ pin, box, onShow }: { pin: Pin; box: RefObject<HTMLDivElemen
     const io = new IntersectionObserver(([e]) => e.isIntersecting && ask(), { root: box.current, rootMargin: '0px 0px 1400px 0px' });
     io.observe(end.current);
     return () => io.disconnect();
-  }, [l.pins.length, l.page, l.end, l.failed, ask, box]);
+  }, [l.pins.length, l.asked, l.end, l.failed, ask, box]);
   const cols = useMemo(() => {
     const out: Pin[][] = [[], []];
     const h = [0, 0];
