@@ -1061,7 +1061,13 @@ function LbImage({ pin, style, zoomed, scale = 1, onClick }: { pin: Pin; style?:
  * transition: Safari 18+, Chrome; elsewhere the viewer simply appears). The picture
  * carries one shared name, held by the tile or by the viewer, never both at once.
  */
-type ViewTransitionDoc = Document & { startViewTransition?: (cb: () => Promise<void> | void) => { finished: Promise<void> } };
+type Transition = { finished: Promise<void>; ready: Promise<void> };
+type ViewTransitionDoc = Document & { startViewTransition?: (cb: () => Promise<void> | void) => Transition };
+/** Opening and closing in quick succession cuts the first animation short: that's fine, not an error. */
+const settled = (t: Transition, done: () => void) => {
+  t.ready.catch(() => {});
+  t.finished.catch(() => {}).then(done);
+};
 const tileImg = (id: string) => document.querySelector<HTMLImageElement>(`[data-pin="${CSS.escape(id)}"] img.in`);
 function morph(tile: HTMLElement | null, update: () => void, settle?: () => HTMLImageElement | null) {
   const doc = document as ViewTransitionDoc;
@@ -1077,7 +1083,7 @@ function morph(tile: HTMLElement | null, update: () => void, settle?: () => HTML
     const img = settle?.();
     if (img && !img.complete) await Promise.race([img.decode().catch(() => {}), new Promise((r) => setTimeout(r, 120))]);
   });
-  t.finished.finally(() => (tile.style.viewTransitionName = ''));
+  settled(t, () => (tile.style.viewTransitionName = ''));
 }
 
 export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
@@ -1135,7 +1141,7 @@ export function useLightbox(pins: Pin[], onNearEnd?: () => void) {
             flushSync(() => setCur(null));
             img.style.viewTransitionName = 'oc-pic';
           });
-          t.finished.finally(() => (img.style.viewTransitionName = ''));
+          settled(t, () => (img.style.viewTransitionName = ''));
         }}
       />
     );
