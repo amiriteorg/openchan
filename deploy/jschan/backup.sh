@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Nightly OpenChan snapshot: MongoDB dump (gzip archive) + uploaded files + blocklist
 # + accounts db + the Node API's small data (public.json; not the image cache).
-# The search index (index.db, several GB) is rebuilt by crawling, so it is only
-# included with BACKUP_INDEX=1: it needs that much free space again, twice.
+# The search indexes (index.db, index-adult.db, many GB) are rebuilt by crawling, so only index.db can
+# be included, with BACKUP_INDEX=1: it needs that much free space again, twice.
 # The snapshot is SENSITIVE: it holds moderation data (bans, reports, deleted posts,
 # IP-hash cloaks), account password/session hashes and board ownership. So it is
 # age-encrypted by default: set AGE_RECIPIENT=age1... (BACKUP_ALLOW_PLAINTEXT=1 to
@@ -61,8 +61,9 @@ if [ -f "$DATA/accounts.sqlite" ]; then sqlite_copy "$DATA/accounts.sqlite" "$WO
 if [ -d "$API_DATA" ]; then
   mkdir -p "$WORK/api-data"
   if [ "${BACKUP_INDEX:-0}" = 1 ] && [ -f "$API_DATA/index.db" ]; then sqlite_copy "$API_DATA/index.db" "$WORK/api-data/index.db"; fi
-  # everything else small (public.json, …); the image cache is re-fetchable
-  tar -C "$API_DATA" --exclude=image-cache --exclude='index.db*' --exclude='*.tmp' -cf - . | tar -C "$WORK/api-data" -xf -
+  # everything else small (public.json, …); the image cache is re-fetchable. Both indexes stay out
+  # (index.db, index-adult.db): they are many GB, and copied while in use they make tar fail
+  tar -C "$API_DATA" --exclude=image-cache --exclude='index*.db*' --exclude='*.tmp' -cf - . | tar -C "$WORK/api-data" -xf -
 fi
 tar -C "$JSCHAN/static" -cf "$WORK/files.tar" file
 

@@ -86,6 +86,9 @@ relying party. Data: `/work/openchan-data/accounts.sqlite` (include it in backup
 # start / heal everything (idempotent; run after any restart of the sandbox or VM)
 /work/openchan-next/deploy/jschan/start.sh
 
+# after Docker on the host (re)starts (an upgrade, a reboot): deploy/host/openchan-up.{sh,service} starts the
+# sandbox and runs start.sh. Installed on the host as /usr/local/sbin/openchan-up, enabled with docker.service.
+
 # health
 curl -s https://openchan.app/.gate/health      # 503 + "degraded": ["jschan"|"api"] if a part is down
 curl -s http://127.0.0.1:4174/api/health       # the API alone (on the box)

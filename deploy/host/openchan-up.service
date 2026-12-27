@@ -1,0 +1,12 @@
+[Unit]
+Description=Bring OpenChan's sandbox and services back after Docker starts
+After=docker.service
+Requisite=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openchan-up
+TimeoutStartSec=900
+
+[Install]
+WantedBy=docker.service
