@@ -620,7 +620,35 @@ function variantKey(base: string, transform: ImageTransform | undefined): string
   return parts.length ? `${base}::${parts.join('::')}` : base;
 }
 
-async function relay(
+/** Width and height from a WebP file's first bytes. */
+export function webpSize(b: Buffer): [number, number] | null {
+  if (b.length < 30 || b.toString('latin1', 0, 4) !== 'RIFF' || b.toString('latin1', 8, 12) !== 'WEBP') return null;
+  const kind = b.toString('latin1', 12, 16);
+  if (kind === 'VP8 ') return [b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff];
+  if (kind === 'VP8X') return [b.readUIntLE(24, 3) + 1, b.readUIntLE(27, 3) + 1];
+  if (kind === 'VP8L') {
+    const n = b.readUInt32LE(21);
+    return [(n & 0x3fff) + 1, ((n >>> 14) & 0x3fff) + 1];
+  }
+  return null;
+}
+/** The shape of tiles made or served lately: several sources never say how big their pictures are. */
+const shapes = new Map<string, [number, number]>();
+function noteShape(raw: string, r: ProxyResult) {
+  if (!r.ok || shapes.has(raw)) return;
+  const s = webpSize(r.body);
+  if (!s) return;
+  shapes.set(raw, s);
+  if (shapes.size > 150_000) shapes.delete(shapes.keys().next().value as string);
+}
+export const tileShape = (url: string): [number, number] | undefined => shapes.get(stripTracking(url));
+
+async function relay(raw: string, opts: Parameters<typeof relayed>[1]): Promise<ProxyResult> {
+  const r = await relayed(raw, opts);
+  noteShape(raw, r);
+  return r;
+}
+async function relayed(
   raw: string,
   opts: { referer?: string; cacheKey: string; transform?: ImageTransform; cell?: string; known?: () => boolean },
 ): Promise<ProxyResult> {
@@ -864,11 +892,11 @@ function pumpWarm() {
  * fetches every indexed picture once), under the exact key /api/img will look
  * up for `url`. Skips when that variant is already cached.
  */
-/** Fetch and keep one grid tile; false when its source has nothing to show for it. */
-export async function readyTile(url: string, any: boolean): Promise<boolean> {
+/** Fetch and keep one grid tile; null when its source has nothing to show for it. */
+export async function readyTile(url: string, any: boolean): Promise<Buffer | null> {
   const t = gridTransform(720);
   const r = await (any ? fetchAnyImage(url, undefined, t) : fetchProxiedImage(url, t)).catch(() => null);
-  return !!r?.ok;
+  return r?.ok ? r.body : null;
 }
 
 export async function seedVariant(url: string, any: boolean, buf: Buffer, type: string, width: number): Promise<boolean> {

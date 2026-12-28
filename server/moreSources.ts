@@ -240,22 +240,35 @@ export function chanItem(board: ChanBoardInfo, thread: ChanApiPost, p: ChanApiPo
 /** the word on its own or as a plural ("cat", "cats" — not "catalog") */
 const wordRe = (w: string) => new RegExp(`(^|[^\\p{L}\\p{N}])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(s|es)?(?![\\p{L}\\p{N}])`, 'iu');
 
+/** A thread's words, worked out once: every search reads every thread of 70-odd catalogs. */
+const threadText = new WeakMap<ChanApiPost, { text: string; subject: string; low: string }>();
+function textOfThread(t: ChanApiPost) {
+  let x = threadText.get(t);
+  if (!x) {
+    const subject = chanText(t.sub);
+    const text = `${subject} ${chanText(t.com)} ${t.filename ?? ''}`;
+    threadText.set(t, (x = { text, subject, low: text.toLowerCase() }));
+  }
+  return x;
+}
+
 /** Threads whose subject, comment or file name mention the query, best first. */
 export function matchThreads(
   words: string[],
   boards: { info: ChanBoardInfo; threads: ChanApiPost[] }[],
 ): { info: ChanBoardInfo; thread: ChanApiPost; score: number }[] {
   if (!words.length) return [];
-  const res = words.map(wordRe);
+  const res = words.map((w) => ({ re: wordRe(w), low: w.toLowerCase() }));
   const need = words.length <= 2 ? words.length : Math.ceil(words.length * 0.66);
   const hits: { info: ChanBoardInfo; thread: ChanApiPost; score: number }[] = [];
   for (const { info, threads: list } of boards)
     for (const t of list) {
-      const text = `${chanText(t.sub)} ${chanText(t.com)} ${t.filename ?? ''}`;
-      const n = res.filter((r) => r.test(text)).length;
+      const { text, subject, low } = textOfThread(t);
+      // the cheap test first: nearly every thread has none of the words
+      const n = res.filter((r) => low.includes(r.low) && r.re.test(text)).length;
       if (n < need) continue;
       // the subject naming it beats a passing mention; busy threads with many files first
-      const inSubject = res.filter((r) => r.test(chanText(t.sub))).length;
+      const inSubject = res.filter((r) => r.re.test(subject)).length;
       hits.push({ info, thread: t, score: n * 10 + inSubject * 6 + Math.log2(1 + (t.images ?? 0)) });
     }
   return hits.sort((a, b) => b.score - a.score);

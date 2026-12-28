@@ -200,7 +200,7 @@ img { display: block; max-width: 100%; }
 .col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .tile { position: relative; margin: 0; border-radius: var(--r); overflow: hidden; background: var(--raised); isolation: isolate; /* Safari: keep the rounded clip while the image scales */ }
 .tile .hit { display: block; width: 100%; height: 100%; }
-.tile img { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.25s ease, transform 0.4s ease; }
+.tile img { width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.14s ease-out, transform 0.3s ease; }
 .tile img.in { opacity: 1; }
 .tile:hover img { transform: scale(1.02); }
 .tile figcaption {
@@ -900,12 +900,14 @@ input[type='search']::-webkit-search-cancel-button, input[type='search']::-webki
   .board-starts { gap: 8px; }
 }
 
-/* filters: a row on wide screens; on phones behind one chip */
-.filters-toggle { display: none; }
+/* filters: behind one button, so the pictures start at the top of the page */
+.filters-toggle { display: inline-flex; gap: 6px; margin-left: auto; height: 36px; font-size: 13px; position: relative; }
+.filters:not(.open) .row-wrap:has(.filter-row) { display: none; }
+.topics-bar.with-toggle .filters-toggle { margin: 0 0 0 8px; flex: none; }
+.filters:not(.open):not(:has(.title)) { margin: 0; }
 @media (max-width: 760px) {
   .filters { flex-wrap: wrap; }
-  .filters-toggle { display: inline-flex; gap: 6px; margin-left: auto; height: 32px; font-size: 13px; position: relative; }
-  .filters:not(.open) .row-wrap:has(.filter-row) { display: none; }
+  .filters-toggle { height: 32px; }
   .filters .row-wrap:has(.filter-row) { flex-basis: 100%; }
   .filters.open { row-gap: 8px; }
   /* Library: the canvas chips start on the headings' edge, like chips everywhere */
@@ -1016,7 +1018,6 @@ html.on-canvas .main { padding: 0; max-width: none; }
 @media (max-width: 760px) {
   .topics-bar.with-toggle .filters-toggle { margin: 0 6px 0 0; flex: none; width: 36px; height: 36px; padding: 0; justify-content: center; }
   .topics-bar.with-toggle .ft-label { display: none; }
-  .filters:not(.open):not(:has(.title)) { margin: 0; }
 }
 
 /* wider screens: close sits in the viewer's top-right corner, the action row stays one line */

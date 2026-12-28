@@ -61,9 +61,20 @@ if [ -f "$DATA/accounts.sqlite" ]; then sqlite_copy "$DATA/accounts.sqlite" "$WO
 if [ -d "$API_DATA" ]; then
   mkdir -p "$WORK/api-data"
   if [ "${BACKUP_INDEX:-0}" = 1 ] && [ -f "$API_DATA/index.db" ]; then sqlite_copy "$API_DATA/index.db" "$WORK/api-data/index.db"; fi
-  # everything else small (public.json, …); the image cache is re-fetchable. Both indexes stay out
-  # (index.db, index-adult.db): they are many GB, and copied while in use they make tar fail
-  tar -C "$API_DATA" --exclude=image-cache --exclude='index*.db*' --exclude='*.tmp' -cf - . | tar -C "$WORK/api-data" -xf -
+  # the small live databases (canvases, apps, …), each copied consistently
+  for db in "$API_DATA"/*.db; do
+    case "$(basename "$db")" in index*.db | '*.db') continue ;; esac
+    sqlite_copy "$db" "$WORK/api-data/$(basename "$db")"
+  done
+  # everything else small (public.json, …). Left out: the image cache, both indexes (many GB) and
+  # models/ and imports/, which are downloaded again. The API writes here all the time, and tar
+  # exits 1 for "file changed as we read it": that is fine, anything above 1 is not.
+  rc=0
+  tar -C "$API_DATA" --exclude=./image-cache --exclude=./models --exclude=./imports --exclude='*.db' --exclude='*.db-*' --exclude='*.tmp' --exclude='index.json.*' \
+    -cf "$WORK/api-data.tar" . || rc=$?
+  [ "$rc" -le 1 ] || exit "$rc"
+  tar -C "$WORK/api-data" -xf "$WORK/api-data.tar"
+  rm "$WORK/api-data.tar"
 fi
 tar -C "$JSCHAN/static" -cf "$WORK/files.tar" file
 

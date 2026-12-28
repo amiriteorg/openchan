@@ -52,7 +52,7 @@ export class WriterClient {
     return w;
   }
 
-  run<T>(op: 'add' | 'quality' | 'sweep', payload: unknown, progress?: (p: unknown) => void): Promise<T> {
+  run<T>(op: 'add' | 'quality' | 'sweep' | 'prio', payload: unknown, progress?: (p: unknown) => void): Promise<T> {
     const w = this.start();
     const id = ++this.seq;
     return new Promise<T>((resolve, reject) => {

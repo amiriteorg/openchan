@@ -156,9 +156,14 @@ export class AppStore {
     for (const r of db.prepare('SELECT data FROM apps').all() as { data: string }[]) this.remember(JSON.parse(r.data) as AppEntry);
     return db;
   }
+  /** a name's first word → the apps called that: named() runs on every search */
+  private byFirst = new Map<string, Set<string>>();
   private remember(a: AppEntry) {
+    const was = this.hay.get(a.id)?.words[0];
+    if (was) this.byFirst.get(was)?.delete(a.id);
     this.apps.set(a.id, a);
     const w = words(a.name);
+    if (w[0]) (this.byFirst.get(w[0]) ?? this.byFirst.set(w[0], new Set()).get(w[0])!).add(a.id);
     this.hay.set(a.id, { name: w.join(' '), words: w, rest: new Set(words(`${a.maker} ${a.genre} ${a.blurb}`)) });
   }
   get size() {
@@ -243,14 +248,20 @@ export class AppStore {
 
   /** The app someone means when they type its name, or nothing. */
   named(q: string): AppEntry | undefined {
-    const phrase = words(q).join(' ');
+    this.open();
+    const w = words(q);
+    const phrase = w.join(' ');
     if (phrase.length < 3) return undefined;
-    // the phone app is the one people mean when there are several
-    const apps = this.search({ q, limit: 12 }).apps.sort((a, b) => Number(b.platform === 'ios') - Number(a.platform === 'ios'));
+    const exact = (a: AppEntry) => Number(this.hay.get(a.id)!.name === phrase);
+    // the phone app is the one people mean when there are several, then the exact name, then the popular one
+    const apps = [...(this.byFirst.get(w[0]) ?? [])]
+      .map((id) => this.apps.get(id)!)
+      .filter((a) => a.pop > 20_000 && this.shown(a))
+      .sort((a, b) => Number(b.platform === 'ios') - Number(a.platform === 'ios') || exact(b) - exact(a) || b.pop - a.pop);
     return apps.find((a) => {
       const name = this.hay.get(a.id)!.name;
       // "spotify" for "Spotify: Music and Podcasts", never "music" for some app called Music
-      return a.pop > 20_000 && (name === phrase || (name.startsWith(`${phrase} `) && /^[^:–—-]+[:–—-]/.test(a.name) && words(a.name.split(/[:–—-]/)[0]).join(' ') === phrase));
+      return (name === phrase || (name.startsWith(`${phrase} `) && /^[^:–—-]+[:–—-]/.test(a.name) && words(a.name.split(/[:–—-]/)[0]).join(' ') === phrase));
     });
   }
   close() {

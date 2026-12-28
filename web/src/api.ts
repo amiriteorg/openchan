@@ -22,6 +22,8 @@ export interface Pin {
   mature?: boolean;
   /** a poster's or labeller's content warning: shown blurred until tapped */
   warn?: string;
+  /** width ÷ height, when its source doesn't give a size but the tile's shape is known */
+  ratio?: number;
   /** dominant colour (placeholder while loading) and 0–100 quality, when probed */
   color?: string;
   score?: number;
@@ -112,6 +114,7 @@ interface WebImage {
   originalUrl?: string;
   width?: number;
   height?: number;
+  ratio?: number;
   mature?: boolean;
   warning?: string;
   quality?: { score: number; tier: string; dominant: string; width?: number; height?: number; dhash?: string };
@@ -186,6 +189,7 @@ function webPin(it: WebImage): Pin {
     // the probe measured the real file; metadata sizes are sometimes a preview's
     w: it.quality?.width || it.width,
     h: it.quality?.height || it.height,
+    ...(it.ratio ? { ratio: it.ratio } : {}),
     title: it.title,
     tags: pinTags(it),
     creator: it.creator || undefined,

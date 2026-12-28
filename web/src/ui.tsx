@@ -647,7 +647,7 @@ export function Masonry<T>({
   );
 }
 
-export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : 1);
+export const pinAspect = (p: Pin) => (p.w && p.h ? p.w / p.h : (p.ratio ?? 1));
 
 /* ---------- pin tile ---------- */
 
@@ -735,8 +735,19 @@ function TileView({
   // already in the browser's cache: show it at once, no fade
   const [instant, setInstant] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
+  // some sources don't say how big a picture is: its own shape, once it's here, instead of a square cut from it
+  const [ratio, setRatio] = useState(0);
+  const measure = (img: HTMLImageElement) => {
+    if ((pin.w && pin.h) || pin.ratio || !img.naturalHeight) return;
+    // (not under someone's eyes: the column would jump)
+    const r = img.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight) setRatio(img.naturalWidth / img.naturalHeight);
+  };
   useLayoutEffect(() => {
-    if (near && imgRef.current?.complete && imgRef.current.naturalWidth) setInstant(true);
+    const img = imgRef.current;
+    if (!near || !img?.complete || !img.naturalWidth) return;
+    setInstant(true);
+    measure(img);
   }, [near]);
   const [failed, setFailed] = useState(false);
   // a finger held still on a tile: its menu (save, collect, more like this, hide), not the viewer
@@ -755,7 +766,7 @@ function TileView({
       className="tile"
       data-pin={pin.id}
       data-full={pin.full}
-      style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
+      style={{ aspectRatio: String(Math.min(2.4, Math.max(0.45, ratio || pinAspect(pin)))), backgroundColor: loaded ? undefined : pin.color }}
     >
       <button
         className="hit"
@@ -823,6 +834,7 @@ function TileView({
           className={`${loaded ? 'in' : ''}${instant ? ' instant' : ''}${veiled ? ' veiled' : ''}`}
           onLoad={(e) => {
             setLoaded(true);
+            measure(e.currentTarget);
             if (!dedupe) return;
             const sh = serverHash(pin.dh);
             if (sh !== null) {

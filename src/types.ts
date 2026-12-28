@@ -51,7 +51,11 @@ export type WebSourceId =
   | 'rule34'
   | 'redgifs'
   | 'desuarchive'
-  | 'smithsonian';
+  | 'smithsonian'
+  | 'scryfall'
+  | 'deviantart'
+  | 'rumsey'
+  | 'nga';
 
 export type SourceId = WebSourceId | 'upload' | 'web';
 
@@ -352,6 +356,8 @@ export interface ImageQuality {
   tags: string[];
   /** AI-generation evidence found in the file itself (see src/lib/ai.ts) */
   ai?: { verdict: 'ai' | 'likely' | 'camera' | 'unknown'; signals: string[] };
+  /** how it looks (server/look.ts): a = appeal, about 2–8; j = how sure it's a text page, chart, logo or screenshot, 0–1 */
+  look?: { a: number; j: number };
   at: number;
 }
 

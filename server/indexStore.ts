@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { ReaderPool } from './indexReader';
+import { ReaderPool, type CountMethod } from './indexReader';
 import { WriterClient } from './indexWriter';
 import type {
   ImageQuality,
@@ -100,7 +100,7 @@ const COVER_INDEX = 'CREATE INDEX IF NOT EXISTS items_cover ON items(rid, mature
 const slowReader = (err: unknown) => err instanceof Error && err.message === 'reader timed out';
 
 /** A word in at least this many pictures takes the quick path in search(). */
-export const COMMON_DOCS = 250_000;
+export const COMMON_DOCS = 40_000;
 
 export function ftsTerm(token: string): string {
   const f = termForms(token.replace(/"/g, ''));
@@ -169,6 +169,8 @@ export interface SearchParams {
   exhaustive?: boolean;
   /** with `any`: only pictures that match some words but not all (the "all" ones were on earlier pages) */
   notAll?: boolean;
+  /** (inside search) a common word's title matches ran short: say it anywhere */
+  wide?: boolean;
   mature?: boolean;
   source?: string;
   /** any of these sources (the search filter "From") */
@@ -201,7 +203,6 @@ export class IndexStore {
   private stmts = new Map<string, StatementSync>();
   private dedupedOnLoad = 0;
   private statsCache: { at: number; stats: IndexStats } | null = null;
-  private qualityCache: { at: number; value: ReturnType<IndexStore['computeQualityStats']> } | null = null;
   private countCache: { at: number; n: number } | null = null;
 
   /** `file` = path of the SQLite database, or ':memory:' for tests. */
@@ -372,10 +373,16 @@ export class IndexStore {
     }
     if (before < limit) return null;
     const t0 = performance.now();
+    const db = this.ensureLoaded();
     try {
-      this.ensureLoaded().exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      // it holds the write lock while it waits for reads to end: behind a long count that was 13 s,
+      // and the API's own small writes waited too. So it gives up soon, unless the log is huge
+      db.exec(`PRAGMA busy_timeout = ${before > 1.5 * 1024 ** 3 ? 10_000 : 1500}`);
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } catch {
       /* busy: next time */
+    } finally {
+      db.exec('PRAGMA busy_timeout = 10000');
     }
     let after = before;
     try {
@@ -671,7 +678,14 @@ export class IndexStore {
     const qBefore = before.quality?.score ?? -1;
     const qAfter = q?.score ?? -1;
     this.setTags(rid, before.tags ?? [], it.tags ?? [], qAfter, qBefore !== qAfter);
-    for (const qq of it.queries ?? []) this.st('INSERT OR IGNORE INTO item_queries (qkey, rid) VALUES (?, ?)').run(normalizeQueryKey(qq), rid);
+    const now = new Set((it.queries ?? []).map(normalizeQueryKey));
+    for (const k of now) this.st('INSERT OR IGNORE INTO item_queries (qkey, rid) VALUES (?, ?)').run(k, rid);
+    // the searches it no longer lists (it keeps its last ten) go too: a source's default results
+    // came back for 30,000 crawl terms, and removing one of those pictures rewrote 100 MB
+    for (const qq of before.queries ?? []) {
+      const k = normalizeQueryKey(qq);
+      if (!now.has(k)) this.st('DELETE FROM item_queries WHERE qkey = ? AND rid = ?').run(k, rid);
+    }
   }
 
   private setTags(rid: number, before: string[], after: string[], q: number, rescore = false) {
@@ -943,14 +957,49 @@ export class IndexStore {
     }
   }
 
+  /**
+   * Room for new pictures: from the oldest stretch of the index the weakest go first (copies, then
+   * poor ones), so a full index gets better as it renews instead of only younger.
+   */
   private pruneOldest(count: number) {
-    const rows = this.st('SELECT rid FROM items ORDER BY indexed_at LIMIT ?').all(count) as { rid: number }[];
+    const cover = this.hasCover() ? 'INDEXED BY items_cover' : '';
+    const rows = this.st(
+      `SELECT i.rid AS rid FROM (SELECT rid FROM items ORDER BY indexed_at LIMIT ?) o CROSS JOIN items i ${cover} ON i.rid = o.rid
+       ORDER BY i.dupe DESC, coalesce(i.qscore, 55), i.rid LIMIT ?`,
+    ).all(count * 6, count) as { rid: number }[];
     for (const r of rows) this.remove(r.rid);
   }
 
   dedupeStats() {
-    const keys = (this.st('SELECT count(*) AS n FROM keys').get() as { n: number }).n;
-    return { keys, collapsedOnLoad: this.dedupedOnLoad };
+    return { keys: this.counted('keys', 'countKeys', () => this.countKeys(), 0), collapsedOnLoad: this.dedupedOnLoad };
+  }
+  countKeys(): number {
+    this.ensureLoaded();
+    return (this.st('SELECT count(*) AS n FROM keys').get() as { n: number }).n;
+  }
+
+  private counts = new Map<string, { at: number; value: unknown; busy?: boolean }>();
+  /**
+   * A count over the whole index for the status pages: the last one at once (`none` until there
+   * is one), a new one worked out on a thread of its own when it's over five minutes old.
+   */
+  private counted<T>(key: string, method: CountMethod, here: () => T, none: T): T {
+    this.ensureLoaded();
+    const had = this.counts.get(key);
+    if (had && (had.busy || Date.now() - had.at < 300_000)) return had.value as T;
+    // a small index, or a thread's own copy: simply counted
+    if (!this.readers) {
+      const value = here();
+      this.counts.set(key, { at: Date.now(), value });
+      return value;
+    }
+    const entry = { at: had?.at ?? 0, value: had?.value ?? none, busy: true };
+    this.counts.set(key, entry);
+    void this.readers.count<T>(method).then(
+      (value) => this.counts.set(key, { at: Date.now(), value }),
+      () => this.counts.set(key, { ...entry, at: Date.now() - 240_000, busy: false }),
+    );
+    return entry.value as T;
   }
 
   markChannels(ids: string[]) {
@@ -1016,7 +1065,7 @@ export class IndexStore {
     db.exec(`DELETE FROM items; DELETE FROM fts; DELETE FROM item_tags; DELETE FROM tag_counts; DELETE FROM item_queries;
              DELETE FROM keys; DELETE FROM dh; DELETE FROM queries; DELETE FROM channels;`);
     this.statsCache = null;
-    this.qualityCache = null;
+    this.counts.delete('quality');
     this.countCache = null;
   }
 
@@ -1162,6 +1211,8 @@ export class IndexStore {
     const tag = params.tag ? params.tag.toLowerCase() : null;
     const quality = 'coalesce(i.qscore, 50)';
     let pool = 0;
+    let common = false;
+    let loose = false;
     let from: string;
     let order: string;
     const fromArgs: (string | number)[] = [];
@@ -1175,10 +1226,11 @@ export class IndexStore {
       // a very common word ("portrait": 1.5 million pictures) makes the text index score every
       // match before it can pick the best (seconds, and more as the index grows): take the newest
       // few thousand that say it in their title instead, best pictures first
-      const common = !!pool && !params.any && !params.prefix && this.isCommon(tokens);
+      common = !!pool && !params.any && !params.prefix && this.isCommon(tokens);
       // newest first: the text index hands its matches out newest row first by itself
       const newest = !!pool && sort === 'newest';
-      if (common || newest) from = `(SELECT rowid AS r, 0 AS b FROM fts WHERE fts MATCH ? ORDER BY rowid DESC LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
+      loose = !!pool && !!params.any && !!params.notAll && !params.prefix && tokens.length > 1;
+      if (common || newest || loose) from = `(SELECT rowid AS r, 0 AS b FROM fts WHERE fts MATCH ? ORDER BY rowid DESC LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
       else if (pool) from = `(SELECT rowid AS r, bm25(fts, 7.0, 4.0, 4.5, 2.5, 0.8, 0.6) AS b FROM fts WHERE fts MATCH ? ORDER BY b LIMIT ${pool}) c JOIN items i ON i.rid = c.r`;
       else {
         from = 'fts JOIN items i ON i.rid = fts.rowid';
@@ -1186,8 +1238,8 @@ export class IndexStore {
       }
       // precise words first; a half-typed word ("typo") falls back to a prefix match below
       const terms = params.prefix ? tokens.map((t) => `"${t.replace(/"/g, '')}"*`) : tokens.map(ftsTerm);
-      const match = params.any && params.notAll && terms.length > 1 ? `(${terms.join(' OR ')}) NOT (${terms.join(' AND ')})` : terms.join(params.any ? ' OR ' : ' AND ');
-      fromArgs.push(common ? `{title}: (${match})` : match);
+      const match = loose ? this.looseMatch(tokens) : params.any && params.notAll && terms.length > 1 ? `(${terms.join(' OR ')}) NOT (${terms.join(' AND ')})` : terms.join(params.any ? ' OR ' : ' AND ');
+      fromArgs.push(common && !params.wide ? `{title}: (${match})` : match);
       // per candidate, a point lookup in the tag index (never the whole list of a common tag)
       for (const t of tag ? [tag, ...filterTags] : filterTags) {
         where.push('EXISTS (SELECT 1 FROM item_tags x WHERE x.tag = ? AND x.rid = i.rid)');
@@ -1241,7 +1293,7 @@ export class IndexStore {
         );
         rows = ids.map((rid) => byRid.get(rid)).filter((r): r is Row => !!r);
       } else rows = this.st(`SELECT i.rid, i.data FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...allArgs, ...orderArgs, limit, offset) as Row[];
-      if (params.quick) total = offset + rows.length;
+      if (params.quick || loose) total = offset + rows.length;
       else if (!tokens.length && tag && rows.length === limit) {
         // a full page of a topic: counting walked the whole topic (seconds, with a colour filter)
         // and nothing pages a topic by its total: say "more than this page"
@@ -1254,7 +1306,10 @@ export class IndexStore {
       // the words match more: rank them all after all
       if (pool && rows.length < limit && !params.quick) {
         // (a common word's title-only pool came up short: its matches elsewhere, ranked, after all)
-        if (from.includes('0 AS b')) return this.search({ ...params, exhaustive: true });
+        // (then the newest that say it anywhere: ranking all of them took seconds)
+        if (common) return params.wide ? this.asResponse(rows, total, offset) : this.search({ ...params, wide: true });
+        // what only half matches fills a page's last places: what there is will do
+        if (loose) return this.asResponse(rows, total, offset);
         const more = (this.st(`SELECT count(*) AS n FROM (SELECT 1 FROM fts WHERE fts MATCH ? LIMIT ${pool + 1})`).get(fromArgs[0]) as { n: number }).n;
         if (more > pool) return this.search({ ...params, exhaustive: true });
       }
@@ -1264,6 +1319,9 @@ export class IndexStore {
     }
     // nothing for the precise words (on any page, not just the first): fall back to prefixes
     if (!rows.length && tokens.length && !params.prefix && !params.quick && (offset === 0 || total === 0)) return this.search({ ...params, prefix: true });
+    return this.asResponse(rows, total, offset);
+  }
+  private asResponse(rows: Row[], total: number, offset: number): IndexSearchResponse {
     return {
       items: rows.map((r) => ({ ...(JSON.parse(r.data) as IndexedImage), indexed: true })),
       total: Math.max(total, offset + rows.length),
@@ -1325,24 +1383,40 @@ export class IndexStore {
   private commonCache = new Map<string, { at: number; n: number }>();
   isCommon(tokens: string[]): boolean {
     if (!tokens.length) return false;
-    let least = Infinity;
-    for (const t of tokens) {
-      let c = this.commonCache.get(t);
-      if (!c || Date.now() - c.at > 3_600_000) {
-        let n = 0;
-        try {
-          n = (this.st('SELECT doc FROM fts_v WHERE term = ?').get(t) as { doc: number } | undefined)?.doc ?? 0;
-        } catch {
-          /* no vocabulary table (older database): treat as rare */
-        }
-        c = { at: Date.now(), n };
-        this.commonCache.set(t, c);
-        if (this.commonCache.size > 5000) this.commonCache.delete(this.commonCache.keys().next().value as string);
-      }
-      // all words must match: the rarest decides how many there are
-      least = Math.min(least, c.n);
+    const cap = this.commonDocs ?? COMMON_DOCS;
+    return this.matchCount(tokens.map(ftsTerm).join(' AND '), cap) >= cap;
+  }
+  /**
+   * How many pictures match, counted no further than `cap`. Counting stops early, where the
+   * text index's own word counts read a common word's whole list (0.1–0.4 s from cold).
+   */
+  private matchCount(match: string, cap: number): number {
+    const key = `${cap}|${match}`;
+    let c = this.commonCache.get(key);
+    if (!c || Date.now() - c.at > 3_600_000) {
+      const n = (this.st('SELECT count(*) AS n FROM (SELECT rowid FROM fts WHERE fts MATCH ? LIMIT ?)').get(match, cap) as { n: number }).n;
+      c = { at: Date.now(), n };
+      this.commonCache.set(key, c);
+      if (this.commonCache.size > 5000) this.commonCache.delete(this.commonCache.keys().next().value as string);
     }
-    return least >= (this.commonDocs ?? COMMON_DOCS);
+    return c.n;
+  }
+  /**
+   * The match for pictures that say only part of a search. Ranking everything that says "yellow"
+   * or "umbrella" took 4–13 s at 15 million pictures, for a page's last few places. So: with two
+   * words, the rarer one in the title or tags; with more, any two of them together.
+   */
+  private looseMatch(tokens: string[]): string {
+    const terms = tokens.slice(0, 5).map(ftsTerm);
+    const all = tokens.map(ftsTerm).join(' AND ');
+    if (terms.length > 2) {
+      const pairs = terms.flatMap((a, i) => terms.slice(i + 1).map((b) => `(${a} AND ${b})`));
+      return `(${pairs.join(' OR ')}) NOT (${all})`;
+    }
+    const cap = this.commonDocs ?? COMMON_DOCS;
+    const by = terms.map((t) => ({ t, n: this.matchCount(t, cap) })).sort((x, y) => x.n - y.n);
+    const pick = by.filter((x) => x.n < cap);
+    return `({title tags}: (${(pick.length ? pick : by.slice(0, 1)).map((x) => x.t).join(' OR ')})) NOT (${all})`;
   }
   /** tests lower the bar */
   commonDocs?: number;
@@ -1591,7 +1665,7 @@ export class IndexStore {
       });
       await yieldNow();
     }
-    this.qualityCache = null;
+    this.counts.delete('quality');
     this.statsCache = null;
     return links.length;
   }
@@ -1600,8 +1674,12 @@ export class IndexStore {
   prioritize(ids: string[]) {
     if (!ids.length) return;
     this.ensureLoaded();
-    // a hint for the quality probe, written on the API's thread after every search: skipped at
-    // once when the writer holds the database rather than holding the search up to 3 s
+    // a hint for the quality probe after every search: the writer thread's to write (on the
+    // API's own it cost every search about 10 ms, and up to 25 when the database was held)
+    if (this.writer) {
+      void this.writer.run('prio', ids).catch(() => {});
+      return;
+    }
     this.lenient(() =>
       this.transaction(() => {
         for (const id of ids) this.st('UPDATE items SET prio = prio + 2 WHERE id = ? AND probe < 2 AND failed_at IS NULL').run(id);
@@ -1725,7 +1803,8 @@ export class IndexStore {
     // invalidation made the next status poll re-count all 2M rows
   }
 
-  private computeQualityStats() {
+  countQuality() {
+    this.ensureLoaded();
     const r = this.st(
       `SELECT sum(probe > 0) AS probed, sum(probe = 0 AND failed_at IS NULL) AS pending,
               sum(probe = 0 AND failed_at IS NOT NULL) AS failed, sum(dupe) AS dupes, sum(ai) AS ai FROM items`,
@@ -1735,12 +1814,8 @@ export class IndexStore {
     return { probed: r.probed ?? 0, pending: r.pending ?? 0, failed: r.failed ?? 0, dupes: r.dupes ?? 0, ai: r.ai ?? 0, tiers };
   }
 
-  qualityStats() {
-    this.ensureLoaded();
-    const now = Date.now();
-    // status pages poll this; a few minutes stale is fine, a scan per poll is not
-    if (!this.qualityCache || now - this.qualityCache.at > 300_000) this.qualityCache = { at: now, value: this.computeQualityStats() };
-    return this.qualityCache.value;
+  qualityStats(): ReturnType<IndexStore['countQuality']> {
+    return this.counted('quality', 'countQuality', () => this.countQuality(), { probed: 0, pending: 0, failed: 0, dupes: 0, ai: 0, tiers: { excellent: 0, good: 0, fair: 0, poor: 0 } });
   }
 
   getQueries(limit = 200): { query: string; count: number; pages: number; at: number }[] {
@@ -1753,6 +1828,19 @@ export class IndexStore {
     }));
   }
 
+  countAll(): { total: number; mature: number; last: number | null; bySource: { source: string; n: number }[]; topTags: { tag: string; n: number }[] } {
+    this.ensureLoaded();
+    const agg = this.st('SELECT count(*) AS n, sum(mature) AS m, max(indexed_at) AS last FROM items').get() as { n: number; m: number | null; last: number | null };
+    const plain = <T>(rows: unknown[]) => rows.map((r) => ({ ...(r as object) })) as T[];
+    return {
+      total: agg.n,
+      mature: agg.m ?? 0,
+      last: agg.last,
+      bySource: plain(this.st('SELECT source, count(*) AS n FROM items GROUP BY source ORDER BY n DESC').all()),
+      topTags: plain(this.st('SELECT tag, n FROM tag_counts WHERE n > 0 ORDER BY n DESC, tag LIMIT 40').all()),
+    };
+  }
+
   stats(): IndexStats {
     this.ensureLoaded();
     const now = Date.now();
@@ -1761,16 +1849,16 @@ export class IndexStore {
     const labelById = new Map<string, string>(info.map((s) => [s.id, s.label]));
     labelById.set('web', 'Web crawl');
     labelById.set('upload', 'Upload');
-    const bySource = (this.st('SELECT source, count(*) AS n FROM items GROUP BY source ORDER BY n DESC').all() as { source: string; n: number }[]).map((r) => ({
+    const all = this.counted('all', 'countAll', () => this.countAll(), { total: this.size, mature: 0, last: null, bySource: [], topTags: [] });
+    const bySource = all.bySource.map((r) => ({
       id: r.source as SourceId,
       label: labelById.get(r.source) ?? r.source,
       count: r.n,
     }));
-    const topTags = (this.st('SELECT tag, n FROM tag_counts WHERE n > 0 ORDER BY n DESC, tag LIMIT 40').all() as { tag: string; n: number }[])
+    const topTags = all.topTags
       .filter((t) => !IGNORED_TOP_TAGS.has(t.tag) && !/^\d+$/.test(t.tag))
       .slice(0, 16)
       .map((t) => ({ tag: t.tag, count: t.n }));
-    const agg = this.st('SELECT count(*) AS n, sum(mature) AS m, max(indexed_at) AS last FROM items').get() as { n: number; m: number | null; last: number | null };
     let sizeBytes = 0;
     for (const f of [this.dbFile, `${this.dbFile}-wal`]) {
       try {
@@ -1780,11 +1868,11 @@ export class IndexStore {
       }
     }
     const stats: IndexStats = {
-      total: agg.n,
-      mature: agg.m ?? 0,
+      total: all.total,
+      mature: all.mature,
       queries: (this.st('SELECT count(*) AS n FROM queries').get() as { n: number }).n,
       channelsCrawled: (this.st('SELECT count(*) AS n FROM channels').get() as { n: number }).n,
-      lastIndexedAt: agg.last,
+      lastIndexedAt: all.last,
       sizeBytes,
       bySource,
       topTags,
@@ -1814,7 +1902,13 @@ export class IndexStore {
   }
 
   /** The most used tags (for growing the crawl vocabulary from what the index already holds). */
+  /** topTags() on a thread of its own: it reads every tag there is. */
+  async topTagsAsync(limit: number, minCount = 25): Promise<{ tag: string; n: number }[]> {
+    this.ensureLoaded();
+    return this.readers ? this.readers.count<{ tag: string; n: number }[]>('topTags', [limit, minCount]) : this.topTags(limit, minCount);
+  }
   topTags(limit: number, minCount = 25): { tag: string; n: number }[] {
+    this.ensureLoaded();
     return this.st('SELECT tag, n FROM tag_counts WHERE n >= ? ORDER BY n DESC LIMIT ?').all(minCount, limit) as { tag: string; n: number }[];
   }
 

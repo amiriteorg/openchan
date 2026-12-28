@@ -21,6 +21,7 @@ import {
 import { ARENA_API, arenaHeaders, arenaImage, type V3Block, type V3Page } from './arena';
 import { coub, e621, fourchan, inaturalist, konachan, mimeOf, peertube, safebooru, yandere } from './moreSources';
 import type { Answers } from './answers';
+import { deviantart, rumsey, scryfall } from './galleries';
 import { artstation, derpibooru, desuarchive, digitalnz, furbooru, gelbooru, mia, redgifs, rule34, sketchfab, smithsonian, wikiart, xbooru } from './cornerSources';
 
 export interface RunOpts {
@@ -58,6 +59,8 @@ interface SourceDef {
   crawlOnly?: boolean;
   /** returns only clips: asked only when Videos is on (opts.video) */
   videoOnly?: boolean;
+  /** has no search to ask: its pictures come from the index (server/walks.ts) */
+  indexOnly?: boolean;
   adapter: Adapter;
 }
 
@@ -409,7 +412,8 @@ const polyhaven: Adapter = async (query, page) => {
   const per = 24;
   const items: WebImage[] = hits.slice((page - 1) * per, page * per).map(([id, a]) => {
     const kind = KIND[a.type] ?? 'asset';
-    const [w, h] = kind === 'hdri' ? [2048, 1024] : [1024, 1024];
+    // a model's preview is as tall or wide as the model: its size isn't given, so none is claimed
+    const [w, h] = kind === 'hdri' ? [2048, 1024] : kind === 'texture' ? [1024, 1024] : [undefined, undefined];
     return {
       id: `polyhaven:${id}`,
       source: 'polyhaven',
@@ -420,7 +424,7 @@ const polyhaven: Adapter = async (query, page) => {
       license: 'CC0',
       licenseUrl: 'https://polyhaven.com/license',
       pageUrl: `https://polyhaven.com/a/${id}`,
-      thumbUrl: `https://cdn.polyhaven.com/asset_img/thumbs/${id}.png?width=640&height=${kind === 'hdri' ? 320 : 640}`,
+      thumbUrl: kind === 'hdri' ? `https://cdn.polyhaven.com/asset_img/primary/${id}.png?height=720` : `https://cdn.polyhaven.com/asset_img/thumbs/${id}.png?width=640&height=640`,
       fullUrl: `https://cdn.polyhaven.com/asset_img/primary/${id}.png?height=1200`,
       width: w,
       height: h,
@@ -864,7 +868,7 @@ const WIKI_NOISE =
 
 let wikiCooldownUntil = 0;
 
-async function wikimediaRequest(params: URLSearchParams): Promise<WikiResponse> {
+export async function wikimediaRequest(params: URLSearchParams): Promise<WikiResponse> {
   if (Date.now() < wikiCooldownUntil) {
     throw new Error('rate limited');
   }
@@ -947,7 +951,12 @@ const wikimedia: Adapter = async (query, page, opts) => {
     opts.video ? wikimediaRequest(videoParams).catch(() => ({}) as WikiResponse) : Promise.resolve({} as WikiResponse),
   ]);
   const byIndex = (a: { index?: number }, b: { index?: number }) => (a.index ?? 0) - (b.index ?? 0);
-  const pages = [...Object.values(data.query?.pages ?? {}).sort(byIndex), ...Object.values(vdata.query?.pages ?? {}).sort(byIndex)];
+  return { items: wikimediaItems([...Object.values(data.query?.pages ?? {}).sort(byIndex), ...Object.values(vdata.query?.pages ?? {}).sort(byIndex)], query) };
+};
+
+type WikiPage = NonNullable<NonNullable<WikiResponse['query']>['pages']>[string];
+/** `also`: tags every one of them gets ("featured picture") */
+export function wikimediaItems(pages: WikiPage[], query: string, also: string[] = []): WebImage[] {
   const items: WebImage[] = [];
   for (const p of pages) {
     const vi = p.videoinfo?.[0];
@@ -966,7 +975,7 @@ const wikimedia: Adapter = async (query, page, opts) => {
       .split('|')
       .map((c) => c.trim())
       .filter((c) => c && !WIKI_NOISE.test(c));
-    const tags = cleanTags([...categories, ...keywordsOf(displayTitle, 3)], 7);
+    const tags = cleanTags([...also, ...categories, ...keywordsOf(displayTitle, 3)], 7 + also.length);
     const license = val('LicenseShortName') || 'See source';
     // Commons categories are curated ("Nude women in art", "Corpses in Ukraine"):
     // judge on all of them, not just the seven kept as tags
@@ -1000,8 +1009,8 @@ const wikimedia: Adapter = async (query, page, opts) => {
       duration: vi?.duration ? Math.round(vi.duration) : undefined,
     });
   }
-  return { items };
-};
+  return items;
+}
 
 /* ------------------------------------------------------------------ */
 /* Europeana                                                           */
@@ -3123,6 +3132,37 @@ const SOURCE_DEFS: SourceDef[] = [
     requiresKey: 'SMITHSONIAN_API_KEY',
     adapter: smithsonian,
   },
+  {
+    id: 'scryfall',
+    label: 'Scryfall',
+    blurb: 'Fantasy illustration: the painting on every Magic card, credited to its artist.',
+    homepage: 'https://scryfall.com',
+    adapter: scryfall,
+  },
+  {
+    id: 'deviantart',
+    label: 'DeviantArt',
+    blurb: 'Art of every kind from the largest artist community, through its public feeds.',
+    homepage: 'https://www.deviantart.com',
+    matureCapable: true,
+    adapter: deviantart,
+  },
+  {
+    id: 'rumsey',
+    label: 'David Rumsey Maps',
+    blurb: 'Historical maps, atlases and globes from the 16th to the 21st century.',
+    homepage: 'https://www.davidrumsey.com',
+    crawlOnly: true, // its search takes 1 to 10 s
+    adapter: rumsey,
+  },
+  {
+    id: 'nga',
+    label: 'National Gallery of Art',
+    blurb: 'Paintings, prints, drawings and photographs, CC0. Read from the gallery\u2019s open data into the index.',
+    homepage: 'https://www.nga.gov',
+    indexOnly: true,
+    adapter: async () => ({ items: [] }),
+  },
 ];
 
 export function isSourceEnabled(def: SourceDef): boolean {
@@ -3185,6 +3225,7 @@ export async function runSources(
   const defs = SOURCE_DEFS.filter(
     (d) =>
       isSourceEnabled(d) &&
+      !d.indexOnly &&
       (!wanted || wanted.has(d.id)) &&
       (!d.crawlOnly || !!opts.sourceIds?.includes(d.id)) &&
       (!d.videoOnly || !!opts.video) &&

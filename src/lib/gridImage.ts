@@ -10,7 +10,7 @@ export const ANY_HOST_SOURCES = new Set([
   'web', 'mastodon', 'pixelfed', 'lemmy', 'misskey',
   'fourchan', 'peertube', 'inaturalist', 'yandere', 'konachan', 'safebooru', 'e621', 'coub',
   'mia', 'digitalnz', 'wikiart', 'sketchfab', 'artstation', 'derpibooru', 'furbooru', 'xbooru',
-  'gelbooru', 'rule34', 'redgifs', 'desuarchive',
+  'gelbooru', 'rule34', 'redgifs', 'desuarchive', 'scryfall', 'deviantart', 'rumsey', 'nga',
 ]);
 
 /** Grid tiles: 360 for 1x screens, 720 for phones and retina screens (most visits). */
@@ -33,6 +33,9 @@ interface GridSource {
  */
 const OPEN_FILE_HOST = /^(live|farm\d+)\.staticflickr\.com$|^upload\.wikimedia\.org$/;
 function direct(it: GridSource): string | undefined {
+  // Poly Haven's panorama thumbnails carry its calibration spheres; the plain picture is beside them
+  const pano = it.source === 'polyhaven' && /^https:\/\/cdn\.polyhaven\.com\/asset_img\/thumbs\/([\w-]+)\.png\?width=640&height=320$/.exec(it.thumbUrl ?? '');
+  if (pano) return `https://cdn.polyhaven.com/asset_img/primary/${pano[1]}.png?height=720`;
   if (it.source !== 'openverse' || !it.originalUrl) return undefined;
   try {
     return OPEN_FILE_HOST.test(new URL(it.originalUrl).hostname) ? it.originalUrl : undefined;

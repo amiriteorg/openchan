@@ -223,7 +223,7 @@ export const CONTENT_RULES_VERSION = 4;
  */
 export const UNRATED_SOURCES = new Set<string>([
   'arena', 'wellcome', 'openi', 'polyhaven', 'europeana', 'cleveland', 'met', 'nasa', 'openlibrary',
-  'tvmaze', 'deezer', 'podcasts', 'artic', 'vam', 'archive', 'itunes', 'pexels', 'unsplash',
+  'tvmaze', 'deezer', 'podcasts', 'artic', 'vam', 'archive', 'itunes', 'pexels', 'unsplash', 'nga', 'rumsey', 'scryfall',
 ]);
 
 /** Labels only our own reading gives (“Self-harm” is also a Bluesky label, so it isn't here). */

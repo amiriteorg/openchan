@@ -9,7 +9,7 @@ import { queryTerms, termIn, wordsOf } from './rerank';
  * short, readable tags pass.
  */
 
-const NOISE = /^(pd|cc|uploads?|files?|licen[cs]e|category|categories|photos?|images?|media|flickr|wikimedia|commons|museum|archive|fediverse|forum|social|pics|general|wallpaper|design reference|metropolitan museum|europeana|openverse|bluesky|mastodon|pixelfed|lemmy|misskey|self-published|own work|unknown|untitled|public domain|no known|nara|loc|smithsonian)\b/;
+const NOISE = /^(pd|cc|uploads?|files?|licen[cs]e|category|categories|photos?|images?|media|flickr|wikimedia|commons|museum|archive|fediverse|forum|social|pics|general|wallpaper|design reference|metropolitan museum|europeana|openverse|bluesky|mastodon|pixelfed|lemmy|misskey|self-published|own work|unknown|untitled|public domain|no known|nara|loc|smithsonian|featured picture|quality image|gender unknown|(fe)?male subject|multiple subjects)\b/;
 const DERIVED = new Set(['4k', '2k', 'full hd', 'hd', 'low-res', 'graphic', 'photo', 'blurry', 'sharp', 'panorama', 'landscape', 'tall', 'portrait', 'square', 'monochrome', 'vivid', 'dark', 'light', 'transparent', 'wide', 'high-res']);
 
 const INSTITUTION = /\b(museum|museu|library|archives?|institute|centre|center|collection|aggregator|university|repository|foundation|heritage|national)\b/;
@@ -24,6 +24,8 @@ const STAMPS: Partial<Record<WebImage['source'], readonly string[]>> = {
   sketchfab: ['3d model'],
   artstation: ['digital art', 'illustration', '3d'],
   coub: ['loop'],
+  scryfall: ['fantasy art', 'illustration', 'creature', 'instant', 'sorcery', 'enchantment', 'artifact', 'land'],
+  rumsey: ['map'],
   fourchan: ['imageboard'],
   desuarchive: ['imageboard'],
   openchan: ['imageboard', 'openchan'],
@@ -56,6 +58,7 @@ const BROAD = new Set([
   'typography', 'branding', 'packaging', 'streetwear', 'ui', 'web design', '3d', 'beautiful', 'cool', 'new', 'old', 'love', 'instagood',
   'photooftheday', 'picoftheday', 'artwork', 'artist', 'drawing', 'painting', 'prints and drawing', 'prints and drawings', 'paper fiber product',
   'united states', 'great britain', 'england', 'europe', 'america', 'american', 'north and central america', 'object', 'objects', 'item',
+  'male', 'female', 'inorganic material', 'organic material', 'european decorative arts', 'decorative arts', 'decorative', 'plant material', 'animal material',
 ]);
 const WORDISH = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'are', 'was', 'his', 'her', 'its', 'our', 'your', 'my', 'me', 'one', 'two', 'aug', 'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'sep', 'oct', 'nov', 'dec', 'img', 'dsc', 'sony', 'canon', 'nikon', 'fuji', 'iphone']);
 const COLOURS = new Set(['black', 'white', 'grey', 'gray', 'brown', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink', 'blackandwhite', 'black and white', 'bw', 'monochrome']);

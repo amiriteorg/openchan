@@ -1,5 +1,7 @@
 import type { WebImage, WebSourceId } from '../src/types';
-import { danbooruItems, type DanbooruPost } from './sources';
+import { danbooruItems, wikimediaItems, wikimediaRequest, type DanbooruPost } from './sources';
+import { feedPool } from './foryouApi';
+import { ngaStep } from './galleries';
 import { e621Items, moebooruItems, type E621Post, type MoebooruPost } from './moreSources';
 import { fetchJson } from './util';
 import { DERPI, FURBOORU, XBOORU, dapiItems, philomenaItems, type DapiPost, type PhilomenaImage, type PhilomenaSite } from './cornerSources';
@@ -143,4 +145,49 @@ export function adultWalks(): Walk[] {
 /** Kept for a slower day: Philomena walks (see adultWalks). */
 export function philomenaWalks(): Walk[] {
   return [philomenaWalk(DERPI, 15_000), philomenaWalk(FURBOORU, 15_000)];
+}
+
+/**
+ * The pictures Wikimedia Commons' own reviewers picked: about 23,000 featured pictures and
+ * 480,000 quality images, newest first. `before` is the time a file joined the category,
+ * as a number (20261227180012).
+ */
+function commonsWalk(id: string, category: string, tag: string, gap: number): Walk {
+  return {
+    id: `walk:wikimedia:${id}`,
+    source: 'wikimedia',
+    label: `Wikimedia Commons, every ${tag}`,
+    gap,
+    async step(before) {
+      const params = new URLSearchParams({
+        action: 'query', generator: 'categorymembers', gcmtitle: `Category:${category}`, gcmtype: 'file', gcmsort: 'timestamp', gcmdir: 'older', gcmlimit: '50',
+        prop: 'imageinfo', iiprop: 'url|size|mime|extmetadata', iiurlwidth: '960', format: 'json',
+      });
+      if (before) params.set('gcmstart', String(before));
+      const data = await wikimediaRequest(params);
+      const more = (data as { continue?: { gcmcontinue?: string } }).continue?.gcmcontinue;
+      let next = more ? Number(more.replace(/\|.*$/, '').replace(/\D/g, '').slice(0, 14)) || undefined : undefined;
+      // fifty files filed in the same second would be read for ever: step past it
+      if (next && next === before) next--;
+      const items = wikimediaItems(Object.values(data.query?.pages ?? {}), '', [tag]);
+      // the featured ones go straight to the home feed's pool as well
+      if (id === 'featured') feedPool(items.filter((x) => !x.mature));
+      return { items, next };
+    },
+  };
+}
+
+/** The main crawl's walks: collections people chose, whole, beside the keyword lanes. */
+export function mainWalks(): Walk[] {
+  return [
+    commonsWalk('featured', 'Featured_pictures_on_Wikimedia_Commons', 'featured picture', 6000),
+    commonsWalk('quality', 'Quality_images', 'quality image', 8000),
+    {
+      id: 'walk:nga',
+      source: 'nga',
+      label: 'National Gallery of Art, open data',
+      gap: 5000,
+      step: (before) => ngaStep(before ?? 0),
+    },
+  ];
 }

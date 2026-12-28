@@ -109,12 +109,12 @@ function shutdown(sig: string) {
     process.exit(code);
   };
   // the home feed's pool, so the next start has it at once
-  const pools = Promise.race([savePools().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
+  const pools = Promise.race([savePools().catch(() => {}), new Promise((r) => setTimeout(r, 16_000))]);
   server.close(() => void pools.then(() => done(0)));
   server.closeIdleConnections();
   setTimeout(() => {
     server.closeAllConnections();
-    done(0);
+    void pools.then(() => done(0));
   }, 10_000).unref();
 }
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

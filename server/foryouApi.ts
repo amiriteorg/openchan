@@ -3,6 +3,7 @@ import { gridOrigin } from '../src/lib/gridImage';
 import type { IndexedImage, WebImage } from '../src/types';
 import { forYou, Pool, poolFile, seenHash, type ForYouRequest, type Seed } from './foryou';
 import { adultIndex, indexStore } from './indexStore';
+import { canLook, look } from './look';
 import { liveImageWork, readyTile } from './proxy';
 import { gate } from './relevance';
 
@@ -37,11 +38,35 @@ async function lane() {
     for (let w = waiting.pop(); w; w = waiting.pop()) {
       while (liveImageWork() > 2) await new Promise((r) => setTimeout(r, 200));
       const g = gridOrigin(w.it);
-      w.pool.settle(w.it.id, /^https?:/.test(g.url) && (await readyTile(g.url, g.any)));
+      const tile = /^https?:/.test(g.url) ? await readyTile(g.url, g.any) : null;
+      w.pool.settle(w.it.id, !!tile);
+      if (tile && canLook()) {
+        const l = await look(tile);
+        if (l) w.pool.looked(w.it.id, l);
+      }
     }
   } finally {
     lanes--;
   }
+}
+/** Pictures that joined before they could be looked at: a few at a time while nothing else waits. */
+async function lookBack(pool: Pool) {
+  if (!canLook()) return;
+  const batch = pool.unseen(160)[Symbol.iterator]();
+  const some = async () => {
+    for (const e of batch) {
+      while (liveImageWork() > 2) await new Promise((r) => setTimeout(r, 200));
+      const g = gridOrigin(e.it);
+      const tile = await readyTile(g.url, g.any);
+      if (!tile) {
+        pool.drop(e.it.id);
+        continue;
+      }
+      const l = await look(tile);
+      if (l) pool.looked(e.it.id, l);
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, some));
 }
 const clean = (items: IndexedImage[]) => gate(items, { query: '', hideAi: false, keepOrder: true }).kept;
 
@@ -57,6 +82,12 @@ export function startPool(lag: () => number, sources: () => string[]) {
   if (started || process.env.OPENCHAN_FORYOU === '0') return;
   started = true;
   const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
+  void (async () => {
+    for (let i = 0; ; i++) {
+      await wait(homePool.unlooked ? 700 : 30_000);
+      if (lag() < 80) await lookBack(i % 5 === 4 ? adultPool : homePool).catch(() => {});
+    }
+  })();
   void (async () => {
     const t0 = Date.now();
     const n = await homePool.load(poolFile());
@@ -84,7 +115,7 @@ export function startPool(lag: () => number, sources: () => string[]) {
         await wait(30_000);
       }
       // quick while it fills, then a slow turnover
-      await wait(waiting.length > 600 ? 4000 : homePool.size < homePool.cap * 0.6 ? 1500 : 12_000);
+      await wait(waiting.length > 600 ? 4000 :  homePool.size < homePool.cap * 0.6 ? 1500 : 12_000);
     }
   })();
 }

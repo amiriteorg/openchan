@@ -137,7 +137,7 @@ async function sweep(id: number, opts: { unmark?: boolean; resume?: boolean }) {
   parentPort!.postMessage({ id, ok: true, r: st, count: store.size, hits: drainHits() });
 }
 
-parentPort!.on('message', (m: { id: number; op: 'add' | 'quality' | 'sweep'; payload: unknown }) => {
+parentPort!.on('message', (m: { id: number; op: 'add' | 'quality' | 'sweep' | 'prio'; payload: unknown }) => {
   if (m.op === 'sweep') {
     sweep(m.id, (m.payload ?? {}) as { unmark?: boolean; resume?: boolean }).catch((err) =>
       parentPort!.postMessage({ id: m.id, ok: false, error: err instanceof Error ? err.message : String(err), hits: drainHits() }),
@@ -146,6 +146,11 @@ parentPort!.on('message', (m: { id: number; op: 'add' | 'quality' | 'sweep'; pay
   }
   chain = chain.then(async () => {
     try {
+      if (m.op === 'prio') {
+        store.prioritize(m.payload as string[]);
+        parentPort!.postMessage({ id: m.id, ok: true });
+        return;
+      }
       const r = m.op === 'add' ? await addMany(m.payload as Parameters<typeof addMany>[0]) : await applyQuality(m.payload as [string, Quality][]);
       parentPort!.postMessage({ id: m.id, ok: true, r, count: store.size, hits: drainHits() });
     } catch (err) {

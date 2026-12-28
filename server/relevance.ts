@@ -58,7 +58,13 @@ export function relevanceScore(it: WebImage, topic?: Topic): number {
 }
 
 /** File evidence (quality probe) + what the poster/source says + shape. */
+/** Museums, archives, cameras and catalogues: there, 1024 × 1024 is only a size (Instagram's old square, a scan), not a hint. */
+const SIZE_SAYS_NOTHING = new Set<string>([
+  'polyhaven', 'openverse', 'flickr', 'nasa', 'inaturalist', 'wikimedia', 'met', 'cleveland', 'artic', 'vam', 'europeana', 'wellcome', 'mia', 'nga',
+  'archive', 'wikiart', 'rumsey', 'scryfall', 'sketchfab', 'openi', 'coub', 'peertube',
+]);
 export function itemAi(it: WebImage): AiVerdict {
+  const sized = !SIZE_SAYS_NOTHING.has(it.source);
   const q = (it as IndexedImage).quality;
   const fromFile = q?.ai;
   const v = aiVerdict({
@@ -66,8 +72,8 @@ export function itemAi(it: WebImage): AiVerdict {
     tags: it.tags,
     bytesSignals: fromFile?.verdict === 'ai' ? fromFile.signals : [],
     camera: fromFile?.verdict === 'camera',
-    width: Number(it.width) || undefined,
-    height: Number(it.height) || undefined,
+    width: sized ? Number(it.width) || undefined : undefined,
+    height: sized ? Number(it.height) || undefined : undefined,
   });
   return v.verdict;
 }

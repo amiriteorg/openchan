@@ -6,7 +6,7 @@ import { ARENA_CHANNELS, getSourceInfos, runSources } from './sources';
 import { ARENA_API, arenaHeaders, arenaImage, channelsIn, type V3Page } from './arena';
 import { classifyWebImageMature } from '../src/lib/webCrawl';
 import { fetchJson, withDeadline } from './util';
-import { adultWalks, type Walk } from './walks';
+import { adultWalks, mainWalks, type Walk } from './walks';
 
 /** Longest a lane waits on one request before treating it as hung and moving on. */
 const LANE_DEADLINE_MS = 90_000;
@@ -77,6 +77,10 @@ const LANES: LaneDef[] = [
   { id: 'furbooru', gap: 15_000, pages: 3, perPage: 50 },
   { id: 'desuarchive', gap: 8000, pages: 10, perPage: 0 },
   // keyed: a lane only runs once the key is set in Admin → Sources
+  // Scryfall asks for at most 10 requests a second; DeviantArt's feeds are read gently
+  { id: 'scryfall', gap: 4000, pages: 3, perPage: 58 },
+  { id: 'deviantart', gap: 6000, pages: 4, perPage: 60 },
+  { id: 'rumsey', gap: 8000, pages: 4, perPage: 50 },
   { id: 'digitalnz', gap: 1500, pages: 10, perPage: 100 },
   { id: 'smithsonian', gap: 4000, pages: 5, perPage: 100 },
 ];
@@ -153,6 +157,8 @@ interface CrawlProfile {
   defaultTarget: number;
   /** whole boards read in id order, no vocabulary needed (server/walks.ts) */
   walks?: () => Walk[];
+  /** at its size limit the crawl goes on, slower: the weakest old pictures make room (IndexStore.pruneOldest) */
+  renews?: boolean;
 }
 
 /** Where a walk is: just older than `before`; `fresh` while re-reading the newest posts after a finished walk. */
@@ -243,7 +249,7 @@ class BulkCrawler {
     // (a lane that ran dry between two grows used to wait for another lane to finish before it got any)
     const tick = () => {
       if (!this.running) return;
-      if ([...this.lanes.values()].some((l) => l.done && !l.id.startsWith('walk:'))) this.growVocab();
+      if ([...this.lanes.values()].some((l) => l.done && !l.id.startsWith('walk:'))) void this.growVocab();
       setTimeout(tick, GROW_CHECK_MS).unref?.();
     };
     setTimeout(tick, 60_000).unref?.();
@@ -270,12 +276,12 @@ class BulkCrawler {
    * the next ones (safe-for-work only, like the rest of the bulk crawl). Kept,
    * append-only, so every lane's cursor stays where it was.
    */
-  growVocab() {
+  async growVocab() {
     if (!this.profile.grows || !ruleOn('grow-vocabulary') || !this.running || Date.now() - this.lastGrow < GROW_CHECK_MS - 5000) return;
     this.lastGrow = Date.now();
     const seen = new Set(this.vocab.map((q) => q.toLowerCase()));
     const fresh: string[] = [];
-    for (const { tag } of this.store.topTags(GROW_POOL)) {
+    for (const { tag } of await this.store.topTagsAsync(GROW_POOL).catch(() => [])) {
       const t = crawlableTag(tag);
       if (!t || seen.has(t)) continue;
       seen.add(t);
@@ -352,7 +358,14 @@ class BulkCrawler {
       hit('disk-reserve');
       return true;
     }
+    return !this.profile.renews && this.atCap;
+  }
+  private get atCap() {
     return this.store.size >= Math.min(this.target, ruleNum(this.store.capRule));
+  }
+  /** Renewing a full index is no hurry: a quarter of the pace, so its writes don't slow searches. */
+  private get pace() {
+    return this.profile.renews && this.atCap ? 4 : 1;
   }
 
   /**
@@ -377,7 +390,7 @@ class BulkCrawler {
     const gap = process.env.ARENA_TOKEN ? 1500 : 5000;
     let failing = { key: '', n: 0 };
     while (!this.stopRequested && !this.full) {
-      await this.sleep(Math.max(gap, lane.backoffUntil - Date.now()));
+      await this.sleep(Math.max(gap * this.pace, lane.backoffUntil - Date.now()));
       if (this.stopRequested) break;
       const ch = this.store.queueNext('arena');
       if (!ch) {
@@ -473,7 +486,7 @@ class BulkCrawler {
 
   private async runLane(def: LaneDef, lane: LaneState) {
     while (!this.stopRequested && !lane.done && !this.full) {
-      const wait = Math.max(def.gap, lane.backoffUntil - Date.now());
+      const wait = Math.max(def.gap * this.pace, lane.backoffUntil - Date.now());
       await this.sleep(wait);
       if (this.stopRequested) break;
       // paused in the admin panel: hold the cursor, check again shortly
@@ -540,7 +553,7 @@ class BulkCrawler {
       if (lane.qi >= this.vocab.length) {
         lane.done = true;
         // out of terms: grow the vocabulary from the index (this lane restarts with the rest)
-        setTimeout(() => this.growVocab(), 1000);
+        setTimeout(() => void this.growVocab(), 1000);
       }
     }
     this.maybeFinish();
@@ -671,6 +684,8 @@ export const bulkCrawler = new BulkCrawler({
   social: true,
   grows: true,
   defaultTarget: 15_000_000,
+  walks: mainWalks,
+  renews: true,
 });
 
 /**

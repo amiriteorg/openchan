@@ -140,3 +140,62 @@ describe('index helpers', () => {
     expect(store.search({ q: 'mushroom mycelium spores', any: true, sort: 'newest' }).items[0].id).toBe(later.id);
   });
 });
+
+describe('for you: how pictures look', () => {
+  const flat = (i: number) => {
+    // unit vectors × 254 that have nothing in common
+    const v = new Int8Array(512);
+    v[i % 512] = 127;
+    v[(i + 1) % 512] = 127;
+    v[(i + 2) % 512] = 127;
+    v[(i + 3) % 512] = 127;
+    return v;
+  };
+  const look = (a: number, i: number, over = {}) => ({ a, j: 0.05, n: 0, v: flat(i * 5), ...over });
+
+  it('better-looking pictures lead, from every source alike', () => {
+    const p = new Pool(5000);
+    let n = 0;
+    // one source's pictures all score lower than another's: its best still show
+    for (const s of names) for (let i = 0; i < 150; i++, n++) p.add(pic(s), true, look((n % 8 === 3 ? 3 : 5) + (i % 10) / 5, n));
+    const page = forYou(p, ask({}));
+    const good = page.items.filter((x) => (p.entries.get(x.it.id)!.rank ?? 0) > 0.5).length;
+    expect(good).toBeGreaterThan(42);
+    expect(new Set(page.items.map((x) => x.it.source)).size).toBe(SOURCES.length);
+  });
+
+  it('pages of text and unmarked explicit pictures stay off it, paintings of nudes do not', () => {
+    const p = new Pool(5000);
+    const text = pic('fungi');
+    const bare = pic('fungi', { source: 'flickr' });
+    const nude = pic('fungi', { source: 'met' });
+    p.add(text, true, look(7, 1, { j: 0.97 }));
+    p.add(bare, true, look(7, 2, { n: 0.97 }));
+    p.add(nude, true, look(7, 3, { n: 0.97 }));
+    const ids = forYou(p, ask({ n: 12 })).items.map((x) => x.it.id);
+    expect(ids).toEqual([nude.id]);
+  });
+
+  it('two pictures of the same thing are not shown together', () => {
+    const p = new Pool(5000);
+    for (let i = 0; i < 6; i++) p.add(pic('ceramics', { creator: `c${i}`, source: SOURCES[i] as never }), true, look(6, 1));
+    expect(forYou(p, ask({ n: 12 })).items).toHaveLength(1);
+  });
+
+  it('a full source gives up its weakest, and looks survive a restart', async () => {
+    const p = new Pool(200);
+    const poor = pic('fungi', { source: 'met' });
+    const first = pic('fungi', { source: 'met' });
+    p.add(first, true, look(7, 1));
+    p.add(poor, true, look(2.5, 2));
+    for (let i = 0; i < 19; i++) p.add(pic('fungi', { source: 'met' }), true, look(6, i + 3));
+    expect(p.entries.has(poor.id)).toBe(false);
+    expect(p.entries.has(first.id)).toBe(true);
+    const file = `${(await import('node:os')).tmpdir()}/oc-pool-${process.pid}.gz`;
+    await p.save(file);
+    const q = new Pool(200);
+    await q.load(file);
+    expect(q.entries.get(first.id)!.look).toMatchObject({ a: 7, j: 0.05 });
+    expect([...q.entries.get(first.id)!.look!.v]).toEqual([...flat(5)]);
+  });
+});

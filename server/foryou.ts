@@ -4,6 +4,7 @@ import readline from 'node:readline';
 import { createGunzip, createGzip } from 'node:zlib';
 import { TOPICS } from '../src/lib/categories';
 import type { IndexedImage, WebImage } from '../src/types';
+import { alike, appeal, type Look } from './look';
 import { identityKeys, itemAi } from './relevance';
 import { COLOUR_WORDS, seriesGroup, wordsOf } from './rerank';
 import { readableTag } from './suggest';
@@ -101,7 +102,21 @@ interface Entry {
   ai: string;
   /** its tile is in the image cache: shows at once, and is known to work */
   ready: boolean;
+  /** how it looks (look.ts), once it's been looked at */
+  look?: Look;
+  /** where that puts it, 0–1: half among its own source's pictures, half among all */
+  rank?: number;
+  /** asked for once already: a tile that can't be judged isn't fetched again and again */
+  tried?: boolean;
 }
+
+/** Surely a page of text, a chart, a logo, a screenshot or blank: worth finding, not worth offering unasked. */
+const NOT_A_PICTURE = 0.85;
+/** Explicit by the look of it on a source that rates its own (paintings of nudes in museums aren't meant). */
+const EXPLICIT = 0.9;
+const COLLECTIONS = new Set(['met', 'cleveland', 'artic', 'vam', 'europeana', 'wellcome', 'mia', 'nga', 'wikiart', 'rumsey', 'archive', 'wikimedia']);
+/** Closer than this, two pictures look like the same thing twice. */
+const TWINS = 0.9;
 
 const KEEP: (keyof IndexedImage)[] = [
   'id', 'source', 'sourceName', 'via', 'nativeId', 'title', 'creator', 'license', 'pageUrl', 'thumbUrl', 'fullUrl', 'originalUrl', 'width', 'height', 'tags',
@@ -150,11 +165,12 @@ export class Pool {
     return Math.max(Number(it.width) || 0, Number(it.height) || 0) >= 1000;
   }
 
-  add(raw: WebImage, ready = false): boolean {
+  add(raw: WebImage, ready = false, look?: Look): boolean {
     if (!Pool.worthy(raw)) return false;
     const old = this.entries.get(raw.id);
     if (old) this.remove(old);
     ready ||= !!old?.ready;
+    look ??= old?.look;
     const f = featuresOf(raw);
     if (!f.size) return false;
     const it = trim(raw);
@@ -163,6 +179,7 @@ export class Pool {
     let n2 = 0;
     for (const [k, [w]] of f) n2 += (w * this.idf(k)) ** 2;
     const e: Entry = { it, hash: seenHash(it.id), f, norm: Math.sqrt(n2) || 1, topic, score: q?.score ?? 60, at: Date.now(), ai: itemAi(it), ready };
+    if (look) this.placed(e, look);
     if (ready) this.readyCount++;
     this.entries.set(it.id, e);
     for (const [k, [w]] of f) {
@@ -173,14 +190,93 @@ export class Pool {
     let s = this.bySource.get(it.source);
     if (!s) this.bySource.set(it.source, (s = new Set()));
     s.add(e);
-    // the oldest of a source over its share goes first, then the oldest of the largest
-    if (s.size > Math.max(20, this.cap * this.sourceShare)) this.remove(s.values().next().value!);
+    // a source over its share, then the largest one, gives up a picture: the least of its oldest few
+    if (s.size > Math.max(20, this.cap * this.sourceShare)) this.remove(this.weakest(s));
     if (this.entries.size > this.cap) {
       let big = s;
       for (const x of this.bySource.values()) if (x.size > big.size) big = x;
-      this.remove(big.values().next().value!);
+      this.remove(this.weakest(big));
     }
     return true;
+  }
+
+  /** Of the 24 that have been here longest, the one that looks least; the oldest while none has been looked at. */
+  private weakest(set: Set<Entry>): Entry {
+    let worst: Entry | undefined;
+    let n = 0;
+    for (const e of set) {
+      if (!worst || (e.look && appeal(e.look) < (worst.look ? appeal(worst.look) : 4.5))) worst = e;
+      if (++n >= 24) break;
+    }
+    return worst!;
+  }
+
+  /* where a picture stands: sources are compared with themselves first, so a source of plain
+   * records (herbarium sheets, 3D models) still gets its best ones shown */
+  private ladder = new Map<string, number[]>();
+  private ladderAt = 0;
+  private climb() {
+    if (Date.now() - this.ladderAt < 60_000) return;
+    this.ladderAt = Date.now();
+    this.ladder.clear();
+    const all: number[] = [];
+    for (const [source, set] of this.bySource) {
+      const list: number[] = [];
+      for (const e of set) if (e.look) list.push(appeal(e.look));
+      all.push(...list);
+      this.ladder.set(source, list.sort((a, b) => a - b));
+    }
+    this.ladder.set('', all.sort((a, b) => a - b));
+    for (const e of this.entries.values()) if (e.look) e.rank = this.standing(e.it.source, appeal(e.look));
+  }
+  private standing(source: string, x: number): number {
+    const at = (list: number[] | undefined) => {
+      if (!list || list.length < 8) return undefined;
+      let lo = 0;
+      let hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid] < x) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo / list.length;
+    };
+    const everyone = at(this.ladder.get('')) ?? 0.5;
+    return ((at(this.ladder.get(source)) ?? everyone) + everyone) / 2;
+  }
+  private placed(e: Entry, look: Look) {
+    if (!e.look) this.lookedCount++;
+    e.look = look;
+    e.rank = this.standing(e.it.source, appeal(look));
+  }
+  /** Its tile can't be fetched any more: gone from the pool. */
+  drop(id: string) {
+    const e = this.entries.get(id);
+    if (e) this.remove(e);
+  }
+  lookedCount = 0;
+  looked(id: string, look: Look) {
+    const e = this.entries.get(id);
+    if (e) this.placed(e, look);
+  }
+  /** Pictures nobody has looked at yet (from before the model was here). */
+  unseen(n: number): Entry[] {
+    const out: Entry[] = [];
+    for (const e of this.entries.values()) {
+      if (!e.ready || e.look || e.tried) continue;
+      e.tried = true;
+      if (out.push(e) >= n) break;
+    }
+    return out;
+  }
+  /** Whether any are left for unseen(). */
+  get unlooked(): boolean {
+    for (const e of this.entries.values()) if (e.ready && !e.look && !e.tried) return true;
+    return false;
+  }
+  /** Brings the standings up to date (at most once a minute). */
+  refresh() {
+    this.climb();
   }
 
   readyCount = 0;
@@ -199,6 +295,7 @@ export class Pool {
 
   private remove(e: Entry) {
     if (e.ready) this.readyCount--;
+    if (e.look) this.lookedCount--;
     this.entries.delete(e.it.id);
     this.bySource.get(e.it.source)?.delete(e);
     for (const k of e.f.keys()) {
@@ -238,7 +335,8 @@ export class Pool {
     gz.pipe(out);
     let i = 0;
     for (const e of [...this.entries.values()]) {
-      gz.write(`${JSON.stringify(e.ready ? { ...e.it, ready: 1 } : e.it)}\n`);
+      const l = e.look && { a: +e.look.a.toFixed(2), j: +e.look.j.toFixed(2), n: +e.look.n.toFixed(2), v: Buffer.from(e.look.v).toString('base64') };
+      gz.write(`${JSON.stringify(e.ready ? { ...e.it, ready: 1, look: l } : e.it)}\n`);
       if (++i % 200 === 0) await new Promise((r) => setTimeout(r, 5));
     }
     gz.end();
@@ -253,8 +351,8 @@ export class Pool {
     try {
       for await (const line of lines) {
         if (line) {
-          const it = JSON.parse(line) as IndexedImage & { ready?: 1 };
-          this.add(it, it.ready === 1);
+          const { look: l, ...it } = JSON.parse(line) as IndexedImage & { ready?: 1; look?: { a: number; j: number; n: number; v: string } };
+          this.add(it, it.ready === 1, l && { ...l, v: new Int8Array(Buffer.from(l.v, 'base64')) });
         }
         if (++n % 200 === 0) await new Promise((r) => setTimeout(r, 4));
       }
@@ -308,6 +406,8 @@ interface Cluster {
   v: Map<string, number>;
   names: Map<string, string>;
   weight: number;
+  /** what the pictures behind it look like, where they're known */
+  looks: Int8Array[];
 }
 
 const cosine = (a: Map<string, number>, b: Map<string, number>) => {
@@ -336,7 +436,8 @@ export function interestsOf(pools: Pool[], seeds: Seed[], mute: Set<string>): Cl
       const sim = cosine(v, c.v);
       if (sim > bestSim) (best = c), (bestSim = sim);
     }
-    if (!best) clusters.push((best = { v: new Map(), names: new Map(), weight: 0 }));
+    if (!best) clusters.push((best = { v: new Map(), names: new Map(), weight: 0, looks: [] }));
+    if (known?.look && best.looks.length < 6) best.looks.push(known.look.v);
     let norm = 0;
     for (const x of v.values()) norm += x * x;
     norm = Math.sqrt(norm) || 1;
@@ -374,8 +475,16 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
   const avoided = new Set(req.avoid.map((s) => s.id));
   const seeded = new Set(req.seeds.map((s) => s.id));
   const choosy = pool.choosy;
+  const mature = !!extra;
+  // plenty have been looked at: only those (after an update the rest catch up within the hour)
+  const judged = pool.lookedCount >= 1500;
+  for (const p of pools) p.refresh();
+  /** 0–1, how good it looks; half-way when nobody has looked */
+  const looksGood = (e: Entry) => e.rank ?? 0.45;
   const allowed = (e: Entry) =>
     (e.ready || !choosy) &&
+    (e.look || !judged) &&
+    !(e.look && (e.look.j > NOT_A_PICTURE || (!mature && e.look.n > EXPLICIT && !COLLECTIONS.has(e.it.source)))) &&
     !req.seen.has(e.hash) && !avoided.has(e.it.id) && !seeded.has(e.it.id) && !(req.hideAi && (e.ai === 'ai' || e.ai === 'likely')) && req.ok(e.it);
 
   // what they asked for less of: a gentle push down, never a ban on a subject
@@ -397,7 +506,10 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
       for (const [e, sim] of p.match(c.v)) {
         if (sim > 0.12) familiar.add(e);
         if (sim < 0.12 || !allowed(e)) continue;
-        const s = (0.55 + (0.45 * e.score) / 100) * (0.7 + 0.6 * rand()) * push(e);
+        // the more it looks like what they liked, and the better it looks, the sooner
+        let like = 0;
+        if (e.look) for (const v of c.looks) like = Math.max(like, alike(e.look.v, v));
+        const s = (0.35 + 0.15 * (e.score / 100) + 0.5 * looksGood(e)) * (1 + Math.max(0, Math.min(0.6, (like - 0.55) * 2))) * (0.7 + 0.6 * rand()) * push(e);
         if (sim >= 0.24) close.push({ e, s: sim * s });
         // shares something, isn't the same thing: the next street over
         else near.push({ e, s: (0.6 + sim) * s });
@@ -438,9 +550,11 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
       // best of a handful: good pictures, still a different set every time
       let best: Entry | undefined;
       let bestS = -1;
-      for (let i = 0; i < 5; i++) {
+      // (one turn in eight takes what comes: the feed should be good, not smooth)
+      const tries = turn % 8 === 0 ? 1 : 7;
+      for (let i = 0; i < tries; i++) {
         const e = list[Math.floor(rand() * list.length)];
-        const s = e ? e.score * push(e) * (e.ready ? 1 : 0.7) : -1;
+        const s = e ? (0.25 * e.score + 75 * looksGood(e)) * push(e) * (e.ready ? 1 : 0.7) : -1;
         if (e && s > bestS && fits(e) && allowed(e)) (best = e), (bestS = s);
       }
       if (best) return best;
@@ -455,6 +569,8 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
   const sources = new Map<string, number>();
   const groups = new Set<string>();
   const recent: string[] = [];
+  /** the last dozen on the page: no two of the same thing near each other */
+  const looks: Int8Array[] = [];
   const authorOf = (e: Entry) => (e.it.creator ? `${e.it.source}|${e.it.creator.toLowerCase()}` : null);
   const maxSource = Math.max(3, Math.ceil(req.n * 0.2));
   const fits = (e: Entry): boolean => {
@@ -465,6 +581,7 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
     const g = seriesGroup(e.it);
     if (g && groups.has(g)) return false;
     if (recent.length >= 2 && recent.slice(-2).every((s) => s === e.it.source)) return false;
+    if (e.look && looks.some((v) => alike(v, e.look!.v) > TWINS)) return false;
     return !identityKeys(e.it).some((k) => keys.has(k));
   };
   const take = (e: Entry) => {
@@ -476,6 +593,7 @@ export function forYou(pool: Pool, req: ForYouRequest, extra?: Pool): ForYouPage
     const g = seriesGroup(e.it);
     if (g) groups.add(g);
     recent.push(e.it.source);
+    if (e.look && looks.push(e.look.v) > 12) looks.shift();
   };
 
   const mix = MIXES[req.mix] ?? MIXES[1];

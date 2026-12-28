@@ -186,6 +186,8 @@ export function scoreResult(it: WebImage, ctx: RerankContext, terms = queryTerms
     s += (pic * (q.score - 60)) / 15;
     if (q.tier === 'excellent') s += 0.4 * pic;
     if (q.tags?.includes('low-res')) s -= 0.6;
+    // how it looks, where that's known (look.ts): enough to settle ties, not to beat a better match
+    if (q.look) s += pic * Math.max(-1, Math.min(1, (q.look.a - 5) * 0.45));
   }
   if (edge >= 2400) s += 0.7 * pic;
   else if (edge >= 1600) s += 0.4 * pic;

@@ -1,18 +1,15 @@
 /**
  * Visual near-duplicate check in the browser. Probed pictures carry the server's
  * 64-bit difference hash; for the rest, a tile's loaded thumbnail (same-origin, so
- * the canvas isn't tainted) is hashed when the browser is idle — drawing a 720 px
- * picture into a canvas costs 5–20 ms, and doing it in every tile's load handler
- * was most of the feed's main-thread time. Thumbnails load well ahead of the
- * viewport, so a hidden tile normally never appears.
+ * the canvas isn't tainted) is hashed in a worker (hashWorker.ts): drawing a 720 px
+ * picture into a canvas decodes it again, 5–20 ms each on the main thread, which was
+ * most of what a scroll cost. Thumbnails load well ahead of the viewport, so a hidden
+ * tile normally never appears.
  */
 
-/** dHash from a 9×8 greyscale pixel array (row-major). */
-export function dhashFromGrey(px: ArrayLike<number>): bigint {
-  let h = 0n;
-  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) h = (h << 1n) | (px[y * 9 + x] > px[y * 9 + x + 1] ? 1n : 0n);
-  return h;
-}
+import { bitsOf, dhashOf } from './dhash';
+
+export { bitsOf as dhashFromGrey };
 
 export function hamming(a: bigint, b: bigint): number {
   let x = a ^ b;
@@ -32,13 +29,7 @@ export function hashImage(img: HTMLImageElement | HTMLCanvasElement): bigint | n
     canvas.height = 8;
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     ctx.drawImage(img, 0, 0, 9, 8);
-    const d = ctx.getImageData(0, 0, 9, 8).data;
-    const grey = new Array<number>(72);
-    for (let i = 0; i < 72; i++) grey[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
-    // flat images (solid colour, blank) hash to near-zero and would collide: skip them
-    const spread = Math.max(...grey) - Math.min(...grey);
-    if (spread < 12) return null;
-    return dhashFromGrey(grey);
+    return dhashOf(ctx.getImageData(0, 0, 9, 8).data);
   } catch {
     return null;
   }
@@ -56,18 +47,61 @@ export function serverHash(hex: string | undefined): bigint | null {
 type Idle = (cb: () => void) => void;
 const idle: Idle =
   typeof requestIdleCallback === 'function' ? (cb) => void requestIdleCallback(cb, { timeout: 1500 }) : (cb) => void setTimeout(cb, 60);
-/** Hash a loaded thumbnail when the main thread has nothing better to do. */
-export function hashWhenIdle(img: HTMLImageElement, then: (h: bigint | null) => void) {
-  idle(() => then(img.isConnected ? hashImage(img) : null));
+let worker: Worker | null | undefined;
+let seq = 0;
+const asked = new Map<number, (h: bigint | null) => void>();
+function hasher(): Worker | null {
+  if (worker !== undefined) return worker;
+  worker = null;
+  if (typeof Worker !== 'function' || typeof OffscreenCanvas !== 'function' || typeof createImageBitmap !== 'function') return null;
+  try {
+    const w = new Worker(new URL('./hashWorker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (e: MessageEvent<{ id: number; h: string | null }>) => {
+      asked.get(e.data.id)?.(e.data.h === null ? null : BigInt(`0x${e.data.h}`));
+      asked.delete(e.data.id);
+    };
+    // no worker after all (an old browser): the rest are hashed here
+    w.onerror = () => {
+      worker = null;
+      for (const f of asked.values()) f(null);
+      asked.clear();
+    };
+    worker = w;
+  } catch {
+    /* hashed here, when idle */
+  }
+  return worker;
 }
 
-/** One registry per feed: returns true if this image duplicates one already kept. */
+/** Fingerprint a loaded thumbnail: in the worker, or here when the main thread has nothing better to do. */
+export function hashWhenIdle(img: HTMLImageElement, then: (h: bigint | null) => void) {
+  const w = hasher();
+  if (!w) return idle(() => then(img.isConnected ? hashImage(img) : null));
+  asked.set(++seq, then);
+  w.postMessage({ id: seq, url: img.currentSrc || img.src });
+}
+
+const bits32 = (x: number) => {
+  x -= (x >>> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+};
+
+/**
+ * One registry per feed: returns true if this image duplicates one already kept. Every new
+ * picture is compared with all of them, so the hashes are kept as pairs of plain integers
+ * (as BigInts, a thousand pictures cost a scroll two seconds on a slow machine).
+ */
 export function makeVisualDedupe(threshold = 5) {
-  const seen: { id: string; h: bigint }[] = [];
+  const ids: string[] = [];
+  const halves: number[] = [];
   return (id: string, h: bigint | null): boolean => {
     if (h === null) return false;
-    for (const s of seen) if (s.id !== id && hamming(s.h, h) <= threshold) return true;
-    seen.push({ id, h });
+    const hi = Number(h >> 32n) | 0;
+    const lo = Number(h & 0xffffffffn) | 0;
+    for (let i = 0; i < ids.length; i++) if (bits32(halves[2 * i] ^ hi) + bits32(halves[2 * i + 1] ^ lo) <= threshold && ids[i] !== id) return true;
+    ids.push(id);
+    halves.push(hi, lo);
     return false;
   };
 }

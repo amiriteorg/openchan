@@ -9,7 +9,8 @@
     "test": "vitest run",
     "test:live": "OPENCHAN_LIVE=1 vitest run",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
-    "api": "node --experimental-strip-types server/main.ts"
+    "api": "node --experimental-strip-types server/main.ts",
+    "import:nga": "node scripts/import-nga.mjs"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "^0.18.1",
@@ -30,5 +31,8 @@
     "typescript": "^5.8.3",
     "vite": "^6.3.5",
     "vitest": "4.1.12"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "^1.31.1"
   }
 }

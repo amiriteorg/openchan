@@ -7,6 +7,8 @@ import { Worker } from 'node:worker_threads';
  * Each reader thread holds its own read-only connection to the same database file.
  */
 export type ReaderMethod = 'search' | 'similar' | 'nextToProbe' | 'sample' | 'byHash' | 'docFreq';
+/** Counts over the whole index: seconds to a minute at millions of pictures. */
+export type CountMethod = 'countQuality' | 'countAll' | 'countKeys' | 'topTags';
 type Job = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; worker: Slot };
 type Slot = { w: Worker; busy: number; dead: boolean };
 
@@ -81,6 +83,32 @@ export class ReaderPool {
       this.jobs.set(id, { resolve: resolve as (v: unknown) => void, reject, timer, worker: slot });
       slot.w.postMessage({ id, method, args });
     });
+  }
+
+  private counting: Promise<unknown> = Promise.resolve();
+  /**
+   * A count, on a thread made for it and gone afterwards, one at a time: on the API's own
+   * thread opening Admin froze the site for over a minute (15 million pictures), and on a
+   * search thread it would hold up searches.
+   */
+  count<T>(method: CountMethod, args: unknown[] = []): Promise<T> {
+    const job = this.counting.then(async () => {
+      const slot = this.spawn();
+      try {
+        const id = ++this.seq;
+        return await new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('count timed out')), 5 * 60_000);
+          timer.unref();
+          this.jobs.set(id, { resolve: resolve as (v: unknown) => void, reject, timer, worker: slot });
+          slot.w.postMessage({ id, method, args });
+        });
+      } finally {
+        slot.dead = true;
+        void slot.w.terminate();
+      }
+    });
+    this.counting = job.catch(() => {});
+    return job;
   }
 
   close() {

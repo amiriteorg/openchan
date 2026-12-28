@@ -89,3 +89,15 @@ describe('what the quality check downloads', () => {
     expect(probeSource({ source: 'met', fullUrl: 'https://images.metmuseum.org/a.jpg', thumbUrl: '' })).toEqual({ url: 'https://images.metmuseum.org/a.jpg', derivative: false });
   });
 });
+
+describe('tile shapes', () => {
+  it('reads width and height from a WebP file', async () => {
+    const sharp = (await import('sharp')).default;
+    const { webpSize } = await import('../server/proxy');
+    const make = (o: object) => sharp({ create: { width: 321, height: 97, channels: 4, background: { r: 9, g: 90, b: 9, alpha: 0.5 } } }).webp(o).toBuffer();
+    expect(webpSize(await make({ lossless: true }))).toEqual([321, 97]);
+    expect(webpSize(await make({ quality: 60 }))).toEqual([321, 97]);
+    expect(webpSize(await sharp(await make({})).flatten().webp().toBuffer())).toEqual([321, 97]);
+    expect(webpSize(Buffer.from('not a picture at all, no, not even one'))).toBeNull();
+  });
+});

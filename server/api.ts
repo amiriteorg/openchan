@@ -15,7 +15,7 @@ import type {
 import { crawler } from './crawler';
 import { adultCrawler, bulkCrawler } from './bulk';
 import { adultIndex, indexStore } from './indexStore';
-import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, liveImageWork, prefetchImages, setAnyHostPolicy } from './proxy';
+import { fetchAnyImage, fetchProxiedImage, getProxyCacheStats, liveImageWork, prefetchImages, setAnyHostPolicy, tileShape } from './proxy';
 import { imageKey } from '../src/lib/dedupe';
 import { FULL_WIDTH, GRID_WIDTH, fullOrigin, gridOrigin } from '../src/lib/gridImage';
 import { looksMatureText } from '../src/lib/webCrawl';
@@ -469,7 +469,11 @@ function appsFor(q: string): AppEntry[] {
 function slimResult(it: WebImage) {
   const q = (it as IndexedImage).quality;
   const legacy = it.media === 'video' && !it.streamAlts && it.streamUrl ? wikiLegacyStreams(it.streamUrl) : null;
+  // (indexed when a model's preview was still said to be square)
+  if (it.source === 'polyhaven' && /\(model\)$/.test(it.title)) it = { ...it, width: q?.width, height: q?.height };
   if (legacy) it = { ...it, streamType: legacy.type, streamHeight: 360, streamAlts: legacy.alts };
+  // its source doesn't say how big it is: at least its shape, from the tile already made
+  const shape = !it.width && !q?.width ? tileShape(gridOrigin(it).url) : undefined;
   return {
     id: it.id,
     source: it.source,
@@ -481,6 +485,7 @@ function slimResult(it: WebImage) {
     originalUrl: it.originalUrl,
     width: it.width,
     height: it.height,
+    ratio: shape ? Math.round((shape[0] / shape[1]) * 1000) / 1000 : undefined,
     creator: it.creator || undefined,
     tags: it.tags?.length ? it.tags.slice(0, 16) : undefined,
     mature: it.mature || undefined,
@@ -1159,6 +1164,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse): Prom
       publicBoards: publicStore.listBoards().length,
       loopLagMs: lagP95,
       homePool: homePool.size + adultPool.size,
+      homeLooked: homePool.lookedCount,
       homeReady: homePool.readyCount,
       apps: appStore.size,
     });

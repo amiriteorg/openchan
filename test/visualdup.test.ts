@@ -69,3 +69,19 @@ describe('series (server)', () => {
     expect(r.kept).toHaveLength(3);
   });
 });
+
+describe('the registry', () => {
+  it('agrees with counting the differing bits, whatever the hash', () => {
+    let s = 5;
+    const r = () => (s = (s * 16807) % 2147483647);
+    const rand = () => ((BigInt(r()) << 40n) ^ (BigInt(r()) << 18n) ^ BigInt(r())) & 0xffffffffffffffffn;
+    for (let i = 0; i < 400; i++) {
+      const a = rand();
+      let b = a;
+      for (let k = 0; k < i % 11; k++) b ^= 1n << BigInt(r() % 64);
+      const seen = makeVisualDedupe(5);
+      expect(seen('a', a)).toBe(false);
+      expect(seen('b', b)).toBe(hamming(a, b) <= 5);
+    }
+  });
+});

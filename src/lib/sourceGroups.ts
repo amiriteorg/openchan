@@ -8,13 +8,13 @@ export const SOURCE_GROUPS = [
   {
     id: 'archives',
     label: 'Museums & archives',
-    sources: ['met', 'cleveland', 'artic', 'vam', 'europeana', 'wellcome', 'nasa', 'archive', 'openi', 'wikimedia', 'mia', 'smithsonian', 'digitalnz', 'wikiart', 'openlibrary'],
+    sources: ['met', 'cleveland', 'artic', 'vam', 'europeana', 'wellcome', 'nasa', 'archive', 'openi', 'wikimedia', 'mia', 'smithsonian', 'digitalnz', 'wikiart', 'openlibrary', 'nga', 'rumsey'],
   },
   { id: 'photos', label: 'Photos', sources: ['flickr', 'openverse', 'unsplash', 'pexels', 'pixabay', 'wallhaven', 'polyhaven'] },
   {
     id: 'art',
     label: 'Art & illustration',
-    sources: ['arena', 'artstation', 'sketchfab', 'danbooru', 'safebooru', 'konachan', 'yandere', 'e621', 'derpibooru', 'furbooru', 'xbooru', 'gelbooru', 'rule34'],
+    sources: ['arena', 'artstation', 'sketchfab', 'danbooru', 'safebooru', 'konachan', 'yandere', 'e621', 'derpibooru', 'furbooru', 'xbooru', 'gelbooru', 'rule34', 'deviantart', 'scryfall'],
   },
   { id: 'social', label: 'Social & boards', sources: ['mastodon', 'pixelfed', 'lemmy', 'misskey', 'bluesky', 'fourchan', 'desuarchive', 'openchan', 'redgifs'] },
   { id: 'nature', label: 'Nature', sources: ['inaturalist'] },

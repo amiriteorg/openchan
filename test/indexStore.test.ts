@@ -99,6 +99,35 @@ describe('IndexStore (SQLite)', () => {
     expect(res.items[0].title).toBe('Swiss poster, 1962');
   });
 
+  it('a loose search looks for the rarer of two words, and for pairs of three', () => {
+    store.commonDocs = 5;
+    for (let i = 0; i < 8; i++) store.add(img({ title: `yellow thing ${i}` }), 'seed', 1);
+    for (let i = 0; i < 3; i++) store.add(img({ title: `umbrella ${i}` }), 'seed', 1);
+    store.add(img({ title: 'yellow umbrella' }), 'seed', 1);
+    const two = store.search({ q: 'yellow umbrella', any: true, notAll: true, limit: 50 }).items.map((x) => x.title);
+    expect(two.sort()).toEqual(['umbrella 0', 'umbrella 1', 'umbrella 2']);
+    store.add(img({ title: 'yellow umbrella shop' }), 'seed', 1);
+    const three = store.search({ q: 'yellow umbrella rain', any: true, notAll: true, limit: 50 }).items.map((x) => x.title);
+    expect(three.sort()).toEqual(['yellow umbrella', 'yellow umbrella shop']);
+  });
+
+  it('remembers only the last ten searches that found a picture', () => {
+    const x = img({ title: 'Always there' });
+    for (let i = 0; i < 40; i++) store.add(x, `term ${i}`);
+    const rows = (store as unknown as { db: { prepare(q: string): { get(): { n: number } } } }).db.prepare('SELECT count(*) AS n FROM item_queries').get().n;
+    expect(rows).toBe(10);
+    expect(store.search({ query: 'term 39' }).items).toHaveLength(1);
+    expect(store.search({ query: 'term 3' }).items).toHaveLength(0);
+  });
+
+  it('a full index lets go of copies and poor pictures before good ones', () => {
+    const old = Array.from({ length: 12 }, (_, i) => img({ title: `old ${i}` }));
+    for (const x of old) store.add(x, 'q');
+    old.forEach((x, i) => store.applyQuality(x.id, quality({ score: i < 3 ? 20 : 90, dhash: (0x1111111111111111n * BigInt(i + 1)).toString(16).padStart(16, '0') })));
+    (store as unknown as { pruneOldest(n: number): void }).pruneOldest(3);
+    expect(old.filter((x) => !store.has(x.id)).map((x) => x.title)).toEqual(['old 0', 'old 1', 'old 2']);
+  });
+
   it('pages a loose search without repeating the all-words matches', () => {
     for (let i = 0; i < 5; i++) store.add(img({ title: `red barn number ${i}` }), 'seed', 1);
     for (let i = 0; i < 5; i++) store.add(img({ title: `old barn number ${i}` }), 'seed', 1);

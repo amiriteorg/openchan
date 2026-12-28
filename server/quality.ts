@@ -3,6 +3,7 @@ import { seedVariant } from './proxy';
 import { turn } from './turns';
 import { GRID_WIDTH, archiveResized, gridOrigin } from '../src/lib/gridImage';
 import type { ImageQuality, IndexedImage } from '../src/types';
+import { look } from './look';
 import { USER_AGENT, readCapped, safeFetch } from './util';
 import { aiFromBytes, aiVerdict } from '../src/lib/ai';
 
@@ -192,6 +193,8 @@ export async function analyze(
   const evidence = aiFromBytes(buf, exifAscii);
   const ai = aiVerdict({ bytesSignals: evidence.signals, camera: evidence.camera, width, height });
 
+  const seen = await look(buf.length < 6_000_000 ? buf : await turn(2, () => base().resize(512, 512, { fit: 'inside' }).jpeg().toBuffer()));
+
   const ar = width / height;
   const tags = [
     ai.verdict === 'ai' ? 'ai-generated' : '',
@@ -222,6 +225,7 @@ export async function analyze(
     tier,
     tags,
     ai,
+    look: seen ? { a: Math.round(seen.a * 100) / 100, j: Math.round(seen.j * 100) / 100 } : undefined,
     at: Date.now(),
   };
 }
